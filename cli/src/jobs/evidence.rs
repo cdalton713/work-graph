@@ -120,7 +120,9 @@ pub(super) fn run(
         .map(regex::Regex::new)
         .transpose()
         .map_err(|e| e.to_string())?;
-    let folder = dir.join("evidence");
+    let folder = crate::state::files_for_write(dir)
+        .map_err(|e| e.to_string())?
+        .join("evidence");
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let log = folder.join(format!(
         "{key}-{}.log",

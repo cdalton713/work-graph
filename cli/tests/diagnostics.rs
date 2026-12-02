@@ -6,8 +6,8 @@ fn page_channels_in_status_and_config() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path();
     fs::write(
-        dir.join("plan.json"),
-        include_bytes!("../../tests/cli-parity/fixture/plan.json"),
+        wgd(dir).join("plan.json"),
+        include_bytes!("../../tests/cli-parity/fixture/.wg/plan.json"),
     )
     .unwrap();
     for (channel, error) in [
@@ -98,4 +98,10 @@ fn compare_public_diagnostics_to_python() {
             .unwrap()
             .success()
     );
+}
+
+fn wgd(dir: &std::path::Path) -> std::path::PathBuf {
+    let folder = dir.join(".wg");
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
 }

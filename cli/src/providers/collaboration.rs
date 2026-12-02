@@ -110,8 +110,11 @@ impl Collaboration for Installation {
         {
             return Err("the coordinator worktree has local changes".into());
         }
-        for f in ["plan.json", "keymap.json", "PLAN.md"] {
-            match fs::symlink_metadata(path.join(f)) {
+        for f in ["plan.json", "keymap.json", "PLAN.md"]
+            .into_iter()
+            .flat_map(|f| [path.join(f), crate::state::files(&path).join(f)])
+        {
+            match fs::symlink_metadata(f) {
                 Ok(_) => return Err("the coordinator worktree already has plan files".into()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.to_string()),

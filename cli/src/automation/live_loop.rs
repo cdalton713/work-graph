@@ -123,7 +123,12 @@ fn progress_evidence(dir: &Path, key: &str) -> Option<String> {
     if Path::new(key).file_name() != Some(key.as_ref()) {
         return None;
     }
-    let bytes = std::fs::read(dir.join("evidence").join(format!("{key}.json"))).ok()?;
+    let bytes = std::fs::read(
+        crate::state::files(dir)
+            .join("evidence")
+            .join(format!("{key}.json")),
+    )
+    .ok()?;
     let record: Value = serde_json::from_slice(&bytes).ok()?;
     let exit = record["exit"].as_i64()?;
     let sha: String = record["sha"].as_str()?.chars().take(7).collect();

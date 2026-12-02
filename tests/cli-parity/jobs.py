@@ -9,10 +9,18 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+
+def wgd(directory):
+    """The .wg folder of the effort at `directory`, created for a fixture."""
+    folder = Path(directory) / ".wg"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from services import Handler, fixture_service
 from suite import help_flags, run_case
+
 
 
 def write(path, data):
@@ -90,13 +98,13 @@ elif args[:2]==['pr','list']:r=[{'number':1}]
 else:raise AssertionError(args)
 print(json.dumps(r))
 """)
-    plan = read(HERE / "fixture/plan.json")
+    plan = read(HERE / "fixture/.wg/plan.json")
     plan["effort"].update(slug="wf",test=["sh","-c","echo fixture"])
     plan["nodes"][0].update(kind="spike",title="Owner's first job")
-    write(core/"plan.json", plan)
-    km = read(HERE / "fixture/keymap.json")
+    write(wgd(core) / "plan.json", plan)
+    km = read(HERE / "fixture/.wg/keymap.json")
     km["run"] = {"effort":{"wave":"a"},"nodes":{}}
-    write(core/"keymap.json", km)
+    write(wgd(core) / "keymap.json", km)
     cfg = root/"config"
     write(cfg, {"worker_settings":{"codex":{"features":{"worker":True}}},"release_branch":"release","workspaces":[{"id":"default","team":"EX",
                                                             "page_url":"https://page.invalid"}]})
@@ -187,7 +195,7 @@ print(json.dumps(r))
             assert r.returncode==code,(verb,args,r.returncode,r.stdout,r.stderr,errors)
             return r
         def row():
-            return read(core/"keymap.json")["run"]["nodes"]["a"]
+            return read(wgd(core) / "keymap.json")["run"]["nodes"]["a"]
         def calls():
             return [json.loads(line) for line in events.read_text().splitlines()]
         settings_file=work/".codex/config.toml"
@@ -199,7 +207,7 @@ print(json.dumps(r))
         printed=run("dispatch","a","--worktree",str(work)).stdout.splitlines()
         argv=shlex.split(next(line for line in printed if line.startswith("  orca ")))
         assert argv[argv.index("--task-title")+1]=="EX-1: Owner's first job"
-        assert argv[argv.index("--spec-file")+1]==str((core/"specs/a.md").resolve())
+        assert argv[argv.index("--spec-file")+1]==str((wgd(core)/"specs/a.md").resolve())
         assert argv[argv.index("--model")+1]=="fixture-model" and argv[argv.index("--effort")+1]=="high"
         assert argv[argv.index("--environment")+1]=="local"
         run("dispatch","a","--run",code=1)
@@ -212,7 +220,7 @@ print(json.dumps(r))
         starts=[a for a in calls() if a[:2]==["orchestration","worker-start"]]
         assert project_updates==["started-b"]
         assert len(starts)==2 and "--retry-request" in starts[1]
-        assert "Research the test case." in (core/"specs/a.md").read_text()
+        assert "Research the test case." in (wgd(core)/"specs/a.md").read_text()
         assert len([c for c in comments if c.startswith("Claimed:")])==1
         run("done","a","--dispatch","stale",code=1)
         assert row()["state"]=="running" and issue["labels"]["nodes"]
@@ -225,29 +233,29 @@ print(json.dumps(r))
         run("done","a","--dispatch","dispatch-id")
         assert [t["id"] for t in read(trees)]==["core","other"]
         plan["nodes"][0]["kind"]="task"
-        write(core/"plan.json",plan)
+        write(wgd(core) / "plan.json",plan)
         git("switch","-qc","topic")
         (work/"src").mkdir()
         (work/"src/change").write_text("example")
         git("add","src/change")
         git("-c","user.name=Example","-c","user.email=local@example.invalid","commit","-qm","change")
         (root/"sha").write_text(git("rev-parse","HEAD"))
-        km=read(core/"keymap.json")
+        km=read(wgd(core) / "keymap.json")
         km["run"]["nodes"]["a"]={"branch":"topic","parent":"main","lower":"main",
                                  "dispatch":"dispatch-id","pr":"1","agent":"codex"}
-        write(core/"keymap.json",km)
+        write(wgd(core) / "keymap.json",km)
         issue["state"]["name"]="In Progress"
         run("verify","a",code=1)
         run("evidence","a")
-        evidence_file=core/"evidence/a.json"
+        evidence_file=wgd(core)/"evidence/a.json"
         evidence=read(evidence_file)
         assert evidence["sha"]==(root/"sha").read_text()
-        run_state=read(core/"keymap.json")
+        run_state=read(wgd(core) / "keymap.json")
         for reason,exit_code,expected in [("known failure",None,"command exit: None"),
                                           ("  ",1,"acceptance needs a reason"),
                                           ("known failure",1,"accepted: known failure")]:
             run_state["run"]["nodes"]["a"]["tests_accepted"]=evidence["sha"]+":"+reason
-            write(core/"keymap.json",run_state)
+            write(wgd(core) / "keymap.json",run_state)
             record=dict(evidence,exit=exit_code)
             if exit_code is None: del record["exit"]
             write(evidence_file,record)
@@ -257,11 +265,11 @@ print(json.dumps(r))
         for pattern,shared,expected in [("s***ge",[],None),("outside",["src/**"],"SHARED src/change"),
                                         ("outside",[],"OUT src/change")]:
             plan["nodes"][0].update(owns=[pattern],shares=shared)
-            write(core/"plan.json",plan)
+            write(wgd(core) / "plan.json",plan)
             result=run("verify","a",code=int(expected=="OUT src/change"))
             if expected:assert expected in result.stdout
         plan["nodes"][0].update(owns=owns,shares=[])
-        write(core/"plan.json",plan)
+        write(wgd(core) / "plan.json",plan)
         assert "interrupted status update" in run("done","a","--dispatch","dispatch-id",code=2).stderr
         assert issue["state"]["name"]=="In Progress"
         run("done","a","--dispatch","dispatch-id")
@@ -270,12 +278,12 @@ print(json.dumps(r))
         blob=subprocess.check_output(["git","hash-object","-w","--stdin"],input=b"main",cwd=work).decode().strip()
         git("update-ref","refs/stax/trunk",blob)
         assert "stax trunk" in run("base").stdout
-        km=read(core/"keymap.json")
+        km=read(wgd(core) / "keymap.json")
         km["run"]["nodes"]["a"]["path"]=str(work)
         km["collab"]={"project":"p","page":"https://page.invalid","workspace":"shared:test","name":"Example",
                       "version":1,"settings":{"workspace":"default","team":"EX","slug":"wf"},
-                      "plan_sha":hashlib.sha256((core/"plan.json").read_bytes()).hexdigest()}
-        write(core/"keymap.json",km)
+                      "plan_sha":hashlib.sha256((wgd(core) / "plan.json").read_bytes()).hexdigest()}
+        write(wgd(core) / "keymap.json",km)
         cleanup_claims.extend([{"mine":True,"node":"refused"},{"mine":True,"node":"another"}])
         count=len(calls())
         cleanup=run("cleanup")
@@ -296,7 +304,7 @@ print(json.dumps(r))
         assert released.pop().endswith("/claims/a") and label_ops==before
         run("claim","a","review","--takeover")
         assert label_ops[len(before):]==[("remove",["old"]),("add",["new"])]
-        km=read(core/"keymap.json");del km["collab"];write(core/"keymap.json",km)
+        km=read(wgd(core) / "keymap.json");del km["collab"];write(wgd(core) / "keymap.json",km)
         run("started","a","dispatch=next","task=t")
         assert row()["dispatch"]=="next" and row()["state"]=="running"
         run("done","a","--dispatch","next","--failed","fixture failure")
@@ -326,13 +334,13 @@ print(json.dumps(r))
         git("remote","add","origin",str(root/"remote"))
         git("push","-q","origin","main:refs/heads/"+lower)
         git("update-ref","-d","refs/remotes/origin/"+lower)
-        km=read(core/"keymap.json")
+        km=read(wgd(core) / "keymap.json")
         plan["nodes"].append(dict(plan["nodes"][0],key="below"))
         plan["edges"].append({"from":"a","to":"below"})
-        write(core/"plan.json",plan)
+        write(wgd(core) / "plan.json",plan)
         km["collab"]={"project":"p","page":"https://page.invalid","workspace":"shared:test","name":"Example",
                       "version":1,"settings":{"workspace":"default","team":"EX","slug":"wf"},
-                      "plan_sha":hashlib.sha256((core/"plan.json").read_bytes()).hexdigest()}
+                      "plan_sha":hashlib.sha256((wgd(core) / "plan.json").read_bytes()).hexdigest()}
         km["nodes"]["below"]={"id":"issue-b","identifier":"EX-2","branch":lower,"pr":"2"}
         km["run"]["nodes"]["a"]={"agent":"codex","branch":"topic","parent":lower,"lower":lower,
                                  "state":"creating","job":"dispatch","step":"parent"}
@@ -342,14 +350,14 @@ print(json.dumps(r))
         km["run"]["nodes"]["below"]={"branch":"stale/local","code_done_head":base}
         below_issue["state"]={"name":"In Review","type":"started"}
         issue.update(state={"type":"unstarted","name":"Ready"},labels=page([]))
-        write(core/"keymap.json",km)
+        write(wgd(core) / "keymap.json",km)
         actions.append("claimed")
         run("dispatch","a")
         assert row()["parent"]==lower and row()["lower"]==lower
         below_issue["state"]={"name":"Done","type":"completed"}
         del km["run"]["nodes"]["below"]
         km["run"]["nodes"]["a"]=resume_row
-        write(core/"keymap.json",km)
+        write(wgd(core) / "keymap.json",km)
         issue.update(state={"type":"started","name":"In Progress"},labels=page([{"id":"new","name":"agent:codex"}]))
         metadata=subprocess.check_output(["git","hash-object","-w","--stdin"],cwd=work,
                                          input=json.dumps({"parentBranchName":lower}).encode()).decode().strip()
@@ -384,7 +392,7 @@ print(json.dumps(r))
             git("add",name)
             git("commit","-qm","child "+name)
         assert git("merge-base","topic",lower)==base
-        km=read(core/"keymap.json")
+        km=read(wgd(core) / "keymap.json")
         del km["collab"]
         km["run"]["nodes"]["below"]={"code_done_head":fork}
         def instruction(revision):
@@ -394,10 +402,10 @@ print(json.dumps(r))
             git("update-ref","refs/branch-metadata/topic",blob)
             km["run"]["nodes"]["a"]={"branch":"topic","parent":lower,"lower":lower,"pr":"1",
                                      "agent":"codex","dispatch":"old","path":str(work)}
-            write(core/"keymap.json",km)
+            write(wgd(core) / "keymap.json",km)
             issue["labels"]=page([])
             run("claim","a","restack")
-            spec=(core/"specs/a-restack.md").read_text()
+            spec=(wgd(core)/"specs/a-restack.md").read_text()
             return spec.split("; refresh: ",1)[1].split(", then st branch reparent",1)[0].split()
         correct=["git","rebase","--onto","origin/main",fork]
         emitted=instruction(fork)
@@ -412,22 +420,22 @@ print(json.dumps(r))
         git("push","-q","origin","main:refs/heads/release")
         for role in ["sync","hotfix"]:
             plan["nodes"][0]["role"]=role
-            write(core/"plan.json",plan)
+            write(wgd(core) / "plan.json",plan)
             assert instruction(fork)==["git","rebase","--onto","origin/release",fork]
-            text=(core/"specs/a-restack.md").read_text()
+            text=(wgd(core)/"specs/a-restack.md").read_text()
             assert f"target release at {base}; base: {role}; parent merged: yes" in text
             assert row()["lower"]=="origin/main"
             # If the recorded parent is already the bottom, the merged node below
             # must not trigger a second reparent to the release pin.
             km["run"]["nodes"]["a"].update(parent="main",lower="main")
             issue["labels"]=page([])
-            write(core/"keymap.json",km)
+            write(wgd(core) / "keymap.json",km)
             run("claim","a","restack")
-            assert f"target release at {base}; base: {role}; parent merged: no" in (core/"specs/a-restack.md").read_text()
+            assert f"target release at {base}; base: {role}; parent merged: no" in (wgd(core)/"specs/a-restack.md").read_text()
             assert row()["lower"]=="main"
         del plan["nodes"][0]["role"]
         plan["phases"][0]["target"]="frozen"
-        write(core/"plan.json",plan)
+        write(wgd(core) / "plan.json",plan)
         metadata=subprocess.check_output(["git","hash-object","-w","--stdin"],cwd=work,
                                          input=b'{"sourceRemote":"origin","frozen":true}').decode().strip()
         git("update-ref","refs/branch-metadata/frozen",metadata)
@@ -435,8 +443,8 @@ print(json.dumps(r))
         git("push","-q","origin",squash+":refs/heads/frozen")
         assert instruction(fork)==["git","rebase","--onto","origin/frozen",fork]
         assert git("rev-parse","frozen")==squash
-        assert f"target frozen at {squash}; base: frozen;" in (core/"specs/a-restack.md").read_text()
-        claim_events=[entry for line in (core/"journal.jsonl").read_text().splitlines()
+        assert f"target frozen at {squash}; base: frozen;" in (wgd(core)/"specs/a-restack.md").read_text()
+        claim_events=[entry for line in (wgd(core) / "journal.jsonl").read_text().splitlines()
                       if (entry:=json.loads(line))["kind"]=="claim"]
         assert any(e["command"]=="dispatch" and e["changes"]["claim"]==[None,"agent:codex"] for e in claim_events)
         assert any(e["command"]=="done" and e["changes"]["claim"]==["agent:codex",None] for e in claim_events)
@@ -445,7 +453,7 @@ print(json.dumps(r))
         git("config","remote.origin.fetch","+refs/heads/main:refs/remotes/origin/main")
         git("update-ref","refs/remotes/origin/frozen",base)
         issue["labels"]=page([])
-        write(core/"keymap.json",km)
+        write(wgd(core) / "keymap.json",km)
         assert "differ after the base refresh" in run("claim","a","restack",code=2).stderr
         assert row()["lower"]==lower
         notice=root/"work file"

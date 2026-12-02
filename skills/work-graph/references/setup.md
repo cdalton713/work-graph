@@ -2,7 +2,8 @@
 
 | Item | Location |
 |---|---|
-| `<plan-dir>` | The effort's `<slug>-core` coordinator worktree; branch `<prefix><slug>-core` (config `branch_prefix`) |
+| `<plan-dir>` | The effort's `<slug>-core` coordinator worktree; branch `<prefix><slug>-core` (config `branch_prefix`). Give this path to each `wg` command. |
+| `<plan-dir>/.wg/` | The work-graph files of the effort: each file below. `wg` adds `.wg/` to the repository's `.gitignore` when the line is missing. An older wg kept these files at the worktree root; the first `wg` command moves them into `.wg/`. |
 | `PLAN.md` | Flowchart, phase table, project link, `## Notes` (recovery.md "Run state") |
 | `plan.json` | The graph: effort, phases, nodes, edges ([graph.md](graph.md#planjson)) |
 | `keymap.json` | Written by `wg` only: project, phase milestones, key → issue id, identifier, node card, and what `wg next` last published for the page; the id of the `work-graph status` document; the run rows |
@@ -29,7 +30,7 @@ See [Run the hosted service](../../../README.md#run-the-hosted-service) for serv
 
 ## Plan location
 
-Select or create the `<slug>-core` coordinator worktree through Orca before writing the plan: `orca worktree list --json`, else `orca worktree create --name <slug>-core --branch <prefix><slug>-core --no-parent --base-branch origin/<target> --setup skip --json`. It is the only top-level workspace of the effort; every lane parent, spike, and integration workspace nests under it. `wg load --apply` gives it the name of the Linear project as its display name in Orca; its path and its branch stay `<slug>-core`, so find it by its path. Reuse it for the core lane parent when the names match. Keep `PLAN.md`, `plan.json`, `keymap.json`, `journal.jsonl`, `journal.1.jsonl`, `evidence/`, and `specs/` together at its root. Do not commit them unless the human asks; never commit the journal files. If `keymap.json` is lost, follow recovery.md "Failure" before any `wg load --apply`.
+Select or create the `<slug>-core` coordinator worktree through Orca before writing the plan: `orca worktree list --json`, else `orca worktree create --name <slug>-core --branch <prefix><slug>-core --no-parent --base-branch origin/<target> --setup skip --json`. It is the only top-level workspace of the effort; every lane parent, spike, and integration workspace nests under it. `wg load --apply` gives it the name of the Linear project as its display name in Orca; its path and its branch stay `<slug>-core`, so find it by its path. Reuse it for the core lane parent when the names match. Keep `PLAN.md`, `plan.json`, `keymap.json`, `journal.jsonl`, `journal.1.jsonl`, `evidence/`, and `specs/` together in its `.wg/` folder. Git ignores that folder: do not commit these files. If `keymap.json` is lost, follow recovery.md "Failure" before any `wg load --apply`.
 
 To set up a coordinator worktree for a shared project, use `wg join`.
 Follow [Join as a collaborator](collab.md#join-as-a-collaborator) for the page

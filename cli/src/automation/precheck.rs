@@ -61,7 +61,10 @@ pub fn wake(
     let coordinators = alive
         .iter()
         .map(|a| Path::new(text(&a["path"])))
-        .filter(|p| p.join("plan.json").is_file() && p.join("keymap.json").is_file())
+        .filter(|p| {
+            let files = crate::state::files(p);
+            files.join("plan.json").is_file() && files.join("keymap.json").is_file()
+        })
         .collect::<HashSet<_>>();
     if coordinators.len() >= 2 {
         return Ok(Decision::Skip(format!(

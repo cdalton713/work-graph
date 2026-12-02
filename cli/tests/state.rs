@@ -96,7 +96,11 @@ fn config_matches_python_with_isolated_files() {
             fs::write(root.join("c.json"), contents).unwrap();
         }
         if let Some(effort) = effort {
-            fs::write(root.join("plan.json"), format!(r#"{{"effort":{effort}}}"#)).unwrap();
+            fs::write(
+                wgd(root).join("plan.json"),
+                format!(r#"{{"effort":{effort}}}"#),
+            )
+            .unwrap();
         }
         let mut python = Command::new("python3");
         python.args(["-I", REFERENCE]);
@@ -148,7 +152,7 @@ fn interrupted_python_writer_releases_lock_and_preserves_keymap() {
     };
     use wg::state::{PlanLock, load_keymap};
     let root = tempdir().unwrap();
-    let path = root.path().join("keymap.json");
+    let path = wgd(root.path()).join("keymap.json");
     fs::write(&path, r#"{"legacy":"kept"}"#).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let mut child = Command::new("python3")
@@ -224,10 +228,10 @@ except TimeoutError:
 #[test]
 fn reads_rotated_and_current_journal_in_order() {
     let dir = tempdir().unwrap();
-    let fixture = include_str!("../../tests/cli-parity/fixture/journal.jsonl");
-    fs::write(dir.path().join("journal.1.jsonl"), fixture).unwrap();
+    let fixture = include_str!("../../tests/cli-parity/fixture/.wg/journal.jsonl");
+    fs::write(wgd(dir.path()).join("journal.1.jsonl"), fixture).unwrap();
     fs::write(
-        dir.path().join("journal.jsonl"),
+        wgd(dir.path()).join("journal.jsonl"),
         fixture.replace("idle", "ready"),
     )
     .unwrap();
@@ -303,12 +307,12 @@ fn resolves_workspace_pages_and_local_shared_plan() {
     fs::create_dir_all(root.join(".config/work-graph")).unwrap();
     fs::write(root.join(".config/work-graph/config.json"),r#"{"page_url":"https://global.invalid","workspaces":[{"team":"EX"},{"id":"other","team":"B","page_url":"https://workspace.invalid/"}]}"#).unwrap();
     fs::write(
-        root.join("plan.json"),
+        wgd(root).join("plan.json"),
         r#"{"effort":{"name":"Example","workspace":"old","team":"old"},"legacy":"keep"}"#,
     )
     .unwrap();
     fs::write(
-        root.join("keymap.json"),
+        wgd(root).join("keymap.json"),
         r#"{"collab":{"settings":{"workspace":"other","extra":1}}}"#,
     )
     .unwrap();
@@ -373,7 +377,7 @@ print(wg['plan_file_sha'](p))
         result.stdout
     };
     let original_hash = hashes(script);
-    let paths = ["plan.json", "keymap.json"].map(|f| dir.join(f));
+    let paths = ["plan.json", "keymap.json"].map(|f| wgd(dir).join(f));
     let original = paths.each_ref().map(|p| fs::read(p).unwrap());
     let lock = PlanLock::acquire(dir, None).unwrap();
     let config = Config::read(dir.join("absent")).unwrap();
@@ -386,4 +390,10 @@ print(wg['plan_file_sha'](p))
             "import pathlib,runpy,sys; print(runpy.run_path(sys.argv[1])['plan_file_sha'](pathlib.Path(sys.argv[2])))"
         )
     );
+}
+
+fn wgd(dir: &std::path::Path) -> std::path::PathBuf {
+    let folder = dir.join(".wg");
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
 }

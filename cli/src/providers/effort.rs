@@ -37,7 +37,7 @@ impl<G: std::borrow::Borrow<PlanLock>> Effort<G> {
         }
     }
     fn bytes(&self) -> Result<Option<Vec<u8>>> {
-        match fs::read(self.dir.join("plan.json")) {
+        match fs::read(state::files(&self.dir).join("plan.json")) {
             Ok(v) => Ok(Some(v)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(err(e)),
@@ -89,13 +89,14 @@ impl<G: std::borrow::Borrow<PlanLock>> Effort<G> {
     }
     fn write_text(&self, name: &str, data: &[u8]) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let mut file = tempfile::NamedTempFile::new_in(&self.dir).map_err(err)?;
+        let folder = state::files_for_write(&self.dir).map_err(err)?;
+        let mut file = tempfile::NamedTempFile::new_in(&folder).map_err(err)?;
         file.write_all(data).map_err(err)?;
         file.as_file()
             .set_permissions(fs::Permissions::from_mode(0o644))
             .map_err(err)?;
         file.as_file().sync_all().map_err(err)?;
-        file.persist(self.dir.join(name)).map_err(err)?;
+        file.persist(folder.join(name)).map_err(err)?;
         Ok(())
     }
 }

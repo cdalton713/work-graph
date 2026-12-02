@@ -1,6 +1,6 @@
 # Worker spec templates
 
-`wg dispatch` and `wg claim` fill these sections and write the result to `<plan-dir>/specs/`. The coordinator does not paste or fill them by hand. Each `{name}` is a value that `wg` supplies; `wg` stops if a name has no value.
+`wg dispatch` and `wg claim` fill these sections and write the result to `<plan-dir>/.wg/specs/`. The coordinator does not paste or fill them by hand. Each `{name}` is a value that `wg` supplies; `wg` stops if a name has no value.
 
 A dispatch spec (`wg dispatch`) starts with one line that gives the time when `wg` wrote it. After the `task` or `spike` section, it has these sections, so that the worker makes no Linear call to start:
 

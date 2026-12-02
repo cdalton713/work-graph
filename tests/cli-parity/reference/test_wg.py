@@ -42,6 +42,13 @@ spec.loader.exec_module(wg)
 wg.LINK_TOKEN_FILE = TEST_CONFIG.parent / "absent-link-token"
 
 
+def wgd(directory):
+    """The .wg folder of the effort at `directory`, created for a fixture."""
+    folder = Path(directory) / ".wg"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
 class SetupTests(unittest.TestCase):
     def setUp(self):
         self.team = None
@@ -509,7 +516,7 @@ class DirTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def write_plan(self):
-        wg.save_json(self.d / "plan.json", self.p)
+        wg.save_json(wgd(self.d) / "plan.json", self.p)
 
     def keymap(self, keys=None, rows=None):
         keys = keys if keys is not None else [n["key"] for n in self.p["nodes"]]
@@ -688,7 +695,7 @@ Generated from plan.json by `wg load`. Change plan.json, not this comment."""
         self.p["nodes"][1]["issue"] = "CD-50"
         self.p["nodes"].append(node("ops", "ops"))
         self.p["edges"].extend([edge("sp", "ops"), edge("ops", "mp")])
-        (self.d / "keymap.json").touch()
+        (wgd(self.d) / "keymap.json").touch()
         project = {"id": "project", "url": "https://example.test/project"}
         with patch.object(wg, "team_info", return_value=("cd", {}, {})), \
              patch.object(wg, "find_project", return_value=project), \
@@ -712,7 +719,7 @@ Generated from plan.json by `wg load`. Change plan.json, not this comment."""
         self.assertEqual(km["milestones"], {"1": "p1"})
         self.assertEqual(set(km["nodes"]), {"a", "mp", "sp"})
         self.assertEqual(km["nodes"]["a"]["card"], {"id": "card", "sha": SHA})
-        journal = [json.loads(line) for line in (self.d / "journal.jsonl").read_text().splitlines()]
+        journal = [json.loads(line) for line in (wgd(self.d) / "journal.jsonl").read_text().splitlines()]
         self.assertEqual([(e["command"], e["key"], e["kind"], e["changes"]) for e in journal],
                          [("load", "@baseline", "baseline", {}),
                           ("load", "a", "issue", {"issue": [None, "ENG-42"]}),
@@ -833,9 +840,9 @@ Generated from plan.json by `wg load`. Change plan.json, not this comment."""
         with patch.object(wg, "team_info", return_value=("cd", {"Todo": "todo", "Ready": "ready"}, {})), \
              patch.object(wg, "fetch_nodes", return_value=live), \
              patch.object(wg, "gql", side_effect=lambda q, v: {"issueUpdate": {"success": v["id"] == "a"}}) as request:
-            (self.d / "journal.jsonl").unlink()
+            (wgd(self.d) / "journal.jsonl").unlink()
             out, err = self.call(wg.ready, self.d, self.p, True)
-        journal = [json.loads(line) for line in (self.d / "journal.jsonl").read_text().splitlines()]
+        journal = [json.loads(line) for line in (wgd(self.d) / "journal.jsonl").read_text().splitlines()]
         self.assertEqual([(e["command"], e["key"], e["changes"]) for e in journal if e["kind"] == "status"],
                          [("ready", "a", {"status": ["Todo", "Ready"]})])  # the move of mp was not confirmed
         self.assertIn("eng\t", out)
@@ -997,7 +1004,7 @@ Generated from plan.json by `wg load`. Change plan.json, not this comment."""
             update.assert_called_once_with("existing", {"projectId": "project", "title": "a", "projectMilestoneId": "p1"})
             self.assertEqual(wg.load_keymap(self.d)["nodes"]["a"]["identifier"], "CD-50")
             self.assertEqual(gql.call_count, 1)
-        journal = [json.loads(line) for line in (self.d / "journal.jsonl").read_text().splitlines()]
+        journal = [json.loads(line) for line in (wgd(self.d) / "journal.jsonl").read_text().splitlines()]
         self.assertIn(("load", "a", {"issue": [None, "CD-50"]}), [(e["command"], e["key"], e["changes"]) for e in journal])
 
     def test_orphans_reported_and_pruned_after_relations(self):
@@ -1341,7 +1348,7 @@ class BaseTests(DirTests):
 
     def cli(self, mode, phases, *flags, code=0):
         self.p["phases"] = phases
-        wg.save_json(self.plan_dir / "plan.json", self.p)
+        wg.save_json(wgd(self.plan_dir) / "plan.json", self.p)
         return self.call(wg.main, ["wg", mode, str(self.plan_dir), *flags], code=code)
 
     def test_base_fast_forwards_the_worktree_that_holds_the_branch(self):
@@ -1594,7 +1601,40 @@ class LocalTests(DirTests):
             self.assertEqual(json.load(before), {"old": True})
         self.assertEqual(json.loads(path.read_text()), {"new": True})
         self.assertEqual(path.stat().st_mode & 0o777, 0o640)
-        self.assertEqual(set(self.d.iterdir()), {path, self.d / "plan.json"})
+        self.assertEqual(set(self.d.iterdir()), {path, self.d / ".wg"})
+
+    def test_effort_files_move_into_the_folder_and_git_ignores_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".git").mkdir()
+            (root / ".gitignore").write_text("node_modules")
+            for name in ("plan.json", "keymap.json", "journal.jsonl", "plan.conflict-0123456789ab.json", "README.md"):
+                (root / name).write_text("{}")
+            (root / "specs").mkdir()
+            (root / "specs" / "a.md").write_text("spec")
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(wg.effort_files(root), root / ".wg")
+            for name in ("plan.json", "keymap.json", "journal.jsonl", "plan.conflict-0123456789ab.json", "specs/a.md"):
+                self.assertTrue((root / ".wg" / name).is_file(), name)
+                self.assertFalse((root / name).exists(), name)
+            self.assertTrue((root / "README.md").is_file())
+            self.assertEqual((root / ".gitignore").read_text(), "node_modules\n.wg/\n")
+            self.assertIn("moved plan.json, keymap.json, journal.jsonl, specs into", err.getvalue())
+
+    def test_a_new_effort_folder_adds_one_gitignore_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".git").mkdir()
+            (root / "specs").mkdir()
+            with contextlib.redirect_stderr(io.StringIO()):
+                wg.effort_files(root)
+                self.assertFalse((root / ".wg").exists())  # a folder without an effort keeps its files
+                self.assertTrue((root / "specs").is_dir())
+                wg.effort_files_for_write(root)
+            self.assertEqual((root / ".gitignore").read_text(), ".wg/\n")
+            (root / ".gitignore").write_text("/.wg\n")
+            wg._ignore_effort_files(root)
+            self.assertEqual((root / ".gitignore").read_text(), "/.wg\n")
 
     def test_run_show_json_with_key_returns_only_that_row(self):
         self.keymap(rows={"a": {"pr": "7"}, "mp": {"state": "done"}})
@@ -2837,7 +2877,7 @@ class JobTests(LaneTests):
     def worktree(self, *, branch="wg/ex-one-00-a", dirty="", ancestor=True, parent="main", effort=None, code=0,
                  linear=None, launch=None):
         rows = {"a": BRANCH | {"state": "creating", "job": "dispatch", "agent": "claude"} | (launch or {})}
-        (self.d / "specs" / "a.md").unlink(missing_ok=True)
+        (wgd(self.d) / "specs" / "a.md").unlink(missing_ok=True)
         values = {("branch", "--show-current"): branch, ("rev-parse", "HEAD"): SHA, ("status", "--porcelain"): dirty,
                   ("rev-parse", "--git-common-dir"): "/repo/.git"}
         with patch.object(wg, "git_output", side_effect=lambda *args, cwd=None: values[args]), \
@@ -2860,7 +2900,7 @@ class JobTests(LaneTests):
                 self.assertIn(f"FAIL {message}", out)
                 self.assertIn("CD-1: no worker spec", err)
                 self.assertEqual(self.row("a")["state"], "creating")
-                self.assertFalse((self.d / "specs" / "a.md").exists())
+                self.assertFalse((wgd(self.d) / "specs" / "a.md").exists())
 
     def test_printed_dispatch_uses_the_recorded_model_and_effort(self):
         out, _ = self.worktree(launch={"model": "example", "effort": "high"})
@@ -2869,7 +2909,7 @@ class JobTests(LaneTests):
     def test_dispatch_writes_the_spec_and_prints_the_worker_start(self):
         out, _ = self.worktree(effort={"baseline": f"{OTHER[:10]}: frontend:test"})
         self.assertEqual(self.effort["baseline"], f"{OTHER[:10]}: frontend:test")  # the coordinator's field stays
-        spec = self.d.resolve() / "specs" / "a.md"
+        spec = wgd(self.d.resolve()) / "specs" / "a.md"
         self.assertIn(f"spec {wg.shlex.quote(str(spec))}\n", out)
         self.assertIn(f"--task-title 'CD-1: a' --worktree id:<child-id> --agent claude --json\n", out)
         self.assertIn(" a dispatch=<dispatch_id> task=<task_id> worktree=<worktree id> run_id=<run_id>\n", out)
@@ -2896,7 +2936,7 @@ class JobTests(LaneTests):
 
         self.p["nodes"][0]["acceptance"] = "The spec has a design."
         self.worktree(linear=linear)
-        text = (self.d / "specs" / "a.md").read_text()
+        text = (wgd(self.d) / "specs" / "a.md").read_text()
         first, rest = text.split("\n", 1)
         self.assertRegex(first, r"^Written by `wg dispatch` at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ: a copy of Linear "
                                 r"issue `CD-1` and of the node `a` of plan\.json\. The issue stays the record\.$")
@@ -2905,7 +2945,7 @@ class JobTests(LaneTests):
                       "\n\n**Files**\n\n- owns `a/*`\n- shares `shared` (additive only)\n", rest)
         self.assertNotIn("Agent notes", text)
         self.assertNotIn("\n\n## Repository rules", text)
-        self.assertIn(f"2. Your dispatch spec {wg.shlex.quote(str(self.d.resolve() / 'specs' / 'a.md'))} holds the design",
+        self.assertIn(f"2. Your dispatch spec {wg.shlex.quote(str(self.d.resolve() / '.wg' / 'specs' / 'a.md'))} holds the design",
                       text)
         self.assertNotIn("get_issue", text)
         self.assertNotIn("moon run", text)  # no lint command in the config or the plan: no lint step
@@ -2913,7 +2953,7 @@ class JobTests(LaneTests):
 
         self.p["effort"] |= {"lint": ["moon", "run", ":lint", "--base", "{lower}"], "rules": "Run no moon.\n"}
         self.worktree(linear=linear)
-        text = (self.d / "specs" / "a.md").read_text()
+        text = (wgd(self.d) / "specs" / "a.md").read_text()
         self.assertIn("in this order: one lint of what your diff affects, `moon run :lint --base origin/main`; "
                       "commit, also what the lint fixed; then, with a clean tree, `", text)
         self.assertTrue(text.endswith("\n\n## Repository rules\n\nRun no moon.\n"))
@@ -2957,7 +2997,7 @@ class JobTests(LaneTests):
         out, _ = self.job(wg.claim, "a", "review", "codex", live={"a": "In Review", "s": "Done"}, rows={"a": row})
         self.assertEqual(self.updates, [("a", {"addedLabelIds": ["L-codex"]})])
         self.assertEqual(self.row("a"), BRANCH | {"pr": "7", "dispatch": "d1", "state": "starting", "job": "review", "agent": "codex"})
-        spec = self.d.resolve() / "specs" / "a-review.md"
+        spec = wgd(self.d.resolve()) / "specs" / "a-review.md"
         self.assertIn("claimed CD-1 agent:codex for job review\n", out)
         self.assertIn(f"  orca orchestration send --to dispatch:d1 --subject 'review: #7' --body \"$(cat {wg.shlex.quote(str(spec))})\"\n", out)
         self.assertIn(" a dispatch=<dispatch_id> task=<task_id>\n", out)
@@ -2976,7 +3016,7 @@ class JobTests(LaneTests):
         self.assertIn("orca orchestration worker-start --spec-file ", out)
         self.assertIn("--task-title 'CD-1: a' --worktree id:<child-id> --agent claude --json\n", out)
         self.assertIn(" a dispatch=<dispatch_id> task=<task_id> worktree=<worktree id> run_id=<run_id>\n", out)
-        text = (self.d / "specs" / "a-restack.md").read_text()
+        text = (wgd(self.d) / "specs" / "a-restack.md").read_text()
         self.assertTrue(text.startswith("**Task:** Linear issue `CD-1`"))
         self.assertIn("Restack: `target main at abc; base: frozen; parent merged: yes`.", text)
         self.assertNotRegex(text, r"\{[a-z_]+\}")
@@ -3109,17 +3149,17 @@ class JobTests(LaneTests):
         with patch.object(wg, "restack_line", return_value=line):
             self.job(wg.claim, "b", "restack", "codex", live={"a": "Merged", "b": "In Review", "s": "Done"}, rows=rows)
         self.assertEqual((self.row("b")["lower"], self.row("b")["parent"]), ("origin/main", "wg/ex-one-00-a"))
-        text = (self.d / "specs" / "b-restack.md").read_text()
+        text = (wgd(self.d) / "specs" / "b-restack.md").read_text()
         self.assertIn("diff base `origin/main`", text)
 
     def test_a_first_claim_of_an_adopted_node_writes_its_dispatch_spec(self):
         self.p["nodes"][0]["acceptance"] = "Adopted work."
         self.job(wg.claim, "a", "dispatch", "codex", live={"a": "In Progress", "s": "Done"}, rows={"a": BRANCH})
-        dispatch = (self.d / "specs" / "a.md").read_text()
+        dispatch = (wgd(self.d) / "specs" / "a.md").read_text()
         self.assertIn("## Node card\n\n**Acceptance**\n\nAdopted work.\n\n**Files**\n\n- owns `a/*`", dispatch)
-        text = (self.d / "specs" / "a-dispatch.md").read_text()
+        text = (wgd(self.d) / "specs" / "a-dispatch.md").read_text()
         self.assertTrue(text.startswith("**Task:**"))
-        self.assertIn(f"Your dispatch spec {wg.shlex.quote(str(self.d.resolve() / 'specs' / 'a.md'))}", text)
+        self.assertIn(f"Your dispatch spec {wg.shlex.quote(str(self.d.resolve() / '.wg' / 'specs' / 'a.md'))}", text)
         self.assertIn("**Job `dispatch`:**", text)
         self.assertNotIn("\n\n## Design", text)  # the job spec stays the contract, one header, and the work
 
@@ -3345,7 +3385,7 @@ class JobTests(LaneTests):
 
     def journaled(self, kind=None):
         """The journal entries of the command under test: the set-up writes of the test are command `wg`."""
-        path = self.d / "journal.jsonl"
+        path = wgd(self.d) / "journal.jsonl"
         entries = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
         path.unlink(missing_ok=True)
         return [(e["command"], e["key"], e["changes"]) for e in entries
@@ -3597,7 +3637,7 @@ class OneCommandTests(LaneTests):
                       f"--parent-worktree id:{self.lane_id} --setup run --json", calls[2])
         self.assertIn("--display-name 00 a --json", calls[3])
         self.assertEqual(calls[4], f"st branch track --parent main @{self.child}")
-        spec = self.d.resolve() / "specs" / "a.md"
+        spec = wgd(self.d.resolve()) / "specs" / "a.md"
         self.assertIn(f"--spec-file {spec} --task-title CD-1: a --worktree id:repo::{self.d / 'trees' / 'ex-one-00-a'} "
                       "--agent claude --environment local --model opus-x --json", calls[5])
         row = self.row("a")
@@ -3896,7 +3936,7 @@ class OneCommandTests(LaneTests):
     def test_a_pending_send_keeps_the_spec_it_sent(self):
         row = BRANCH | {"pr": "7", "dispatch": "d1", "path": "/w"}
         self.send(row, code=1, fail={"orchestration send": "lost-acted"})
-        spec = self.d.resolve() / "specs" / "a-review.md"
+        spec = wgd(self.d.resolve()) / "specs" / "a-review.md"
         sent = spec.read_text()
         work = self.d / "work.md"
         work.write_text("Other work.\n")
@@ -3986,7 +4026,7 @@ class OneCommandTests(LaneTests):
     def test_claim_send_appends_the_work_sends_the_job_and_records_the_new_ids(self):
         out, _ = self.send(BRANCH | {"pr": "7", "dispatch": "d1", "task": "t1", "worktree": "repo::x", "path": "/w"})
         self.assertEqual(out.splitlines(), ["claimed CD-1 agent:codex for job review", "started a dispatch=ctx_1 job=review"])
-        spec = self.d.resolve() / "specs" / "a-review.md"
+        spec = wgd(self.d.resolve()) / "specs" / "a-review.md"
         self.assertEqual(self.calls(), [f"orca orchestration send --to dispatch:d1 --subject review: #7 --body-file {spec} --json"])
         self.assertTrue(spec.read_text().endswith("\n\nFix the two review findings.\n"))
         row = self.row("a")
@@ -4066,7 +4106,7 @@ class OneCommandTests(LaneTests):
                           rows={"a": BRANCH | {"pr": "7", "dispatch": "d1"}})
         self.assertIn("# the work of this job is at its end; then:\n", out)
         self.assertIn("--body \"$(cat ", out)
-        self.assertTrue((self.d / "specs" / "a-review.md").read_text().endswith("\n\nRebase it.\n"))
+        self.assertTrue((wgd(self.d) / "specs" / "a-review.md").read_text().endswith("\n\nRebase it.\n"))
         self.assertEqual(self.calls(), [])
 
     def test_the_printed_form_finishes_a_claim_whose_move_failed(self):
@@ -4367,7 +4407,7 @@ class RehearsalTests(unittest.TestCase):
                           node("ops", "ops"), node("sp", "ship-point")],
                 "edges": [edge("b", "a"), edge("mp", "a"), edge("mp", "b"), edge("ops", "mp"), edge("sp", "ops")]}
         self.assertEqual(wg.check(plan), [])
-        wg.save_json(self.d / "plan.json", plan)
+        wg.save_json(wgd(self.d) / "plan.json", plan)
         wg.save_keymap(self.d, {"project": {"id": "project"}, "milestones": {"1": "p1"},
                                 "nodes": {k: {"id": k, "identifier": f"CD-{i + 1}"} for i, k in enumerate(keys)}})
         self.issues = {k: {"state": "Todo", "labels": set()} for k in keys}
@@ -4532,7 +4572,7 @@ class RehearsalTests(unittest.TestCase):
         self.assertEqual(self.issues["a"], {"state": "In Progress", "labels": {"agent:codex"}})
         path_a = self.orca_worktree("a", "main")
         self.assertIn("orca orchestration worker-start --spec-file", self.wg("dispatch", "a", "--worktree", str(path_a)))
-        self.assertIn("**Task:** Linear issue `CD-1` (https://linear.test/a), node `a`.", (self.d / "specs" / "a.md").read_text())
+        self.assertIn("**Task:** Linear issue `CD-1` (https://linear.test/a), node `a`.", (wgd(self.d) / "specs" / "a.md").read_text())
         self.assertEqual(self.next()[1:], ["do reconcile a CD-1: state=starting: no receipt of the job is recorded"])
         self.wg("started", "a", "dispatch=d1", "task=t1", "worktree=w1", "run_id=run_1")
         self.assertEqual(self.next()[1:], ["wait worker a CD-1: job=dispatch dispatch=d1"])
@@ -4882,7 +4922,7 @@ class NotifyTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()) as out:
             result = wg.notify_effort(self.d, self.p, self.lines if lines is None else lines, paused, list(asks))
         self.assertNotIn(self.URL, err.getvalue() + out.getvalue())
-        self.assertNotIn(self.URL, (self.d / "keymap.json").read_text())
+        self.assertNotIn(self.URL, (wgd(self.d) / "keymap.json").read_text())
         return result, err.getvalue()
 
     def effort(self):
@@ -5190,14 +5230,14 @@ class NotifyTests(unittest.TestCase):
             self.assertNotIn("token-in-stderr", err)
 
     def test_no_channels_or_a_paused_effort_send_nothing_and_keep_the_run_row(self):
-        before = (self.d / "keymap.json").read_text()
+        before = (wgd(self.d) / "keymap.json").read_text()
         self.assertEqual(self.notify(paused=True), (None, ""))
         with patch.dict(wg.CONFIG, {"notify": []}), patch.object(wg, "open_asks") as asks:
             self.assertEqual(self.notify(), (None, ""))
             self.assertEqual(wg.notify_effort(self.d, self.p, self.lines, False), None)
             asks.assert_not_called()
         self.assertFalse(self.posts)
-        self.assertEqual((self.d / "keymap.json").read_text(), before)
+        self.assertEqual((wgd(self.d) / "keymap.json").read_text(), before)
         self.assertEqual(wg.TICK_DEFAULT_CHANNEL, "notify" if wg.read_config()["notify"] else "none")
 
     def test_wg_next_and_the_tick_call_the_notice_after_publish(self):
@@ -5374,7 +5414,7 @@ class PublishTests(unittest.TestCase):
         path = home / "example-core"
         path.mkdir()
         p = self.p | {"nodes": self.p["nodes"] + [node("ship", kind="ship-point")]}
-        wg.save_json(path / "plan.json", p)
+        wg.save_json(wgd(path) / "plan.json", p)
         km = wg.load_keymap(self.d)
         km["nodes"]["ship"] = {"id": "is", "identifier": "CD-3"}
         km["run"]["nodes"] = {}
@@ -5478,7 +5518,7 @@ class PublishTests(unittest.TestCase):
 
     def test_tick_discards_stale_results_before_publishing(self):
         path = Path(self.d)
-        wg.save_json(path / "plan.json", self.p)
+        wg.save_json(wgd(path) / "plan.json", self.p)
         before = wg.load_keymap(path)
         changed = wg.load_keymap(path)
         changed["run"]["effort"]["wave"] = "b"
@@ -5489,7 +5529,7 @@ class PublishTests(unittest.TestCase):
 
     def test_tick_none_clears_pending_without_delivery(self):
         path = Path(self.d)
-        wg.save_json(path / "plan.json", self.p)
+        wg.save_json(wgd(path) / "plan.json", self.p)
         state = {"work/proj": {"members": {}}}
         items = {"ia": {"issue": "CD-1", "reason": "Needs Human"}}
         saved = []
@@ -5508,7 +5548,7 @@ class PublishTests(unittest.TestCase):
         for name, workspace in (("a", "home"), ("b", "work"), ("c", "work")):
             path = home / f"{name}-core"
             path.mkdir()
-            wg.save_json(path / "plan.json", {"effort": {"name": name, "workspace": workspace}})
+            wg.save_json(wgd(path) / "plan.json", {"effort": {"name": name, "workspace": workspace}})
             wg.save_keymap(path, {"project": {"id": name}, "nodes": {"a": {"id": "ia"}}})
 
         def refresh(path, plan, km, record, notify=False):
@@ -5533,7 +5573,7 @@ class PublishTests(unittest.TestCase):
         for name in ("a", "b", "c", "d", "e"):
             path = home / f"{name}-core"
             path.mkdir()
-            wg.save_json(path / "plan.json", {"effort": {"name": name}})
+            wg.save_json(wgd(path) / "plan.json", {"effort": {"name": name}})
             wg.save_keymap(path, {"project": {"id": name}, "nodes": {"a": {"id": "ia"}}})
 
         def refresh(path, plan, km, record, notify=False):
@@ -5885,12 +5925,12 @@ class HealthTests(DirTests):
     def test_a_journal_change_counts_and_the_quiet_fields_do_not(self):
         self.set_effort(health_at=utc_text(self.now), health="onTrack")
         later = self.now + 7 * 3600
-        with (self.d / wg.JOURNAL).open("a") as f:
+        with (wgd(self.d) / wg.JOURNAL).open("a") as f:
             f.write(json.dumps({"time": utc_text(self.now + 10), "command": "next", "key": "@effort", "kind": "run",
                                 "changes": {"page_contract_at": [None, "x"], "notified_0": [None, "y"]}}) + "\n")
         self.assertEqual(self.due(later), (False, "no change since the last check"))
         self.set_effort(health_started=None)
-        with (self.d / wg.JOURNAL).open("a") as f:
+        with (wgd(self.d) / wg.JOURNAL).open("a") as f:
             f.write(json.dumps({"time": utc_text(self.now + 20), "command": "move", "key": "a", "kind": "run",
                                 "changes": {"state": ["running", None]}}) + "\n")
         self.assertEqual(self.due(later), (True, "the effort changed since the last check"))
@@ -6043,7 +6083,7 @@ class HealthTests(DirTests):
     def test_the_prompt_is_read_only_and_names_the_report(self):
         prompt = wg.health_prompt("/plans/x-core", "/plans/x-health")
         for text in ("read only", "WG_LINK=off", "`wg explain health-check`", "wg health /plans/x-core --report",
-                     "/plans/x-health/.wg-health/"):
+                     "/plans/x-health/.wg/health/"):
             self.assertIn(text, prompt)
         self.assertIn("health-check", wg.EXPLAIN)
 
@@ -6293,7 +6333,7 @@ class LinkTests(unittest.TestCase):
                 configs = {}
                 for path, server in zip(plans, [bad, good, good]):
                     path.mkdir()
-                    (path / "plan.json").write_text("{}")
+                    (wgd(path) / "plan.json").write_text("{}")
                     wg.save_keymap(path, {"project": {"id": path.name}, "nodes": {}})
                     configs[path.name] = {"page_url": f"http://127.0.0.1:{server.socket.getsockname()[1]}"}
                 agents = [{"path": str(path), "orcaSessionId": path.name, "state": "working"} for path in plans]
@@ -6718,7 +6758,7 @@ class CommandTests(unittest.TestCase):
                                                                          "agents": agents}}], {}, self.d)
 
     def test_agents_from_the_page_go_in_the_plan(self):
-        wg.save_json(Path(self.d) / "plan.json", {"effort": {"name": "Example"}, "nodes": []})
+        wg.save_json(wgd(Path(self.d)) / "plan.json", {"effort": {"name": "Example"}, "nodes": []})
         worker = {"worker": {"agent": "codex", "model": "gpt-6.1-sol", "effort": "high"}}
         self.assertEqual(self.agents(worker), ([("note", "agents @effort -: set on the page: coordinator default; "
                                                          "worker codex gpt-6.1-sol high")], ["ag"]))
@@ -6732,7 +6772,7 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("agents", wg.load_plan(self.d)["effort"])
 
     def test_a_shared_plan_asks_for_wg_load(self):
-        wg.save_json(Path(self.d) / "plan.json", {"effort": {"name": "Example"}, "nodes": []})
+        wg.save_json(wgd(Path(self.d)) / "plan.json", {"effort": {"name": "Example"}, "nodes": []})
         km = wg.load_keymap(self.d)
         km["collab"] = {"name": "Example"}
         wg.save_keymap(self.d, km, sync=False)
@@ -6741,7 +6781,7 @@ class CommandTests(unittest.TestCase):
         self.assertIn(f"run `wg load {self.d} --apply` to share the plan", text)
 
     def test_invalid_agents_change_nothing(self):
-        wg.save_json(Path(self.d) / "plan.json", {"effort": {"name": "Example"}, "nodes": []})
+        wg.save_json(wgd(Path(self.d)) / "plan.json", {"effort": {"name": "Example"}, "nodes": []})
         self.assertEqual(self.agents({"worker": {"effort": "high"}})[0],
                          [("note", "agents @effort -: not changed (agents.worker.effort: needs a model)")])
         self.assertEqual(self.agents("codex")[0], [("note", "agents @effort -: not changed (agents: must be an object)")])
@@ -6837,8 +6877,8 @@ class WakeTests(unittest.TestCase):
         third = Path(self.tmp.name, "third-core")
         for path in (other, third):
             path.mkdir()
-            (path / "plan.json").write_text("{}")
-            (path / "keymap.json").write_text("{}")
+            (wgd(path) / "plan.json").write_text("{}")
+            (wgd(path) / "keymap.json").write_text("{}")
         self.agents = [{"path": str(other)}, {"path": str(third)}]
         self.assertEqual(self.wake(), (False, "2 coordinator agents run on this machine (limit 2)"))
         self.agents = []
@@ -6885,8 +6925,8 @@ class ProgressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             wg.save_keymap(d, {"project": {"id": "p"}, "milestones": {}, "nodes": {"a": {"id": "ia", "identifier": "CD-1"}, "b": {"id": "ib", "identifier": "CD-2"}},
                                "run": {"effort": {}, "nodes": {"a": {"job": "review", "state": "running", "started_at": "2026-11-20T10:00:00Z"}, "b": {"branch": "x"}}}})
-            (Path(d) / "evidence").mkdir()
-            (Path(d) / "evidence" / "a.json").write_text(json.dumps({"key": "a", "sha": "abcdef123", "exit": 1}))
+            (wgd(Path(d)) / "evidence").mkdir()
+            (wgd(Path(d)) / "evidence" / "a.json").write_text(json.dumps({"key": "a", "sha": "abcdef123", "exit": 1}))
             self.assertEqual(wg.progress_nodes(d), [{"key": "a", "issue": "CD-1", "job": "review", "state": "running", "ci": None,
                                                      "evidence": "fail (exit 1) on abcdef1", "at": "2026-11-20T10:00:00Z"}])
 
@@ -7825,23 +7865,23 @@ class JournalTests(DirTests):
             wg.journal(self.d, command, key, changes, kind=kind)
 
     def lines(self, baseline=False):
-        entries = [json.loads(line) for line in (self.d / "journal.jsonl").read_text().splitlines()]
+        entries = [json.loads(line) for line in (wgd(self.d) / "journal.jsonl").read_text().splitlines()]
         return [e for e in entries if baseline or e["kind"] != "baseline"]
 
     def test_run_set_journals_each_changed_field_but_no_secret_and_no_same_value(self):
         self.keymap(rows={"a": {"pr": "7", "review": "requested"}})
-        (self.d / "journal.jsonl").unlink()
+        (wgd(self.d) / "journal.jsonl").unlink()
         with patch.object(wg, "sync_card", return_value=False):
             self.call(wg.main, ["wg", "run", "set", str(self.d), "a", "pr=7", "review=", "api_key=s3cret", "round=2"])
         self.assertEqual([(e["command"], e["key"], e["kind"], e["changes"]) for e in self.lines()],
                          [("run set", "a", "run", {"review": ["requested", None], "round": [None, "2"]})])
-        self.assertNotIn("s3cret", (self.d / "journal.jsonl").read_text())
+        self.assertNotIn("s3cret", (wgd(self.d) / "journal.jsonl").read_text())
         self.assertRegex(self.lines()[0]["time"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 
     def test_a_journal_failure_is_a_warning_and_the_command_succeeds(self):
         self.keymap(rows={"a": {}})
-        (self.d / "journal.jsonl").unlink()
-        (self.d / "journal.jsonl").mkdir()
+        (wgd(self.d) / "journal.jsonl").unlink()
+        (wgd(self.d) / "journal.jsonl").mkdir()
         with patch.object(wg, "sync_card", return_value=False):
             out, err = self.call(wg.run_set, self.d, self.p, "a", ["pr=9"])
         self.assertEqual(out, "pr=9\n")
@@ -7853,16 +7893,16 @@ class JournalTests(DirTests):
         with patch.object(wg, "JOURNAL_LIMIT", 400):
             for n in range(6):
                 self.entry(f"2026-01-01T00:0{n}:00", "a", {"pr": [None, str(n)]})
-        old = [json.loads(line) for line in (self.d / "journal.1.jsonl").read_text().splitlines()]
+        old = [json.loads(line) for line in (wgd(self.d) / "journal.1.jsonl").read_text().splitlines()]
         self.assertTrue(old and self.lines())
-        self.assertLessEqual((self.d / "journal.jsonl").stat().st_size, 400)
+        self.assertLessEqual((wgd(self.d) / "journal.jsonl").stat().st_size, 400)
         self.assertEqual(self.lines(baseline=True)[0]["kind"], "baseline")  # the new file starts with a baseline
         self.assertEqual([e["changes"]["pr"][1] for e in wg.journal_entries(self.d) if e["kind"] == "run"][-len(self.lines()):],
                          [e["changes"]["pr"][1] for e in self.lines()])
 
     def test_log_prints_one_line_per_entry_newest_last_with_key_since_and_count(self):
         self.keymap(rows={})
-        (self.d / "journal.jsonl").unlink()
+        (wgd(self.d) / "journal.jsonl").unlink()
         for n in range(35):
             self.entry(f"2026-01-01T{n // 60:02d}:{n % 60:02d}:00", "a" if n % 2 else "mp", {"pr": [None, str(n)]})
         self.entry("2026-01-02T00:00:00", "a", {"status": ["Todo", "In Progress"]}, kind="status", command="move")
@@ -7880,7 +7920,7 @@ class JournalTests(DirTests):
         self.assertEqual(out.splitlines(), [lines[-1]])
         _, err = self.call(wg.log_command, self.d, self.p, None, "yesterday", 30, False, code=2)
         self.assertIn("invalid --since 'yesterday'", err)
-        with (self.d / "journal.jsonl").open("a") as f:
+        with (wgd(self.d) / "journal.jsonl").open("a") as f:
             f.write("not json\n")
         out, err = self.call(wg.main, ["wg", "log", str(self.d), "-n", "1"])
         self.assertEqual(out.splitlines(), [lines[-1]])
@@ -7891,7 +7931,7 @@ class JournalTests(DirTests):
         self.p["edges"].append(edge("mp", "b"))
         self.write_plan()
         self.keymap(rows={})
-        (self.d / "journal.jsonl").unlink()
+        (wgd(self.d) / "journal.jsonl").unlink()
         # a: the claim at 08:00, the worker starts at 10:00 (a split dispatch: setup resumed later).
         self.entry("2026-01-01T08:00:00", "a", {"job": [None, "dispatch"], "state": [None, "creating"]})
         self.entry("2026-01-01T10:00:00", "a", {"state": ["creating", "running"], "started_at": [None, "x"]})
@@ -7916,15 +7956,15 @@ class JournalTests(DirTests):
     def test_run_rebuild_starts_from_the_baseline_and_keeps_rows_the_journal_cannot_give(self):
         rows = {"a": {"branch": "wg/a", "dispatch": "d1", "state": "running"}}
         self.keymap(rows=rows)
-        (self.d / "journal.jsonl").unlink()
+        (wgd(self.d) / "journal.jsonl").unlink()
         # A journal with no baseline cannot give complete rows: nothing is changed.
-        (self.d / "journal.jsonl").write_text(json.dumps({"time": "2026-01-01T00:00:00Z", "command": "move", "key": "a",
+        (wgd(self.d) / "journal.jsonl").write_text(json.dumps({"time": "2026-01-01T00:00:00Z", "command": "move", "key": "a",
                                                           "kind": "status", "changes": {"status": ["Todo", "Ready"]}}) + "\n")
         _, err = self.call(wg.main, ["wg", "run", "rebuild", str(self.d), "--apply"], code=1)
         self.assertIn("the journal has no baseline line", err)
         self.assertEqual(wg.load_keymap(self.d)["run"]["nodes"], rows)
         # The first append of an effort that starts to use the journal writes the rows of that time.
-        (self.d / "journal.jsonl").unlink()
+        (wgd(self.d) / "journal.jsonl").unlink()
         self.entry("2026-01-01T10:00:00", "a", {"status": ["Todo", "In Progress"]}, kind="status")
         self.entry("2026-01-01T10:01:00", "@effort", {"wave": [None, "a"]})
         self.entry("2026-01-01T10:02:00", "a", {"review": [None, "clean"]})
@@ -7935,24 +7975,24 @@ class JournalTests(DirTests):
         self.assertEqual(out.splitlines(), ["from the baseline of 2026-01-01T10:00:00Z and the changes after it",
                                             "@effort\twave=a", "a\tbranch=wg/a dispatch=d1 review=clean",
                                             "dry run: add --apply to write these run rows to keymap.json"])
-        wg.save_json(self.d / "keymap.json", {"nodes": {}})
+        wg.save_json(wgd(self.d) / "keymap.json", {"nodes": {}})
         _, err = self.call(wg.main, ["wg", "run", "rebuild", str(self.d), "--apply"], code=1)
         self.assertIn("run wg load --adopt first", err)
         km = self.keymap()
         km["run"] = {"nodes": {"a": {"pr": "damaged"}}}
-        wg.save_json(self.d / "keymap.json", km)  # damaged outside wg: no journal line
+        wg.save_json(wgd(self.d) / "keymap.json", km)  # damaged outside wg: no journal line
         out, _ = self.call(wg.main, ["wg", "run", "rebuild", str(self.d), "--apply"])
         self.assertIn("wrote the run rows of 1 node(s) to keymap.json", out)
         self.assertEqual(wg.load_keymap(self.d)["run"],
                          {"effort": {"wave": "a"}, "nodes": {"a": {"branch": "wg/a", "dispatch": "d1", "review": "clean"}}})
-        self.assertEqual(json.loads((self.d / "keymap.run-before-rebuild.json").read_text())["nodes"], {"a": {"pr": "damaged"}})
+        self.assertEqual(json.loads((wgd(self.d) / "keymap.run-before-rebuild.json").read_text())["nodes"], {"a": {"pr": "damaged"}})
         self.assertEqual(self.lines()[-1]["command"], "run rebuild --apply")
 
     def test_the_journal_files_are_private_and_a_held_lock_only_delays_an_append(self):
         self.keymap(rows={})
-        (self.d / "journal.jsonl").unlink()
+        (wgd(self.d) / "journal.jsonl").unlink()
         self.entry("2026-01-01T00:00:00", "a", {"pr": [None, "1"]})
-        self.assertEqual(wg.stat.S_IMODE((self.d / "journal.jsonl").stat().st_mode), 0o600)
+        self.assertEqual(wg.stat.S_IMODE((wgd(self.d) / "journal.jsonl").stat().st_mode), 0o600)
         fd = wg.os.open(self.d, wg.os.O_RDONLY)  # another process that holds the plan lock
         try:
             wg.fcntl.flock(fd, wg.fcntl.LOCK_EX)
@@ -7967,11 +8007,11 @@ class JournalTests(DirTests):
 
     def test_run_reset_journals_the_removed_row_and_a_damaged_record_is_skipped(self):
         self.keymap(rows={"a": {"pr": "7"}})
-        (self.d / "journal.jsonl").unlink()
+        (wgd(self.d) / "journal.jsonl").unlink()
         with patch.object(wg, "sync_card", return_value=False):
             self.call(wg.main, ["wg", "run", "reset", str(self.d), "a"])
         self.assertEqual([(e["command"], e["key"], e["changes"]) for e in self.lines()], [("run reset", "a", {"pr": ["7", None]})])
-        with (self.d / "journal.jsonl").open("a") as f:
+        with (wgd(self.d) / "journal.jsonl").open("a") as f:
             for bad in ({"time": 5, "key": "a", "changes": {}}, {"time": "2026-01-01T00:00:00Z", "changes": {"pr": "7"}},
                         {"time": "2026-01-01T00:00:00Z", "kind": "baseline", "changes": {}}):
                 f.write(json.dumps(bad) + "\n")
@@ -8370,8 +8410,8 @@ class ContextLimitTests(LaneTests):
         other = self.d / "two-core"
         other.mkdir()
         self.git_repo(other)
-        (other / "plan.json").write_text("{}")
-        (other / "keymap.json").write_text(json.dumps({"nodes": {"a": {"id": "a"}}}))
+        (wgd(other) / "plan.json").write_text("{}")
+        (wgd(other) / "keymap.json").write_text(json.dumps({"nodes": {"a": {"id": "a"}}}))
         (other / ".claude").mkdir()
         (other / ".claude/settings.local.json").write_text('{"autoCompactWindow": 250000}')
         with patch.object(wg, "set_core_settings", SET_CONTEXT_LIMIT):
@@ -8457,8 +8497,8 @@ class ContextLimitTests(LaneTests):
         other = self.d / "other-core"
         other.mkdir()
         self.git_repo(other)
-        (other / "plan.json").write_text("{}")
-        (other / "keymap.json").write_text(json.dumps({"nodes": {"a": {"id": "a"}}}))
+        (wgd(other) / "plan.json").write_text("{}")
+        (wgd(other) / "keymap.json").write_text(json.dumps({"nodes": {"a": {"id": "a"}}}))
         (other / ".claude").mkdir()
         (other / ".claude/settings.local.json").write_text('{"autoCompactWindow": 250000}')
         check = wg.doctor_context([self.d, other], False)
@@ -8538,14 +8578,14 @@ class ContextLimitTests(LaneTests):
 
     def test_doctor_fix_writes_nothing_for_a_plan_that_is_not_json_or_a_keymap_with_no_nodes(self):
         self.git_repo()
-        (self.d / "plan.json").write_text("{not json")
-        (self.d / "keymap.json").write_text("")
+        (wgd(self.d) / "plan.json").write_text("{not json")
+        (wgd(self.d) / "keymap.json").write_text("")
         with patch.object(wg, "set_core_settings", SET_CONTEXT_LIMIT):
             lines = wg.doctor_context([self.d], True)()
             self.assertEqual([level for level, _ in lines], ["warn"])
             self.assertIn("not the plan directory of a loaded effort", lines[0][1])
-            (self.d / "plan.json").write_text("{}")
-            (self.d / "keymap.json").write_text('{"nodes": {}}')  # loaded keymaps have a node
+            (wgd(self.d) / "plan.json").write_text("{}")
+            (wgd(self.d) / "keymap.json").write_text('{"nodes": {}}')  # loaded keymaps have a node
             self.assertIn("nothing written", wg.doctor_context([self.d], True)()[0][1])
         self.assertFalse((self.d / ".claude").exists())
         self.assertFalse((self.d / ".codex").exists())
@@ -8805,7 +8845,7 @@ class CollaborativePlanTests(DirTests):
             with patch.object(wg, "git_output", side_effect=[str(self.d), entry, ""]):
                 self.join_cli(code=0)
         create.assert_not_called()
-        self.assertTrue((core / "keymap.json").exists())
+        self.assertTrue((wgd(core) / "keymap.json").exists())
 
     def join_linear(self):
         return {"teams": {"nodes": [{"id": "team"}]},
@@ -8858,7 +8898,7 @@ class CollaborativePlanTests(DirTests):
             self.assertNotIn("Next", out)
             with patch.object(Path, "write_text", side_effect=AssertionError("direct write")):
                 self.join_cli(code=0)
-        self.assertEqual((core / "PLAN.md").read_text().splitlines(), ["# Ex[31mampleNext by AdaSmith"])
+        self.assertEqual((wgd(core) / "PLAN.md").read_text().splitlines(), ["# Ex[31mampleNext by AdaSmith"])
 
     def test_join_rejects_unsafe_plan_fields_before_opening_checkout(self):
         self.join_fixture()
@@ -8888,7 +8928,7 @@ class CollaborativePlanTests(DirTests):
         with self.join_checkout() as core:
             for name in ("plan.json", "keymap.json", "PLAN.md"):
                 with self.subTest(name=name):
-                    path = core / name
+                    path = wgd(core) / name
                     path.write_text("local")
                     _, err = self.join_cli()
                     self.assertIn("already has plan files", err)
@@ -8976,7 +9016,7 @@ class CollaborativePlanTests(DirTests):
         preflight.assert_called_once()
         next_command.assert_called_once()
         self.assertIn("The owner keeps merge points, ship points, and deploys", out)
-        self.assertEqual((core / "PLAN.md").read_text(), "# Example by Ada\n")
+        self.assertEqual((wgd(core) / "PLAN.md").read_text(), "# Example by Ada\n")
         self.assertEqual(wg.load_plan(core), self.p)
         km = wg.load_keymap(core)
         self.assertEqual(km["project"], {"id": "project"})
@@ -9107,7 +9147,7 @@ class CollaborativePlanTests(DirTests):
 
     def test_claim_refusals_precede_linear_and_local_writes(self):
         fixture = self.dispatch_fixture()
-        before = (self.d / "keymap.json").read_bytes()
+        before = (wgd(self.d) / "keymap.json").read_bytes()
         claim = {"holder": "Ada", "job": "review", "leaseUntil": "2026-01-01T00:00:00Z"}
         with fixture, patch.object(wg, "issue_update") as write:
             for status, body, message in [
@@ -9126,7 +9166,7 @@ class CollaborativePlanTests(DirTests):
                         self.assertIn("review", str(error.exception))
                         self.assertIn(claim["leaseUntil"], str(error.exception))
             write.assert_not_called()
-        self.assertEqual((self.d / "keymap.json").read_bytes(), before)
+        self.assertEqual((wgd(self.d) / "keymap.json").read_bytes(), before)
         self.assertEqual(len(self.requests), 6)
         for index, (method, path, headers, body) in enumerate(self.requests):
             self.assertEqual((method, path), ("POST", "/api/projects/project/claims/a"))
@@ -9450,7 +9490,7 @@ class CollaborativePlanTests(DirTests):
         self.assertEqual(after["collab"]["version"], 2)
         self.assertEqual(after["nodes"]["a"]["branch"], "wg/remote-a")
         self.assertEqual(after["nodes"]["a"]["pr"], "7")
-        paths = [self.d / name for name in ("plan.json", "keymap.json")]
+        paths = [wgd(self.d) / name for name in ("plan.json", "keymap.json")]
         stamp = [p.stat().st_mtime_ns for p in paths]
         self.assertNotIn("note plan", self.cli("run show", "a")[0])
         self.assertEqual([p.stat().st_mtime_ns for p in paths], stamp)
@@ -9471,7 +9511,7 @@ class CollaborativePlanTests(DirTests):
         self.assertEqual(len(self.requests), count)
         out, _ = self.cli("pull", "--force")
         self.assertIn("discarded local", out)
-        self.assertIn("remote change", (self.d / "plan.json").read_text())
+        self.assertIn("remote change", (wgd(self.d) / "plan.json").read_text())
 
     def test_page_down_warns_on_read_and_refuses_load(self):
         self.cli("run show", "a")
@@ -9513,7 +9553,7 @@ class CollaborativePlanTests(DirTests):
         self.write_plan()
         self.km = wg.load_keymap(self.d)
         self.km["milestones"] = {}
-        wg.save_json(self.d / "keymap.json", self.km)
+        wg.save_json(wgd(self.d) / "keymap.json", self.km)
         self.data["keymap"]["milestones"] = {}
         self.enterContext(patch.object(wg, "team_info", return_value=(
             "team", {}, {"merge-point": "m", "ship-point": "s", "reviewed": "r"})))
@@ -9531,12 +9571,12 @@ class CollaborativePlanTests(DirTests):
             return {"viewer": {"id": "me"}}
 
         self.enterContext(patch.object(wg, "gql", side_effect=gql))
-        before = (self.d / "plan.json").read_bytes()
+        before = (wgd(self.d) / "plan.json").read_bytes()
         synced = wg.load_keymap(self.d)["collab"]
         self.race = self.remote_change
         _, err = self.cli("load", "--apply", code=2)
         self.assertIn("run wg pull", err)
-        self.assertEqual((self.d / "plan.json").read_bytes(), before)
+        self.assertEqual((wgd(self.d) / "plan.json").read_bytes(), before)
         after = wg.load_keymap(self.d)
         self.assertEqual(after["milestones"], {"1": "milestone"})
         self.assertEqual(after["collab"]["version"], synced["version"])
@@ -9561,8 +9601,8 @@ class CollaborativePlanTests(DirTests):
         peer_keymap = wg.load_keymap(self.d)
         peer_keymap["collab"]["workspace"] = "shared:member"
         peer_keymap["run"]["nodes"]["a"] = {"dispatch": "peer-dispatch"}
-        wg.save_json(peer / "keymap.json", peer_keymap)
-        (peer / "plan.json").write_bytes((self.d / "plan.json").read_bytes())
+        wg.save_json(wgd(peer) / "keymap.json", peer_keymap)
+        (wgd(peer) / "plan.json").write_bytes((wgd(self.d) / "plan.json").read_bytes())
 
         def race():
             self.version += 1
@@ -9618,7 +9658,7 @@ class CollaborativePlanTests(DirTests):
 
     def test_invalid_remote_plan_and_foreign_mappings_stay_off_disk(self):
         self.cli("share")
-        before = ((self.d / "plan.json").read_bytes(), (self.d / "keymap.json").read_bytes())
+        before = ((wgd(self.d) / "plan.json").read_bytes(), (wgd(self.d) / "keymap.json").read_bytes())
         original = json.dumps(self.data)
         for change, problem in [
             (lambda d: d["plan"]["nodes"][0].update(key=".."), "node key"),
@@ -9636,7 +9676,7 @@ class CollaborativePlanTests(DirTests):
                      patch.object(wg, "project_entries", return_value=[]):
                     _, err = self.cli("pull", code=2)
                 self.assertIn(problem, err)
-                self.assertEqual(((self.d / "plan.json").read_bytes(), (self.d / "keymap.json").read_bytes()), before)
+                self.assertEqual(((wgd(self.d) / "plan.json").read_bytes(), (wgd(self.d) / "keymap.json").read_bytes()), before)
 
     def test_pending_run_row_survives_outage_and_reaches_page(self):
         self.cli("share")
@@ -9650,7 +9690,7 @@ class CollaborativePlanTests(DirTests):
 
     def test_pending_run_row_does_not_publish_local_plan_edits(self):
         self.cli("share")
-        path = self.d / "plan.json"
+        path = wgd(self.d) / "plan.json"
         baseline = path.read_bytes()
         self.p["effort"]["summary"] = "unpublished"
         self.write_plan()
@@ -9712,7 +9752,7 @@ class CollaborativePlanTests(DirTests):
         save = wg.save_json
 
         def interrupted(path, value, *args, **kwargs):
-            if path == self.d / "plan.json":
+            if path == wgd(self.d) / "plan.json":
                 save(path, value, *args, **kwargs)
                 raise OSError("interrupted after plan write")
             return save(path, value, *args, **kwargs)
@@ -10262,7 +10302,7 @@ class DoctorTests(DirTests):
         old = "2026-01-01T00:00:00Z"
         self.keymap(rows={"a": {"review": "clean"}, "mp": {"state": "creating", "step": "claim"},
                           "sp": {"state": "running", "job": "review"}})
-        with (self.d / wg.JOURNAL).open("a") as f:
+        with (wgd(self.d) / wg.JOURNAL).open("a") as f:
             f.write(json.dumps({"time": old, "command": "dispatch", "key": "mp", "kind": "run",
                                 "changes": {"state": [None, "creating"]}}) + "\n")
         live = {"a": live_issue("In Progress", ["agent:codex"]), "mp": live_issue("In Progress"),
@@ -10342,7 +10382,7 @@ class DoctorTests(DirTests):
             # A plan that is not an object, or a phase with no key: one FAIL line, not a traceback.
             for bad in ([], {**self.p, "phases": [{"name": "no key", "target": "main"}]}):
                 with self.subTest(bad=bad):
-                    wg.save_json(self.d / "plan.json", bad)
+                    wg.save_json(wgd(self.d) / "plan.json", bad)
                     out, _ = self.call(wg.doctor, str(self.d), code=1)
                     self.assertTrue(out.splitlines()[-1].startswith("FAIL plan: "), out)
 
@@ -10400,7 +10440,7 @@ class WatchTests(unittest.TestCase):
         self.worker = self.root / "effort-1"
         self.d.mkdir()
         self.plan = {"effort": {"name": "Example"}}
-        (self.d / "plan.json").write_text("{}")
+        (wgd(self.d) / "plan.json").write_text("{}")
         self.km = {"project": {"id": "proj"}, "milestones": {}, "nodes": {"a": {"id": "ia", "identifier": "CD-1"}},
                    "run": {"effort": {}, "nodes": {"a": {"path": str(self.worker), "state": "running"}}}}
         wg.save_keymap(self.d, self.km)

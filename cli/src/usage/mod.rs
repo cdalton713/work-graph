@@ -206,7 +206,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         ));
     }
     let path = Path::new(&dir);
-    if !path.join("plan.json").is_file() {
+    if !crate::state::files(path).join("plan.json").is_file() {
         return Err(format!("no plan.json in {dir}"));
     }
     let start = since

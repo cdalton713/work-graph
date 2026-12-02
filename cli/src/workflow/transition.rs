@@ -521,9 +521,13 @@ fn suite(
     if phase.contains('/') {
         return Err("invalid phase key".into());
     }
-    let record = std::fs::read(dir.join("evidence").join(format!("@full-{phase}.json")))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let record = std::fs::read(
+        crate::state::files(dir)
+            .join("evidence")
+            .join(format!("@full-{phase}.json")),
+    )
+    .ok()
+    .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     let plan_dir = dir.canonicalize().map_err(|e| e.to_string())?;
     let hint = format!(
         "in a clean worktree at origin/{target}: wg evidence {} @full-{phase}",

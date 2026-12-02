@@ -240,7 +240,7 @@ fn autostart_prompt(plan_dir: &str, human: &str) -> String {
 }
 fn health_prompt(plan_dir: &str, worktree: &str) -> String {
     format!(
-        r#"You are the work-graph status check of the effort in {plan_dir}. `wg health` started you. You are read only: edit no file in {plan_dir} or in a repository, move no issue, add no comment or label, send no message to an agent, and run only the wg commands that references/health.md names, each with WG_LINK=off. Load the work-graph skill and read references/health.md (`wg explain health-check` prints it). Do its checks. Write the findings as JSON to a new file in {worktree}/.wg-health/, run `wg health {plan_dir} --report <file>` once, print its last line, and end."#
+        r#"You are the work-graph status check of the effort in {plan_dir}. `wg health` started you. You are read only: edit no file in {plan_dir} or in a repository, move no issue, add no comment or label, send no message to an agent, and run only the wg commands that references/health.md names, each with WG_LINK=off. Load the work-graph skill and read references/health.md (`wg explain health-check` prints it). Do its checks. Write the findings as JSON to a new file in {worktree}/.wg/health/, run `wg health {plan_dir} --report <file>` once, print its last line, and end."#
     )
 }
 

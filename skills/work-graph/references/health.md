@@ -43,7 +43,7 @@ You are read only. Edit no file in the plan directory or in a repository. Move n
 | `other` | Another fault that puts the effort at risk. |
 | `doctor-gap` | A fault above that a script could find. It files a request to add that check to `wg doctor`; it does not change the health value. |
 
-3. Write the findings to a new file in `<health worktree>/.wg-health/` as JSON:
+3. Write the findings to a new file in `<health worktree>/.wg/health/` as JSON:
 
 ```json
 {"summary": "One or two sentences on the state of the effort.",

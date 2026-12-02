@@ -61,7 +61,7 @@ Done when: `<slug>-core` exists, `wg` uses the selected workspace's key, and the
 
 ### 1. Draw the graph
 
-Set `effort.initiative` (graph.md "Initiatives"). Write `<plan-dir>/PLAN.md`: one Mermaid flowchart, a phase table (phase, target branch, ship environment, merge point, ship point, soak), and an empty `## Notes` section. Use [references/graph.md](references/graph.md) for the templates and [references/ordering.md](references/ordering.md) for targets, lanes, and ship chains.
+Set `effort.initiative` (graph.md "Initiatives"). Write `<plan-dir>/.wg/PLAN.md`: one Mermaid flowchart, a phase table (phase, target branch, ship environment, merge point, ship point, soak), and an empty `## Notes` section. Use [references/graph.md](references/graph.md) for the templates and [references/ordering.md](references/ordering.md) for targets, lanes, and ship chains.
 
 - Draw an edge only for a real order constraint. Each extra edge removes parallelism.
 - End each phase on a **shippable** state: after its ship point, prod works and the effort can stop. For live data, APIs, or schemas, shape phases as **expand → migrate → contract**.
@@ -75,7 +75,7 @@ Done when: every phase has a target, a merge point, and a ship point, every `tas
 <!-- explain: load -->
 ### 2. Load the graph
 
-Convert the flowchart to `<plan-dir>/plan.json` ([references/graph.md](references/graph.md#planjson)). Then:
+Convert the flowchart to `<plan-dir>/.wg/plan.json` ([references/graph.md](references/graph.md#planjson)). Then:
 
 ```bash
 wg check <plan-dir>                 # exit 0: no cycle, no orphan, lane rules hold

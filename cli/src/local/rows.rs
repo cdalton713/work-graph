@@ -345,8 +345,9 @@ fn rebuild(dir: &Path, p: &Value, km: &mut Value, apply: bool) -> Result<bool> {
         ));
     }
     if km["run"].as_object().is_some_and(|o| !o.is_empty()) {
-        let backup = dir.join("keymap.run-before-rebuild.json");
-        let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(ioerr)?;
+        let folder = crate::state::files_for_write(dir).map_err(ioerr)?;
+        let backup = folder.join("keymap.run-before-rebuild.json");
+        let mut temp = tempfile::NamedTempFile::new_in(&folder).map_err(ioerr)?;
         writeln!(
             temp,
             "{}",

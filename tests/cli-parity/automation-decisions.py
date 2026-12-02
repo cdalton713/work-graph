@@ -9,6 +9,13 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+
+def wgd(directory):
+    """The .wg folder of the effort at `directory`, created for a fixture."""
+    folder = Path(directory) / ".wg"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from services import Handler, fixture_service
@@ -28,6 +35,7 @@ def write(path, value):
 GH = r"""
 import json, os, re, sys
 from pathlib import Path
+
 root = Path(os.environ["HOME"])
 data = json.loads((root / "prs").read_text())
 args = sys.argv[1:]
@@ -255,8 +263,8 @@ class Services:
         h.reply({"data": result})
 
     def execute(self, binary, args, code=0):
-        write(self.dir / "plan.json", self.plan)
-        write(self.dir / "keymap.json", self.km)
+        write(wgd(self.dir) / "plan.json", self.plan)
+        write(wgd(self.dir) / "keymap.json", self.km)
         write(self.root / "prs", self.prs)
         (self.root / "calls").write_text("")
         self.claim_events.clear()
@@ -499,7 +507,7 @@ def publication(f):
         doc = json.loads(f.docs[0].split("```json\n")[1].split("\n```")[0])
         for key in ["at", "ran"]:
             doc.pop(key)
-        km = json.loads((f.dir / "keymap.json").read_text())
+        km = json.loads((wgd(f.dir) / "keymap.json").read_text())
         return proc.stdout, doc, list(f.cards), km["status_doc"]["sha"]
 
     expected = run(REFERENCE)

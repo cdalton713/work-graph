@@ -45,7 +45,7 @@ pub(super) fn apply(dir: &Path, agents: &Value) -> (String, String) {
     }
     let result = (|| -> std::io::Result<(Value, bool)> {
         let lock = PlanLock::acquire(dir, Some(Duration::from_secs(5)))?;
-        let text = std::fs::read_to_string(dir.join("plan.json"))?;
+        let text = std::fs::read_to_string(crate::state::files(dir).join("plan.json"))?;
         let mut plan: Value = serde_json::from_str(&text).map_err(std::io::Error::other)?;
         if !plan.is_object() {
             return Err(std::io::Error::other("plan.json is not an object"));
@@ -100,8 +100,10 @@ mod tests {
 
     fn effort(shared: bool) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join(crate::state::FOLDER);
+        std::fs::create_dir(&files).unwrap();
         std::fs::write(
-            dir.path().join("plan.json"),
+            files.join("plan.json"),
             "{\"effort\":{\"name\":\"Example\"},\"nodes\":[]}\n",
         )
         .unwrap();
@@ -110,11 +112,14 @@ mod tests {
         } else {
             "{}"
         };
-        std::fs::write(dir.path().join("keymap.json"), km).unwrap();
+        std::fs::write(files.join("keymap.json"), km).unwrap();
         dir
     }
     fn plan(dir: &Path) -> Value {
-        serde_json::from_str(&std::fs::read_to_string(dir.join("plan.json")).unwrap()).unwrap()
+        serde_json::from_str(
+            &std::fs::read_to_string(dir.join(crate::state::FOLDER).join("plan.json")).unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]

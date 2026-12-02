@@ -360,8 +360,102 @@ def die(msg, code=2):
     sys.exit(code)
 
 
+EFFORT_FOLDER = ".wg"  # the folder in the root of an effort's worktree that holds the work-graph files
+# The effort files that wg kept at the worktree root before the .wg folder.
+LEGACY_EFFORT_FILES = ("plan.json", "keymap.json", "PLAN.md", "journal.jsonl", "journal.1.jsonl",
+                       "keymap.run-before-rebuild.json", "evidence", "specs", ".wg-health")
+_EFFORT_FOLDERS_SEEN = set()
+
+
+def effort_files(plan_dir):
+    """The .wg folder of the effort whose worktree root is plan_dir. On the first use in a process, move the
+    effort files of an older wg from the root into the folder, and add .wg/ to the repository's .gitignore
+    when the folder exists."""
+    folder = Path(plan_dir) / EFFORT_FOLDER
+    key = str(plan_dir)
+    if key not in _EFFORT_FOLDERS_SEEN:
+        _EFFORT_FOLDERS_SEEN.add(key)
+        try:
+            _migrate_effort_files(Path(plan_dir))
+            _ignore_effort_files(Path(plan_dir))
+        except OSError as e:
+            print(f"wg: {folder}: {e}", file=sys.stderr)
+    return folder
+
+
+def effort_files_for_write(plan_dir):
+    """effort_files, created when it is missing."""
+    folder = effort_files(plan_dir)
+    if not folder.is_dir():
+        folder.mkdir(parents=True, exist_ok=True)
+        _ignore_effort_files(Path(plan_dir))
+    return folder
+
+
+def _legacy_effort(root):
+    return any(os.path.lexists(root / name) for name in ("plan.json", "keymap.json"))
+
+
+def _migrate_effort_files(root):
+    if not _legacy_effort(root):
+        return
+    # An older wg locks the root folder for each change; hold the same lock for the move.
+    fd = os.open(root, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if not _legacy_effort(root):
+            return
+        folder = root / EFFORT_FOLDER
+        folder.mkdir(parents=True, exist_ok=True)
+        moved = []
+        for name in LEGACY_EFFORT_FILES:
+            source = root / name
+            if not os.path.lexists(source):
+                continue
+            target = folder / (name[len(".wg-"):] if name.startswith(".wg-") else name)
+            if os.path.lexists(target):
+                print(f"wg: {source} and {target} both exist; wg reads {target} and leaves the old file",
+                      file=sys.stderr)
+                continue
+            os.rename(source, target)
+            moved.append(name)
+        for entry in os.listdir(root):
+            if entry.startswith("plan.conflict-") and entry.endswith(".json") \
+                    and not os.path.lexists(folder / entry):
+                os.rename(root / entry, folder / entry)
+        if moved:
+            print(f"wg: moved {', '.join(moved)} into {folder}", file=sys.stderr)
+    finally:
+        os.close(fd)
+
+
+def _ignore_effort_files(plan_dir):
+    """Add .wg/ to the .gitignore of the repository root that holds plan_dir, when the effort folder exists and
+    no line of that file names it."""
+    if not (plan_dir / EFFORT_FOLDER).is_dir():
+        return
+    root = next((p for p in (plan_dir, *plan_dir.parents) if os.path.exists(p / ".git")), None)
+    if root is None:
+        return
+    path = root / ".gitignore"
+    sub = "" if plan_dir == root else str(plan_dir.relative_to(root))
+    line = f"/{sub}/{EFFORT_FOLDER}/" if sub else f"{EFFORT_FOLDER}/"
+    try:
+        current = path.read_text()
+    except FileNotFoundError:
+        current = ""
+    names = () if sub else (".wg", ".wg/", "/.wg", "/.wg/")
+    if any(l.strip() in (line, line.rstrip("/")) or l.strip() in names for l in current.splitlines()):
+        return
+    with open(path, "a") as f:
+        if current and not current.endswith("\n"):
+            f.write("\n")
+        f.write(line + "\n")
+    print(f"wg: added {line} to {path}", file=sys.stderr)
+
+
 def load_plan(plan_dir, *, strict=False):
-    p = Path(plan_dir) / "plan.json"
+    p = effort_files(plan_dir) / "plan.json"
     try:
         plan = json.loads(p.read_text())
     except FileNotFoundError:
@@ -450,7 +544,7 @@ def linear_key(workspace=None):
 
 
 def keymap_path(plan_dir):
-    return Path(plan_dir) / "keymap.json"
+    return effort_files(plan_dir) / "keymap.json"
 
 
 def load_keymap(plan_dir):
@@ -468,6 +562,7 @@ def save_keymap(plan_dir, km, *, sync=True):
     except (OSError, ValueError):
         before = None  # a damaged file: its rows are not known, so no change can be journaled
     pending = False
+    effort_files_for_write(plan_dir)
     if sync and before and before.get("collab") and km.get("collab"):
         share_branch_and_pr(before, km)
         old = shared_keymap(before)
@@ -495,6 +590,7 @@ def plan_lock(plan_dir, wait=None):
     if key in held:
         yield
         return
+    effort_files(plan_dir)  # move older effort files before the lock: the move takes the same lock
     fd = os.open(plan_dir, os.O_RDONLY)
     token = None
     try:
@@ -611,7 +707,7 @@ def journal(plan_dir, command, key, changes, kind="run"):
     try:
         line = json.dumps(entry, sort_keys=True) + "\n"
         with plan_lock(plan_dir, wait=JOURNAL_WAIT):
-            path = Path(plan_dir) / JOURNAL
+            path = effort_files_for_write(plan_dir) / JOURNAL
             if path.exists() and path.stat().st_size + len(line) > JOURNAL_LIMIT:
                 path.replace(path.with_name(JOURNAL_OLD))
             if not path.exists():
@@ -654,7 +750,7 @@ def journal_entries(plan_dir):
     """The journal, oldest first: journal.1.jsonl, then journal.jsonl. A damaged line is skipped with a warning."""
     entries, bad = [], 0
     for name in (JOURNAL_OLD, JOURNAL):
-        path = Path(plan_dir) / name
+        path = effort_files(plan_dir) / name
         if not path.exists():
             continue
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -1141,7 +1237,7 @@ def usage_stamp(text):
 
 def usage_command(plan_dir, as_json, since, everything):
     """`wg usage <plan-dir>`: the token use of each session of an effort. It reads files only."""
-    if not (Path(plan_dir) / "plan.json").is_file():
+    if not (effort_files(plan_dir) / "plan.json").is_file():
         die(f"no plan.json in {plan_dir}")
     start = since_time(since) if since else None
     sessions = effort_usage(plan_dir, start)
@@ -1228,7 +1324,7 @@ def run_rebuild(plan_dir, plan, apply):
     if not km["nodes"]:
         die("keymap.json maps no node: run wg load --adopt first (recovery.md)", 1)
     if km.get("run"):
-        backup = Path(plan_dir) / "keymap.run-before-rebuild.json"
+        backup = effort_files_for_write(plan_dir) / "keymap.run-before-rebuild.json"
         save_json(backup, km["run"], mode=0o600)
         print(f"the replaced run rows are in {backup}")
     km["run"] = run
@@ -2649,8 +2745,8 @@ def loaded_effort(path):
     """`path` is the plan directory of a loaded effort: plan.json is a JSON object, and keymap.json is a JSON
     object with at least one node. Only then does `wg doctor --fix` write its session settings."""
     try:
-        plan = json.loads((Path(path) / "plan.json").read_text())
-        km = json.loads((Path(path) / "keymap.json").read_text())
+        plan = json.loads((effort_files(path) / "plan.json").read_text())
+        km = json.loads((effort_files(path) / "keymap.json").read_text())
     except (OSError, ValueError):
         return False
     return isinstance(plan, dict) and isinstance(km, dict) and isinstance(km.get("nodes"), dict) and bool(km["nodes"])
@@ -2761,7 +2857,7 @@ def load(plan_dir, plan, apply, prune, adopt=False):
         die("plan.json fails check; fix it first", 1)
     km = load_keymap(plan_dir)
     collab = km.get("collab") if apply else None
-    raw = (Path(plan_dir) / "plan.json").read_bytes() if collab else None
+    raw = (effort_files(plan_dir) / "plan.json").read_bytes() if collab else None
     if raw is not None and local_plan(json.loads(raw), collab) != plan:
         raise ReadError("plan.json changed during wg load; check the change and run wg load --apply again")
 
@@ -3885,7 +3981,7 @@ def utc_now():
 def evidence_path(plan_dir, key):
     if key in {"", ".", ".."} or Path(key).name != key:
         die(f"invalid evidence key {key}")
-    return Path(plan_dir) / "evidence" / f"{key}.json"
+    return effort_files(plan_dir) / "evidence" / f"{key}.json"
 
 
 def git_output(*args, cwd=None):
@@ -3980,6 +4076,7 @@ def evidence(plan_dir, plan, key, given=None):
         die("tree is not clean: commit first, the evidence must match one commit")
     sha = git_output("rev-parse", "HEAD")
     args, scope, base = evidence_scope(plan_dir, plan, key)
+    effort_files_for_write(plan_dir)
     path.parent.mkdir(exist_ok=True)
     log = path.with_name(f"{path.stem}-{sha[:10]}.log")
     started = utc_now().isoformat()
@@ -5290,7 +5387,7 @@ def shared_keymap(km):
 
 
 def plan_file_sha(plan_dir):
-    return hashlib.sha256((Path(plan_dir) / "plan.json").read_bytes()).hexdigest()
+    return hashlib.sha256((effort_files(plan_dir) / "plan.json").read_bytes()).hexdigest()
 
 
 def shared_effort(effort):
@@ -5342,7 +5439,7 @@ def share_plan(plan_dir):
     workspace = plan_workspace(plan)
     collab = new_collab_record(login_page_url(None, workspace), workspace, project, plan)
     share_branch_and_pr({}, km)
-    raw = (Path(plan_dir) / "plan.json").read_bytes()
+    raw = (effort_files(plan_dir) / "plan.json").read_bytes()
     push_plan(km, collab, workspace, raw, plan=plan)
     save_keymap(plan_dir, km)
     print(f"shared plan v{km['collab']['version']}")
@@ -5527,7 +5624,7 @@ def validate_shared_mapping(km, incoming, workspace, project, plan, local):
 def sync_shared_keymap(plan_dir, km):
     collab = km["collab"]
     old, new = collab["pending"], shared_keymap(km)
-    raw = (Path(plan_dir) / "plan.json").read_bytes()
+    raw = (effort_files(plan_dir) / "plan.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != collab.get("plan_sha"):
         raise ReadError("plan.json has local changes; run wg load --apply")
     local = local_plan(json.loads(raw), collab)
@@ -5565,7 +5662,7 @@ def finish_plan_pair(plan_dir, km):
     staged = collab.get("pull_pending")
     if not staged:
         return
-    path = Path(plan_dir) / "plan.json"
+    path = effort_files_for_write(plan_dir) / "plan.json"
     current = plan_file_sha(plan_dir) if path.exists() else None
     if current != collab["plan_sha"]:
         if current != staged["prior"]:
@@ -5591,7 +5688,7 @@ def pull_plan(plan_dir, *, force=False, explicit=False, applying=False, strict=F
                 raise ReadError("this effort is not shared; run wg share first")
             return
         finish_plan_pair(plan_dir, km)
-        path = Path(plan_dir) / "plan.json"
+        path = effort_files(plan_dir) / "plan.json"
         try:
             local = load_plan(plan_dir, strict=strict or force)
         except (OSError, ValueError):
@@ -5823,13 +5920,13 @@ def join_project(ns):
     with plan_lock(path):
         if git_output("status", "--porcelain", "--untracked-files=normal", cwd=path):
             raise ReadError(f"{path} has local changes. Make the coordinator worktree clean before running wg join.")
-        paths = [path / file for file in ("plan.json", "keymap.json", "PLAN.md")]
+        paths = [folder / file for folder in (path, effort_files(path)) for file in ("plan.json", "keymap.json", "PLAN.md")]
         if any(file.exists() or file.is_symlink() for file in paths):
             raise ReadError(f"{path} already has plan files. Use wg next there if the project is set up.")
         after = replace_shared_keymap(km, data["keymap"])
         after["collab"] = new_collab_record(page, member["id"], project, plan) | {
             "version": data["version"], "remote_settings": collab_settings(wire["effort"])}
-        with atomic_text_file(path / "PLAN.md") as file:
+        with atomic_text_file(effort_files_for_write(path) / "PLAN.md") as file:
             file.write(f"# {join_display_name(name)} by {join_display_name(member['owner'])}\n")
             stage_plan_pair(path, after, plan, None)
     print(f"Joined {path}")
@@ -6474,7 +6571,7 @@ def apply_page_agents(plan_dir, agents):
             else:
                 effort.pop("agents", None)
             if old != agents:
-                save_json(Path(plan_dir) / "plan.json", plan)
+                save_json(effort_files(plan_dir) / "plan.json", plan)
             shared = bool(load_keymap(plan_dir).get("collab"))
     except (OSError, ValueError, TimeoutError) as error:
         return ("note", f"agents @effort -: not changed ({error})")
@@ -6813,7 +6910,8 @@ def wake_reason(plan_dir, plan, now=None):
         return False, f"Orca cannot be read ({one_line(e, 120)})"
     if any(a["path"] == here for a in alive):
         return False, "a coordinator agent runs in this worktree"
-    coordinators = {a["path"] for a in alive if (Path(a["path"]) / "plan.json").is_file() and (Path(a["path"]) / "keymap.json").is_file()}
+    coordinators = {a["path"] for a in alive if (effort_files(Path(a["path"])) / "plan.json").is_file()
+                    and (effort_files(Path(a["path"])) / "keymap.json").is_file()}
     if len(coordinators) >= WAKE_MAX_ALIVE:
         return False, f"{len(coordinators)} coordinator agents run on this machine (limit {WAKE_MAX_ALIVE})"
     state_path = wake_state_path()
@@ -7256,7 +7354,7 @@ def health_prompt(plan_dir, worktree):
             f"only: edit no file in {plan_dir} or in a repository, move no issue, add no comment or label, send no "
             "message to an agent, and run only the wg commands that references/health.md names, each with "
             "WG_LINK=off. Load the work-graph skill and read references/health.md (`wg explain health-check` prints "
-            f"it). Do its checks. Write the findings as JSON to a new file in {worktree}/.wg-health/, run "
+            f"it). Do its checks. Write the findings as JSON to a new file in {worktree}/.wg/health/, run "
             f"`wg health {plan_dir} --report <file>` once, print its last line, and end.")
 
 
@@ -7731,8 +7829,8 @@ def trim_tick_logs(log_dir):
 def tick_plans(roots=None):
     """The loaded efforts under the tick roots (config `tick_roots`): each `*-core` folder with plan.json and keymap.json."""
     roots = roots or [Path(root) for root in CONFIG["tick_roots"]]
-    return sorted({path.parent.resolve() for root in roots for path in root.expanduser().glob("*-core/plan.json")
-                   if path.is_file() and (path.parent / "keymap.json").is_file()})
+    return sorted({path.resolve() for root in roots for path in root.expanduser().glob("*-core")
+                   if (effort_files(path) / "plan.json").is_file() and (effort_files(path) / "keymap.json").is_file()})
 
 
 def tick_command(ns):
@@ -8999,7 +9097,7 @@ def render(text, values):
 
 
 def write_spec(plan_dir, name, text):
-    path = Path(plan_dir).resolve() / "specs" / f"{name}.md"
+    path = effort_files_for_write(Path(plan_dir).resolve()) / "specs" / f"{name}.md"
     path.parent.mkdir(exist_ok=True)
     path.write_text(text + "\n")
     return path
@@ -9032,7 +9130,7 @@ def spec_values(plan_dir, plan, node, entry, issue, row):
             "pr": row.get("pr", "-"), "wg": wg_command(), "plan_dir": shlex.quote(str(plan_path)),
             "project": plan["effort"]["name"], "skill": str(SKILL_DIR),
             "lint": Literal(lint_step(plan, row["lower"])),
-            "dispatch_spec": shlex.quote(str(plan_path / "specs" / f"{node['key']}.md"))}
+            "dispatch_spec": shlex.quote(str(effort_files(plan_path) / "specs" / f"{node['key']}.md"))}
 
 
 # The Agent notes block that `wg load` adds to each issue description (node_body). A worker spec drops it,
@@ -9859,7 +9957,7 @@ def first_job(plan_dir, plan, key, agent, model, effort, warnings):
                 row = update_row(plan_dir, key, state="starting")
             if warning := write_worker_settings(path, row.get("agent", agent)):
                 warnings.append(warning)
-            sent = Path(plan_dir).resolve() / "specs" / f"{key}.md"
+            sent = effort_files(Path(plan_dir).resolve()) / "specs" / f"{key}.md"
             if row.get("retry_request") and sent.is_file():  # the spec of an unresolved request stays as it was sent
                 spec = sent
                 title = f"{entry['identifier']}: {node.get('title') or issue.get('title', key)}"
@@ -10297,7 +10395,7 @@ def claim(plan_dir, plan, key, job, agent, send=False, work_file=None, model=Non
     if fresh:  # a new worker has no contract in its context
         kind = node.get("role") if node.get("role") in ("hotfix", "sync") else "lane"
         header = render(sections["task"], {"submit": sections[f"submit {kind}"]} | values) + "\n\n" + header
-    spec_path = Path(plan_dir).resolve() / "specs" / f"{key}-{job}.md"
+    spec_path = effort_files(Path(plan_dir).resolve()) / "specs" / f"{key}-{job}.md"
     if not (resume and row.get("retry_request") and spec_path.is_file()):  # a pending request keeps its spec
         if fresh:  # step 2 names the dispatch spec: an adopted node has none, so write it (design, card, rules)
             write_spec(plan_dir, key, dispatch_text(plan_dir, plan, node, entry, issue, row))

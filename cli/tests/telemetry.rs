@@ -74,8 +74,8 @@ fn storage_failure_emits_a_generic_event_only_with_opt_in() {
     let dir = tempfile::tempdir().unwrap();
     let private_dir = dir.path().join(PRIVATE);
     fs::create_dir(&private_dir).unwrap();
-    fs::write(private_dir.join("plan.json"), format!(r#"{{"effort":{{"team":"EX","summary":"{PRIVATE}","page_url":"https://fixture.invalid/?token={PRIVATE}"}}}}"#)).unwrap();
-    symlink("keymap.json", private_dir.join("keymap.json")).unwrap();
+    fs::write(wgd(&private_dir).join("plan.json"), format!(r#"{{"effort":{{"team":"EX","summary":"{PRIVATE}","page_url":"https://fixture.invalid/?token={PRIVATE}"}}}}"#)).unwrap();
+    symlink("keymap.json", wgd(&private_dir).join("keymap.json")).unwrap();
     let socket = listener();
     let run_check = || {
         let mut cmd = command(&socket);
@@ -110,7 +110,7 @@ fn panic_event_omits_panic_payload_and_preserves_exit() {
 fn normal_command_results_are_silent() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
-        dir.path().join("plan.json"),
+        wgd(dir.path()).join("plan.json"),
         r#"{"effort":{"rules":42,"team":"EX"}}"#,
     )
     .unwrap();
@@ -136,4 +136,10 @@ fn assert_quiet(socket: &TcpListener) {
         socket.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+fn wgd(dir: &std::path::Path) -> std::path::PathBuf {
+    let folder = dir.join(".wg");
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
 }

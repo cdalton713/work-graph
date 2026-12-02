@@ -36,6 +36,12 @@ for worker agents and worktrees, and the native `wg` executable. The page needs 
 Each user who runs an effort needs access to Linear and these tools on their own machine,
 including an agent CLI (Claude Code or Codex). A hosted deployment serves only the page and its API.
 
+`wg` keeps the files of an effort (`PLAN.md`, `plan.json`, `keymap.json`, the journal, the test
+evidence, and the worker specs) in a `.wg/` folder at the root of the coordinator worktree. Give
+`wg` the worktree path, not the folder. `wg` adds `.wg/` to the repository's `.gitignore` when that
+line is missing. When an older effort has these files at the worktree root, the first `wg`
+command moves them into `.wg/`.
+
 Each tenant has its own link rooms, even when tenants use the same workspace and project IDs.
 A page uses the tenant of its session. A coordinator uses the tenant of its token.
 Only a config installation can use `WG_STATE_DIR`. Other tenants keep the queue and open questions in memory or in Redis.
@@ -289,7 +295,7 @@ the text in `WG_CONFIG_JSON`). Without a file, there is one Linear workspace wit
 | `agent_merge` | The GitHub owners (`ada`) or repositories (`ada/tool`) where agents may merge. At autonomy level `full` there, `wg next` prints `do merge` in place of `ask-merge`: the merge is the coordinator's step, not the human's move. Default: none. |
 | `context_limit` | The context size in tokens at which Claude Code compacts a coordinator session. `wg load --apply` and `wg doctor --fix` write it as `autoCompactWindow` into `.claude/settings.local.json` of the core worktree. They write it as `worker_settings` does: the other keys of the file stay, the file stays out of git, and `wg` writes through no symlink. `wg doctor --fix` writes only into the plan directory of a loaded effort. Claude Code reads the file when a session starts, and takes no value below 100000. `wg next` prints a `note context` line when its session is over the limit. `0` turns this off. Default: 250000. |
 | `coordinator_settings` | The session settings of the coordinator, per agent, in the shape of `worker_settings` and with its merge rules. `wg load --apply` and `wg doctor --fix` merge them into the core worktree's `.claude/settings.local.json` and `.codex/config.toml`, in the same step as `context_limit`, and `wg doctor` reports a core worktree whose files do not have the values. A `context_limit` that is not 0 wins over an `autoCompactWindow` in `coordinator_settings.claude`. A coordinator needs more than a worker (`skills/work-graph/references/setup.md` "Worker sessions"). Default: none, and `wg` writes no file for it. |
-| `tick_label`, `tick_roots` | The launchd label of `wg tick --install`, and the folders where `wg tick` looks for `*-core/plan.json`. |
+| `tick_label`, `tick_roots` | The launchd label of `wg tick --install`, and the folders where `wg tick` looks for `*-core/.wg/plan.json`. |
 | `agent_replies` | Let project owners reply to idle agents when `wg agents` runs in your Orca terminal. Default is `false`. |
 | `notify` | The channels that tell `human` that a move is theirs (see "Notices" below). Default: none. |
 | `health_interval`, `health_agent` | The status check (`wg health`, `skills/work-graph/references/health.md`): the hours from one check to the next (1 to 168, default 6), and the Orca agent that does the check (default `codex`). |
@@ -678,8 +684,8 @@ interruption. A changed input with the previous key returns HTTP 409. Identical 
 from the same owner selects the same starter. Success returns HTTP 200 with `workspace`,
 `project` (Linear ID and URL), and `handoff` (plan, keymap, and command).
 
-The owner saves the returned `handoff.plan` as `plan.json` and `handoff.keymap` as
-`keymap.json` in a new coordinator checkout of the target repository. Configure the local
+The owner saves the returned `handoff.plan` as `.wg/plan.json` and `handoff.keymap` as
+`.wg/keymap.json` in a new coordinator checkout of the target repository. Configure the local
 workspace ID and team to match the plan. For a configured owner, run `wg next .`.
 For a hosted account, sign in with `wg login <page-url>`. In the new checkout, run
 `wg pull . --force && wg next .` before editing the files. This loads the current

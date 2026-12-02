@@ -326,7 +326,7 @@ impl Config {
     }
 
     pub fn load_plan(&self, dir: &Path) -> io::Result<Value> {
-        let mut plan = read_object(&dir.join("plan.json")).map_err(|e| {
+        let mut plan = read_object(&super::files(dir).join("plan.json")).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 invalid(format!("no plan.json in {}", dir.display()))
             } else {

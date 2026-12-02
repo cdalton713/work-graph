@@ -11,6 +11,13 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+
+def wgd(directory):
+    """The .wg folder of the effort at `directory`, created for a fixture."""
+    folder = Path(directory) / ".wg"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import suite
@@ -29,10 +36,10 @@ def credential_cases(root, files, run, env, seen):
     # A pull by the owner uses workspace credentials before the saved page token.
     owner = root / "owner"
     owner.mkdir()
-    (owner / "plan.json").write_bytes(files["plan.json"])
+    (wgd(owner) / "plan.json").write_bytes(files["plan.json"])
     km = json.loads(files["keymap.json"])
     km["collab"]["workspace"] = "default"
-    (owner / "keymap.json").write_text(json.dumps(km))
+    (wgd(owner) / "keymap.json").write_text(json.dumps(km))
     home = root / ".config/work-graph"
     (home / "pages").mkdir(parents=True)
     cached = home / "pages/page.invalid-token"
@@ -76,9 +83,9 @@ def credential_cases(root, files, run, env, seen):
 
 
 def scenario(root, preflight):
-    plan = json.loads((suite.HERE / "fixture/plan.json").read_text())
+    plan = json.loads((suite.HERE / "fixture/.wg/plan.json").read_text())
     plan["effort"]["slug"] = "sample"
-    km = json.loads((suite.HERE / "fixture/keymap.json").read_text())
+    km = json.loads((suite.HERE / "fixture/.wg/keymap.json").read_text())
     km["nodes"]["a"]["card"] = {"id": "card"}
     wire = {"version": 1, "writer": "Owner", "plan": plan, "keymap": km}
     membership = {"id": "shared:one", "role": "collaborator", "name": "Example",
@@ -210,16 +217,16 @@ def scenario(root, preflight):
                 assert error in p.stderr, p.stderr
             return p.stdout
         def snapshot():
-            return {name: (work / name).read_bytes() for name in ("plan.json", "keymap.json", "PLAN.md")}
+            return {name: ((work / ".wg") / name).read_bytes() for name in ("plan.json", "keymap.json", "PLAN.md")}
         join = ["join", "--repo", repo]
         linear_key = env.pop("LINEAR_DEFAULT_API_KEY")
         run([BIN], *join, code=2)
-        assert not requests and not (work / "keymap.json").exists()
+        assert not requests and not ((work / ".wg") / "keymap.json").exists()
         env["LINEAR_DEFAULT_API_KEY"] = linear_key
         team["id"] = "other"
         project["teams"] = {"nodes": [{"id": "team"}]}
         run([BIN], *join, code=2)
-        assert not (work / "keymap.json").exists()
+        assert not ((work / ".wg") / "keymap.json").exists()
         team["id"] = "team"
         output = run([BIN], *join, code=preflight)
         assert output.startswith(f"Joined {work}\n")
@@ -239,14 +246,15 @@ def scenario(root, preflight):
                        check=True, capture_output=True)
         script = """
 import runpy, sys
+
 main = runpy.run_path(sys.argv[1])["main"]
 main.__globals__.update(preflight=lambda *_: int(sys.argv[2]), next_command=lambda *_: 0)
 sys.exit(main([sys.argv[1], *sys.argv[3:]]))
 """
         run([sys.executable, "-I", "-c", script, suite.REFERENCE[-1], str(preflight)], "join", "--repo", oracle, code=preflight)
-        assert files["plan.json"] == (oracle / "plan.json").read_bytes()
-        assert files["PLAN.md"] == (oracle / "PLAN.md").read_bytes()
-        assert json.loads(files["keymap.json"]) == json.loads((oracle / "keymap.json").read_text())
+        assert files["plan.json"] == (wgd(oracle) / "plan.json").read_bytes()
+        assert files["PLAN.md"] == (wgd(oracle) / "PLAN.md").read_bytes()
+        assert json.loads(files["keymap.json"]) == json.loads((wgd(oracle) / "keymap.json").read_text())
         collab = json.loads(files["keymap.json"])["collab"]
         assert collab["plan_sha"] == hashlib.sha256(files["plan.json"]).hexdigest()
         assert json.loads(files["keymap.json"])["nodes"]["a"]["card"] == {"id": "card"}
@@ -281,17 +289,17 @@ sys.exit(main([sys.argv[1], *sys.argv[3:]]))
             (reference_dir / name).write_bytes(data)
         run(suite.REFERENCE, "pull", reference_dir)
         run([BIN], "pull", work)
-        assert json.loads((work / "plan.json").read_text()) == json.loads((reference_dir / "plan.json").read_text())
-        assert snapshot()["plan.json"] == (reference_dir / "plan.json").read_bytes()
-        assert json.loads((work / "keymap.json").read_text()) == json.loads((reference_dir / "keymap.json").read_text())
+        assert json.loads(((work / ".wg") / "plan.json").read_text()) == json.loads((wgd(reference_dir) / "plan.json").read_text())
+        assert snapshot()["plan.json"] == (wgd(reference_dir) / "plan.json").read_bytes()
+        assert json.loads(((work / ".wg") / "keymap.json").read_text()) == json.loads((wgd(reference_dir) / "keymap.json").read_text())
 
         # Restore the exact intermediate record an interrupted Python pull leaves.
         committed = snapshot()
         pending = json.loads(committed["keymap.json"])
         pending["collab"]["pull_pending"] = {
             "plan": json.loads(committed["plan.json"]), "prior": collab["plan_sha"]}
-        (work / "keymap.json").write_text(json.dumps(pending))
-        (work / "plan.json").write_bytes(files["plan.json"])
+        ((work / ".wg") / "keymap.json").write_text(json.dumps(pending))
+        ((work / ".wg") / "plan.json").write_bytes(files["plan.json"])
         run([BIN], "pull", work)
         assert snapshot() == committed
 
@@ -303,7 +311,7 @@ sys.exit(main([sys.argv[1], *sys.argv[3:]]))
             results = []
             for verb, args in [("set", ["branch=wg/sample"]), ("set", ["branch=wg/sample"]), ("reset", [])]:
                 stdout = run(cmd, "run", verb, tree, "a", *args)
-                results.append((stdout, json.loads((tree / "keymap.json").read_text()), deepcopy(wire), list(updates)))
+                results.append((stdout, json.loads((wgd(tree) / "keymap.json").read_text()), deepcopy(wire), list(updates)))
             assert len(updates) == 2
             assert wire["keymap"]["nodes"]["a"]["branch"] == "wg/sample"
             assert results[-1][1]["nodes"]["a"]["card"] == {
@@ -314,19 +322,19 @@ sys.exit(main([sys.argv[1], *sys.argv[3:]]))
         reject_put = True
         run([BIN], "run", "set", work, "a", "branch=wg/retry")
         def keymap():
-            return json.loads((work / "keymap.json").read_text())
+            return json.loads(((work / ".wg") / "keymap.json").read_text())
         pending = keymap()["collab"]["pending"]
         assert pending["nodes"]["a"]["branch"] == "wg/sample"
         assert keymap()["run"]["nodes"]["a"]["branch"] == "wg/retry"
-        clean = (work / "plan.json").read_bytes()
+        clean = ((work / ".wg") / "plan.json").read_bytes()
         dirty = clean + b"\n"
-        (work / "plan.json").write_bytes(dirty)
+        ((work / ".wg") / "plan.json").write_bytes(dirty)
         reject_put = False
         run([BIN], "pull", work)
-        assert (work / "plan.json").read_bytes() == dirty
+        assert ((work / ".wg") / "plan.json").read_bytes() == dirty
         assert keymap()["collab"]["pending"] == pending
         assert wire["keymap"]["nodes"]["a"]["branch"] == "wg/sample"
-        (work / "plan.json").write_bytes(clean)
+        ((work / ".wg") / "plan.json").write_bytes(clean)
         run([BIN], "pull", work)
         assert "pending" not in keymap()["collab"]
         assert wire["keymap"]["nodes"]["a"]["branch"] == "wg/retry"
@@ -335,7 +343,7 @@ sys.exit(main([sys.argv[1], *sys.argv[3:]]))
             credential_cases(root, snapshot(), run, env, seen)
             local = keymap()
             local["collab"] = {}
-            (work / "keymap.json").write_text(json.dumps(local))
+            ((work / ".wg") / "keymap.json").write_text(json.dumps(local))
             count = len(seen)
             run([BIN], "run", "set", work, "a", "branch=wg/local")
             assert keymap()["collab"] == {}

@@ -9,6 +9,13 @@ import subprocess
 import sys
 import tempfile
 
+
+def wgd(directory):
+    """The .wg folder of the effort at `directory`, created for a fixture."""
+    folder = Path(directory) / ".wg"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
 HERE = Path(__file__).resolve().parent
 BIN = Path(sys.argv[1]).resolve()
 
@@ -22,7 +29,7 @@ def run():
         tools.mkdir()
         effort = root / "sample 'effort'-core"
         shutil.copytree(HERE / "fixture", effort)
-        plan = effort / "plan.json"
+        plan = wgd(effort) / "plan.json"
         data = json.loads(plan.read_text())
         data["effort"]["slug"] = "sample"
         plan.write_text(json.dumps(data))
@@ -77,6 +84,7 @@ print(json.dumps({"ok":True,"result":result}))
         gh = tools / "gh"
         gh.write_text(f"#!{sys.executable}\n" + """
 import os, sys
+
 assert sys.argv[1:] == ["api","--hostname","github.com","user","--jq",".login"]
 assert not any(k in os.environ for k in ["GH_TOKEN","GITHUB_TOKEN","GH_CONFIG_DIR"])
 assert os.environ["GH_PROMPT_DISABLED"] == "1"
@@ -100,7 +108,7 @@ print("fixture")
             return [json.loads(line) for line in calls.read_text().splitlines()]
 
         def row():
-            return json.loads((effort / "keymap.json").read_text())["run"]["effort"]
+            return json.loads((wgd(effort) / "keymap.json").read_text())["run"]["effort"]
 
         cli("tick", "--install", "--root", effort, "--channel", "none")
         plist = next((home / "Library/LaunchAgents").glob("*.plist"))

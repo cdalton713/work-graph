@@ -433,7 +433,8 @@ pub(super) fn doctor(
         );
     }
     for dir in dirs {
-        if !dir.join("plan.json").is_file() || !dir.join("keymap.json").is_file() {
+        let files = crate::state::files(&dir);
+        if !files.join("plan.json").is_file() || !files.join("keymap.json").is_file() {
             continue;
         }
         for (file, result, _) in workflow::coordinator_settings(&dir, config, fix) {

@@ -55,13 +55,13 @@ fn public_sender_delivers_one_reply_through_local_orca() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let page = format!("http://{}", listener.local_addr().unwrap());
     fs::write(
-        dir.join("plan.json"),
-        include_bytes!("../../tests/cli-parity/fixture/plan.json"),
+        wgd(&dir).join("plan.json"),
+        include_bytes!("../../tests/cli-parity/fixture/.wg/plan.json"),
     )
     .unwrap();
     fs::write(
-        dir.join("keymap.json"),
-        include_bytes!("../../tests/cli-parity/fixture/keymap.json"),
+        wgd(&dir).join("keymap.json"),
+        include_bytes!("../../tests/cli-parity/fixture/.wg/keymap.json"),
     )
     .unwrap();
     let config = home.join("config");
@@ -282,4 +282,10 @@ fn public_next_reconnects_replays_state_and_acknowledges_the_wakeup() {
         String::from_utf8_lossy(&out.stderr)
     );
     server.join().unwrap();
+}
+
+fn wgd(dir: &std::path::Path) -> std::path::PathBuf {
+    let folder = dir.join(".wg");
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
 }

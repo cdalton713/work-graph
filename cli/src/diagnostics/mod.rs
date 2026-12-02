@@ -92,8 +92,13 @@ fn keymap(
                 .map(|t| t.timestamp());
             let at = match at {
                 Some(t) => t,
-                None => DateTime::<Utc>::from(dir.join("keymap.json").metadata()?.modified()?)
-                    .timestamp(),
+                None => DateTime::<Utc>::from(
+                    crate::state::files(dir)
+                        .join("keymap.json")
+                        .metadata()?
+                        .modified()?,
+                )
+                .timestamp(),
             };
             if now - at > 1800 {
                 let age = crate::automation::precheck::duration(now - at);

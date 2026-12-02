@@ -10,9 +10,17 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+
+def wgd(directory):
+    """The .wg folder of the effort at `directory`, created for a fixture."""
+    folder = Path(directory) / ".wg"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from services import Handler, fixture_service
+
 
 BIN = Path(sys.argv[1]).resolve()
 
@@ -20,10 +28,10 @@ BIN = Path(sys.argv[1]).resolve()
 def scenario(root):
     plan = root / "example-core"
     shutil.copytree(HERE / "fixture", plan)
-    (plan / "journal.jsonl").unlink()
-    km = json.loads((plan / "keymap.json").read_text())
+    (wgd(plan) / "journal.jsonl").unlink()
+    km = json.loads((wgd(plan) / "keymap.json").read_text())
     km["run"] = {"effort": {}, "nodes": {"a": {"path": str(root / "missing")}}}
-    (plan / "keymap.json").write_text(json.dumps(km))
+    (wgd(plan) / "keymap.json").write_text(json.dumps(km))
     bin_dir = root / "bin"
     bin_dir.mkdir()
     (bin_dir / "git").symlink_to(shutil.which("git"))
@@ -189,13 +197,13 @@ def scenario(root):
         assert "/api/push/status?recipient=owner%40example.invalid" in reads
         del config["notify"]
         cfg.write_text(json.dumps(config))
-        row = json.loads((plan / "keymap.json").read_text())["run"]["effort"]
+        row = json.loads((wgd(plan) / "keymap.json").read_text())["run"]["effort"]
         assert "health_started" not in row and "health_faults" not in row
         assert row["health_update"] == "https://example.invalid/update"
-        keymap = json.loads((plan / "keymap.json").read_text())
+        keymap = json.loads((wgd(plan) / "keymap.json").read_text())
         for key in ("merge","ship"):
             keymap["nodes"][key] = {"id": key,"identifier": key}
-        (plan / "keymap.json").write_text(json.dumps(keymap))
+        (wgd(plan) / "keymap.json").write_text(json.dumps(keymap))
         result = run("next", plan, "--no-publish")
         assert "phase 1: 1 task" in result and "do reconcile a EX-1: In Progress with no run row" in result, result
         assert not cards and not documents
@@ -215,14 +223,14 @@ def scenario(root):
         assert len(cards) == 3
         assert (root / ".local/state/work-graph/tick.json").is_file()
         if len(sys.argv) > 2:
-            keymap = json.loads((plan / "keymap.json").read_text())
+            keymap = json.loads((wgd(plan) / "keymap.json").read_text())
             keymap["run"]["nodes"]["a"].update(state="running", job="work", dispatch="d")
-            (plan / "keymap.json").write_text(json.dumps(keymap))
+            (wgd(plan) / "keymap.json").write_text(json.dumps(keymap))
             env.update(WG_UI_URL=sys.argv[2], WG_LINK="on")
             settings = json.loads(cfg.read_text())
             settings["workspaces"][0]["page_url"] = sys.argv[2]
             cfg.write_text(json.dumps(settings))
-            evidence = plan / "evidence"
+            evidence = wgd(plan) / "evidence"
             evidence.mkdir(exist_ok=True)
             (evidence / "a.json").write_text(json.dumps({"sha":"1234567890", "exit":0}))
             result = run("next", plan, "--wait", "--no-publish", "--interval", "10")

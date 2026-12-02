@@ -237,7 +237,7 @@ struct Files(PathBuf);
 impl Files {
     fn read_plan(&self, force: bool) -> Result<LocalEffort> {
         let keymap = self.keymap()?;
-        let bytes = match fs::read(self.0.join("plan.json")) {
+        let bytes = match fs::read(wgd(&self.0).join("plan.json")) {
             Ok(b) => Some(b),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.to_string()),
@@ -266,7 +266,7 @@ impl LockedEffort for Files {
         self.read_plan(true)
     }
     fn keymap(&self) -> Result<Value> {
-        match fs::read(self.0.join("keymap.json")) {
+        match fs::read(wgd(&self.0).join("keymap.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Ok(json!({"nodes":{},"milestones":{}}))
@@ -275,7 +275,7 @@ impl LockedEffort for Files {
         }
     }
     fn save_keymap(&self, km: &Value) -> Result<()> {
-        fs::write(self.0.join("keymap.json"), km.to_string()).map_err(|e| e.to_string())
+        fs::write(wgd(&self.0).join("keymap.json"), km.to_string()).map_err(|e| e.to_string())
     }
     fn save_pair(
         &self,
@@ -288,10 +288,10 @@ impl LockedEffort for Files {
         let bytes = serde_json::to_vec_pretty(plan).unwrap();
         let mut km = km.clone();
         km["collab"]["plan_sha"] = json!(format!("{:x}", Sha256::digest(&bytes)));
-        fs::write(self.0.join("plan.json"), bytes).unwrap();
+        fs::write(wgd(&self.0).join("plan.json"), bytes).unwrap();
         self.save_keymap(&km)?;
         if let Some(h) = heading {
-            fs::write(self.0.join("PLAN.md"), h).unwrap();
+            fs::write(wgd(&self.0).join("PLAN.md"), h).unwrap();
         }
         Ok(())
     }
@@ -358,7 +358,7 @@ impl Collaboration for Fixture {
         self.allow("card")
     }
     fn preflight(&self, path: &Path, scope: &str, _: &Value) -> Result<page::Output> {
-        assert!(path.join("PLAN.md").is_file());
+        assert!(wgd(path).join("PLAN.md").is_file());
         assert_eq!(scope, "test");
         Ok(page::Output {
             stdout: "Preflight complete".into(),
@@ -435,7 +435,7 @@ fn collaborator_joins_pulls_and_releases_only_own_claims() {
     let f = Fixture::new(&server);
     f.run(&["join", "--project", "shared:abc"]).unwrap();
     assert_eq!(
-        fs::read_to_string(f.dir().join("PLAN.md")).unwrap(),
+        fs::read_to_string(wgd(f.dir()).join("PLAN.md")).unwrap(),
         "# Fixture by Owner\n"
     );
     let files = Files(f.dir().into());
@@ -464,7 +464,7 @@ fn share_preserves_local_fields_and_uses_conditional_creation() {
     for code in [200, 412, 403] {
         let server = Server::new(vec![(code, json!({"version":1}))]);
         let f = Fixture::new(&server);
-        fs::write(f.dir().join("plan.json"), plan().to_string()).unwrap();
+        fs::write(wgd(f.dir()).join("plan.json"), plan().to_string()).unwrap();
         let mut km = mapping();
         km["nodes"]["node"]["dispatch"] = json!("private");
         let files = Files(f.dir().into());
@@ -503,8 +503,8 @@ fn pull_keeps_local_edits_and_validates_new_references_even_with_force() {
         .as_object_mut()
         .unwrap()
         .remove("issue");
-    fs::write(f.dir().join("plan.json"), local.plan.to_string()).unwrap();
-    let before = fs::read(f.dir().join("keymap.json")).unwrap();
+    fs::write(wgd(f.dir()).join("plan.json"), local.plan.to_string()).unwrap();
+    let before = fs::read(wgd(f.dir()).join("keymap.json")).unwrap();
     assert!(
         f.run(&["pull", "."])
             .unwrap_err()
@@ -515,9 +515,9 @@ fn pull_keeps_local_edits_and_validates_new_references_even_with_force() {
         f.run(&["pull", ".", "--force"]).unwrap_err(),
         "denied reference"
     );
-    assert_eq!(fs::read(f.dir().join("keymap.json")).unwrap(), before);
+    assert_eq!(fs::read(wgd(f.dir()).join("keymap.json")).unwrap(), before);
     assert_eq!(
-        fs::read_to_string(f.dir().join("plan.json")).unwrap(),
+        fs::read_to_string(wgd(f.dir()).join("plan.json")).unwrap(),
         local.plan.to_string()
     );
 }
@@ -639,7 +639,7 @@ fn force_and_accept_settings_are_independent() {
     let files = Files(f.dir().into());
     let mut edited = files.read().unwrap().plan;
     edited["effort"]["summary"] = json!("local edit");
-    fs::write(f.dir().join("plan.json"), edited.to_string()).unwrap();
+    fs::write(wgd(f.dir()).join("plan.json"), edited.to_string()).unwrap();
     assert!(
         f.run(&["pull", ".", "--force"])
             .unwrap()
@@ -747,7 +747,7 @@ fn node_page_commands_and_authorized_reconnect() {
     seed["effort"]["name"] = json!("Example");
     seed["effort"]["workspace"] = json!("work");
     seed["nodes"] = json!([]);
-    fs::write(owner.dir().join("plan.json"), seed.to_string()).unwrap();
+    fs::write(wgd(owner.dir()).join("plan.json"), seed.to_string()).unwrap();
     Files(owner.dir().into())
         .save_keymap(&json!({"project":{"id":"project"},"nodes":{},"milestones":{}}))
         .unwrap();
@@ -849,12 +849,12 @@ fn join_reports_selection_access_and_post_join_status() {
             .stdout
             .contains("/?workspace=shared%3Aabc&project=p and use Request access")
     );
-    assert!(!fixture.dir().join("PLAN.md").exists());
+    assert!(!wgd(fixture.dir()).join("PLAN.md").exists());
     *fixture.deny.borrow_mut() = Some("preflight".into());
     let result = run();
     assert_eq!(result.status, 3);
     assert!(result.stdout.ends_with("Preflight complete"));
-    assert!(fixture.dir().join("PLAN.md").exists());
+    assert!(wgd(fixture.dir()).join("PLAN.md").exists());
 }
 
 #[test]
@@ -867,7 +867,7 @@ fn forced_pull_recovers_corrupt_plan_and_leave_only_needs_the_keymap() {
     ]);
     let fixture = Fixture::new(&server);
     fixture.run(&["join"]).unwrap();
-    let path = fixture.dir().join("plan.json");
+    let path = wgd(fixture.dir()).join("plan.json");
     fs::write(&path, b"broken").unwrap();
     assert!(fixture.run(&["pull", "."]).is_err());
     assert!(
@@ -902,7 +902,7 @@ fn pull_reports_backup_and_preserves_raw_fields_and_setting_order() {
     let files = Files(fixture.dir().into());
     let mut raw = files.read().unwrap().plan;
     raw["effort"]["summary"] = json!("local");
-    fs::write(fixture.dir().join("plan.json"), raw.to_string()).unwrap();
+    fs::write(wgd(fixture.dir()).join("plan.json"), raw.to_string()).unwrap();
     let local = files.read().unwrap();
     let sha = local.sha.unwrap();
     let error = fixture.run(&["pull", "two words"]).unwrap_err();
@@ -925,7 +925,7 @@ fn share_ignores_unset_run_fields_without_running_graph_validation() {
     let server = Server::new(vec![(200, json!({"version":1}))]);
     let fixture = Fixture::new(&server);
     *fixture.deny.borrow_mut() = Some("plan".into());
-    fs::write(fixture.dir().join("plan.json"), plan().to_string()).unwrap();
+    fs::write(wgd(fixture.dir()).join("plan.json"), plan().to_string()).unwrap();
     let mut km = mapping();
     km["run"] = json!({"nodes":{"node":{"pr":null,"branch":""}}});
     Files(fixture.dir().into()).save_keymap(&km).unwrap();
@@ -1026,4 +1026,10 @@ fn stalled_upgrade_uses_three_second_budget_and_wait_tolerates_refusal() {
     let mut link =
         page::link::Link::new(&settings, &page, "test", "p", "s", json!({}), None).unwrap();
     assert!(link.wait(Duration::from_millis(50)).unwrap().is_none());
+}
+
+fn wgd(dir: &std::path::Path) -> std::path::PathBuf {
+    let folder = dir.join(".wg");
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
 }

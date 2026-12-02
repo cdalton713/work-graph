@@ -18,7 +18,7 @@ The run row records each step (`step=claim|status|parent|child|track|spec|start|
 **Printed form.** Without `--run`, `wg dispatch <plan-dir> <key>` adds the claim, moves the issue to `In Progress`, records `state=creating` with the branch names, and prints the Orca commands with every name filled in (ordering.md "Branches and worktrees"). Run them in order:
 
 1. The printed `orca worktree create`, `orca worktree set`, and `st branch track` commands. Create the lane parent only when `orca worktree list --json` does not show it, as a child of the `<slug>-core` coordinator (`<core-id>` is its `id`); the core lane uses the coordinator itself. A lane parent with `parentWorktreeId: null` is wrong: move it with `orca worktree set --worktree id:<lane-parent-id> --parent-worktree id:<core-id> --json`.
-2. `wg dispatch <plan-dir> <key> --worktree <child-path>`. It checks the new worktree: the branch name, the base, a clean tree, and the stax parent. Then it writes the worker spec to `<plan-dir>/specs/<key>.md` from [worker-spec.md](worker-spec.md) and prints the `worker-start` command. Fix each `FAIL` line and run it again. A worker starts only from this spec.
+2. `wg dispatch <plan-dir> <key> --worktree <child-path>`. It checks the new worktree: the branch name, the base, a clean tree, and the stax parent. Then it writes the worker spec to `<plan-dir>/.wg/specs/<key>.md` from [worker-spec.md](worker-spec.md) and prints the `worker-start` command. Fix each `FAIL` line and run it again. A worker starts only from this spec.
 3. The printed `orca orchestration worker-start`, then the printed `wg started <plan-dir> <key> dispatch=<id> task=<id> worktree=<id> run_id=<id>`. It records the ids, sets `state=running`, and comments the claim on the issue.
 
 - If an Orca reply is lost, re-issue the same command with the id from the error (`--retry-request <id>` for `worker-start`); never a fresh start. `worktree create` has no retry id: find the worktree with `orca worktree list --json` before you create it again. With no such id: stop, `wg run set <plan-dir> <key> state=unknown`, and ask the human.
@@ -52,7 +52,7 @@ At each `worker_done`: `wg done <plan-dir> <key> --dispatch <dispatch id of that
 | `code done: <key> #<pr> <sha>` | Start the wave review at once (review-and-merge.md "Wave review"), unless `wg next` prints another line for the node. |
 | `FAIL <check>` | The node is not code done. Send the repair as a follow-up job. Start no node above it and request no merge of it until `wg done` passes. |
 | `SHARED <file>` | Read `git -C <child-path> diff <lower>...HEAD -- <file>`. Accept additive edits only. |
-| `FAIL tests`, only known failures ("Known failures") | Read the log in `<plan-dir>/evidence/`, then `wg run set <plan-dir> <key> "tests_accepted=<sha>:<reason>"`, and `wg done` again. |
+| `FAIL tests`, only known failures ("Known failures") | Read the log in `<plan-dir>/.wg/evidence/`, then `wg run set <plan-dir> <key> "tests_accepted=<sha>:<reason>"`, and `wg done` again. |
 | `cleared review, …: the patch changed` | The reviews of the old patch are gone. `wg next` prints the review that is due. |
 | `kept the review: new head, same patch` | A restack with no conflict. Nothing to review again. |
 

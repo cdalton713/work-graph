@@ -174,14 +174,18 @@ pub(super) fn run(ctx: &Context, key: &str, cwd: &Path) -> Result<u8, String> {
     check(
         "tests",
         (|| {
-            let bytes = std::fs::read(ctx.dir.join("evidence").join(format!("{key}.json")))
-                .map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        "no evidence".into()
-                    } else {
-                        e.to_string()
-                    }
-                })?;
+            let bytes = std::fs::read(
+                crate::state::files(ctx.dir)
+                    .join("evidence")
+                    .join(format!("{key}.json")),
+            )
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    "no evidence".into()
+                } else {
+                    e.to_string()
+                }
+            })?;
             let rec: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             if sha.is_empty() || rec["sha"] != sha || rec["valid"] != true {
                 return Err("invalid evidence or evidence does not match the PR head".into());

@@ -912,7 +912,9 @@ fn suite_problem(
         quote(&e.dir.canonicalize()?.to_string_lossy()),
         quote(&k)
     );
-    let path = e.dir.join("evidence").join(format!("{k}.json"));
+    let path = crate::state::files(e.dir)
+        .join("evidence")
+        .join(format!("{k}.json"));
     let Ok(record) = std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())

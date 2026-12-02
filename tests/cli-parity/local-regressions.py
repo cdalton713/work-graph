@@ -9,6 +9,14 @@ import subprocess
 import sys
 import tempfile
 
+
+def wgd(directory):
+    """The .wg folder of the effort at `directory`, created for a fixture."""
+    folder = Path(directory) / ".wg"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "reference/wg.py"
 BINARY = Path(sys.argv[1]).resolve()
@@ -72,7 +80,7 @@ esac
 
     def journal(self, entries):
         for root in self.dirs:
-            (root / "journal.jsonl").write_text("".join(json.dumps(e) + "\n" for e in entries))
+            (wgd(root) / "journal.jsonl").write_text("".join(json.dumps(e) + "\n" for e in entries))
 
 
 def input_cases(pair):
@@ -80,7 +88,7 @@ def input_cases(pair):
               "20260101T090000,123456789Z", "bogus", "2026-01-01", "2026-01-01T10:00+01:00"]:
         pair.compare("run", "set", ".", "merge", "soak_until=" + s)
     for d in pair.dirs:
-        shutil.copyfile(HERE / "fixture/journal.jsonl", d / "journal.jsonl")
+        shutil.copyfile(HERE / "fixture/.wg/journal.jsonl", wgd(d) / "journal.jsonl")
     for s in ["2026-01-01T09:00", " 2h", "1d12h ", "20260101", "bogus"]:
         pair.compare("log", ".", "--since=" + s)
     pair.compare("log", ".", "--tim")
@@ -122,14 +130,14 @@ def review_cases(pair):
 
 def unicode_keymap_hashes(pair):
     for root in pair.dirs:
-        path = root / "keymap.json"
+        path = wgd(root) / "keymap.json"
         data = json.loads(path.read_bytes())
         data["extra"]["label"] = "café 🎨"
         path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
     for args in (("set", ".", "merge", "note=résumé 📝"), ("reset", ".", "merge")):
         pair.compare("run", *args)
-        files = [(root / "keymap.json").read_bytes() for root in pair.dirs]
+        files = [(wgd(root) / "keymap.json").read_bytes() for root in pair.dirs]
         assert files[0] == files[1]
         assert hashlib.sha256(files[0]).digest() == hashlib.sha256(files[1]).digest()
         assert files[0].isascii()
@@ -143,11 +151,11 @@ def unicode_keymap_hashes(pair):
 
 def graph_cases(pair):
     for d in pair.dirs:
-        p = json.loads((d / "plan.json").read_text())
+        p = json.loads((wgd(d) / "plan.json").read_text())
         p["phases"] *= 2
         p["nodes"][0].update(title=5, owns=["src/[note"], issue="it's")
         p["effort"]["agents"] = {"worker": {"model": "a\u200bb"}}
-        write(d / "plan.json", p)
+        write(wgd(d) / "plan.json", p)
     pair.compare("check", ".")
     pair.compare("owns", "diff", ".", "a", "main")
     for d in pair.dirs:
@@ -159,9 +167,9 @@ def rebuild_cases(pair):
     def baseline(rows):
         return {"kind": "baseline", "run": rows, "changes": {}, "time": "2020-01-01"}
     for d in pair.dirs:
-        p = json.loads((d / "plan.json").read_text())
+        p = json.loads((wgd(d) / "plan.json").read_text())
         p["nodes"][0]["key"] = "1"
-        write(d / "plan.json", p)
+        write(wgd(d) / "plan.json", p)
     pair.journal([baseline({"effort": {"a": "b"}, "nodes": {"1": {"state": "go"}}, "extra": True})])
     pair.compare("run", "rebuild", ".", "--apply")
     pair.journal([baseline({"nodes": {"1": "x"}}), {"time": "2020-01-02", "key": "1", "changes": {"x": [None, 1]}}])

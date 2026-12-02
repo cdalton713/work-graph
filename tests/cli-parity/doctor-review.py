@@ -8,9 +8,17 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+
+def wgd(directory):
+    """The .wg folder of the effort at `directory`, created for a fixture."""
+    folder = Path(directory) / ".wg"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from suite import HERE, REFERENCE, SKILL
 from services import Handler, fixture_service
+
 
 binary = str(Path(sys.argv[1]).resolve())
 top = "https://page.invalid"
@@ -144,10 +152,10 @@ esac
     link = root / ".agents/skills/work-graph"
     link.parent.mkdir(parents=True)
     link.mkdir()
-    plan = (HERE / "fixture/plan.json").read_bytes()
-    (effort / "plan.json").write_bytes(plan)
+    plan = (HERE / "fixture/.wg/plan.json").read_bytes()
+    (wgd(effort) / "plan.json").write_bytes(plan)
     km = {"nodes": {}, "project": {"id": "p"}}
-    km_file = effort / "keymap.json"
+    km_file = wgd(effort) / "keymap.json"
     km_file.write_text(json.dumps(km))
     cfg = root / "config"
     cfg.write_text(

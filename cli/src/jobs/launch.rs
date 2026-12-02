@@ -97,7 +97,9 @@ fn claim_label(ctx: &Context, issue: &Value, agent: &str) -> Result<(), String> 
 }
 pub(super) fn job_lock(ctx: &Context) -> Result<fs::File, String> {
     // PlanLock protects each keymap write. Serialize launches on the distinct spec directory.
-    let specs = ctx.dir.join("specs");
+    let specs = crate::state::files_for_write(ctx.dir)
+        .map_err(|e| e.to_string())?
+        .join("specs");
     fs::create_dir_all(&specs).map_err(|e| e.to_string())?;
     let dir = fs::File::open(specs).map_err(|e| e.to_string())?;
     dir.lock().map_err(|e| e.to_string())?;
@@ -580,7 +582,7 @@ fn spec(
     write: bool,
 ) -> Result<PathBuf, String> {
     let dir = ctx.dir.canonicalize().map_err(|e| e.to_string())?;
-    let folder = dir.join("specs");
+    let folder = crate::state::files(&dir).join("specs");
     let first_path = folder.join(format!("{k}.md"));
     let path = follow.map_or_else(
         || first_path.clone(),

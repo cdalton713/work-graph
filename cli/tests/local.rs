@@ -11,12 +11,16 @@ const BIN: &str = env!("CARGO_BIN_EXE_wg");
 fn fixture() -> TempDir {
     let root = tempfile::tempdir().unwrap();
     for name in ["journal.jsonl", "plan.json", "keymap.json"] {
-        fs::copy(Path::new(FIXTURE).join(name), root.path().join(name)).unwrap();
+        fs::copy(
+            Path::new(FIXTURE).join(".wg").join(name),
+            wgd(root.path()).join(name),
+        )
+        .unwrap();
     }
     root
 }
 fn km(dir: &Path) -> Value {
-    serde_json::from_slice(&fs::read(dir.join("keymap.json")).unwrap()).unwrap()
+    serde_json::from_slice(&fs::read(wgd(dir).join("keymap.json")).unwrap()).unwrap()
 }
 
 #[test]
@@ -124,7 +128,7 @@ fn journal_recovery_and_invalid_graph_match_reference() {
     for (i, root) in roots.iter().enumerate() {
         let dir = root.path();
         let mut results_for_dir = vec![];
-        fs::write(dir.join("journal.1.jsonl"),r#"{"time":"2019-01-01","command":"run set","kind":"baseline","changes":{},"run":{"effort":{"base":"one"},"nodes":{"deleted":{"obsolete":"yes"}}}}"#).unwrap();
+        fs::write(wgd(dir).join("journal.1.jsonl"),r#"{"time":"2019-01-01","command":"run set","kind":"baseline","changes":{},"run":{"effort":{"base":"one"},"nodes":{"deleted":{"obsolete":"yes"}}}}"#).unwrap();
         for args in [
             "log . --since 2020-01-01",
             "run rebuild .",
@@ -136,7 +140,7 @@ fn journal_recovery_and_invalid_graph_match_reference() {
             "check .",
         ] {
             if args == "check ." {
-                let path = dir.join("plan.json");
+                let path = wgd(dir).join("plan.json");
                 let mut p: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
                 p["nodes"][0]["title"] = "".into();
                 p["edges"]
@@ -346,7 +350,7 @@ fn merge_point_branch_check_matches_reference() {
         for native in [false, true] {
             let root = fixture();
             let dir = root.path();
-            fs::write(dir.join("plan.json"), p.to_string()).unwrap();
+            fs::write(wgd(dir).join("plan.json"), p.to_string()).unwrap();
             let mut cmd = if native {
                 Command::new(BIN)
             } else {
@@ -371,4 +375,10 @@ fn merge_point_branch_check_matches_reference() {
             "plan {p}"
         );
     }
+}
+
+fn wgd(dir: &std::path::Path) -> std::path::PathBuf {
+    let folder = dir.join(".wg");
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
 }

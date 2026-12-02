@@ -300,9 +300,10 @@ pub(crate) fn record_claim(
 
 fn append(dir: &Path, cmd: &str, after: &Value, t: &str, entry: Value) -> io::Result<()> {
     let mut line = sorted_line(entry);
-    let path = dir.join("journal.jsonl");
+    let folder = crate::state::files_for_write(dir)?;
+    let path = folder.join("journal.jsonl");
     if fs::metadata(&path).is_ok_and(|m| m.len() + line.len() as u64 > 5 * 1024 * 1024) {
-        fs::rename(&path, dir.join("journal.1.jsonl"))?
+        fs::rename(&path, folder.join("journal.1.jsonl"))?
     }
     if !path.exists() {
         let mut run = json!({"effort":after["effort"].as_object().cloned().unwrap_or_default(),"nodes":after["nodes"].as_object().cloned().unwrap_or_default()});

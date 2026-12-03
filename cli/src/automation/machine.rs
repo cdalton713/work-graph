@@ -160,6 +160,7 @@ pub fn plans(roots: &[PathBuf]) -> Result<BTreeSet<PathBuf>> {
                 .file_name()
                 .and_then(OsStr::to_str)
                 .is_some_and(|s| s.ends_with("-core"))
+                && crate::state::worktree_root(&dir).is_ok()
                 && crate::state::files(&dir).join("plan.json").is_file()
                 && crate::state::files(&dir).join("keymap.json").is_file()
             {

@@ -326,6 +326,7 @@ impl Config {
     }
 
     pub fn load_plan(&self, dir: &Path) -> io::Result<Value> {
+        super::worktree_root(dir)?;
         let mut plan = read_object(&super::files(dir).join("plan.json")).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 invalid(format!("no plan.json in {}", dir.display()))

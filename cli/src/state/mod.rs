@@ -53,12 +53,108 @@ fn seen(dir: &Path) -> bool {
         .insert(dir.to_owned())
 }
 
+/// The rule for a plan directory that is the `.wg` folder itself, as one walk. Go through the
+/// path (from the working directory, for a relative path) one component at a time, and follow
+/// each link one step at a time. At each step, when the entry has the name `.wg` in the current
+/// folder, record the folder that it leads to. `dir` is the `.wg` folder when the walk ends in
+/// a recorded folder. Thus a link to the folder, a chain of links through it, and a path that
+/// goes through it and comes back (`.wg/child/..`) all end in a recorded folder.
+///
+/// One exception: git says that the end folder is the root of a worktree. A worktree root is a
+/// plan directory with any name. An entry with the name `.git` is not sufficient.
+///
+/// A path that does not resolve (a missing entry, a loop of links) is not the folder: the
+/// command then reports the path. The walk cannot find the target of a `.wg` link when the path
+/// does not go through the link.
+///
+/// Returns the worktree that owns the folder.
+fn folder_owner(dir: &Path) -> Option<PathBuf> {
+    use std::{collections::VecDeque, os::unix::fs::MetadataExt, path::Component};
+    const LINKS: usize = 40;
+    let identity = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let parts = |p: &Path| {
+        p.components()
+            .filter(|c| matches!(c, Component::Normal(_) | Component::ParentDir))
+            .map(|c| c.as_os_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut pending = VecDeque::new();
+    if dir.is_relative() {
+        pending.extend(parts(&std::env::current_dir().ok()?));
+    }
+    pending.extend(parts(dir));
+    let mut current = PathBuf::from("/");
+    let mut recorded = Vec::new();
+    let mut links = 0;
+    while let Some(name) = pending.pop_front() {
+        if name == ".." {
+            current.pop();
+            continue;
+        }
+        let step = current.join(&name);
+        let target = identity(&step)?;
+        // The second test finds another case of the name on a file system that ignores case.
+        if name == FOLDER || identity(&current.join(FOLDER)) == Some(target) {
+            recorded.push((target, current.clone()));
+        }
+        if !fs::symlink_metadata(&step).ok()?.is_symlink() {
+            current = step;
+            continue;
+        }
+        links += 1;
+        if links > LINKS {
+            return None;
+        }
+        let link = fs::read_link(&step).ok()?;
+        if link.is_absolute() {
+            current = PathBuf::from("/");
+        }
+        for part in parts(&link).into_iter().rev() {
+            pending.push_front(part);
+        }
+    }
+    let end = identity(&current)?;
+    let (_, owner) = recorded.into_iter().find(|(folder, _)| *folder == end)?;
+    let root = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&current)
+        .args(["rev-parse", "--show-toplevel"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim_end_matches('\n')));
+    if root.is_some_and(|root| identity(&root) == Some(end)) {
+        return None;
+    }
+    Some(owner)
+}
+
+/// Refuse a plan directory that is the `.wg` folder itself ([`folder_owner`] has the rule).
+/// The plan directory is the worktree root: wg locks it and names the effort by it, so the
+/// folder cannot stand in for it.
+pub fn worktree_root(dir: &Path) -> io::Result<()> {
+    let Some(owner) = folder_owner(dir) else {
+        return Ok(());
+    };
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{} is the work-graph folder of an effort: give wg the worktree path {}",
+            dir.display(),
+            owner.display()
+        ),
+    ))
+}
+
 /// The `.wg` folder of the effort whose worktree root is `dir`. On the first use in a
 /// process, move the effort files of an older wg from the root into the folder, and add
-/// `.wg/` to the repository's `.gitignore` when the folder exists.
+/// `.wg/` to the repository's `.gitignore` when the folder exists. A `dir` that is the
+/// folder itself gets no move and no `.gitignore` line ([`worktree_root`]).
 pub fn files(dir: &Path) -> PathBuf {
     let folder = dir.join(FOLDER);
     if !seen(dir)
+        && worktree_root(dir).is_ok()
         && let Err(e) = migrate(dir).and_then(|()| ignore(dir))
     {
         eprintln!("wg: {}: {e}", folder.display());
@@ -68,6 +164,7 @@ pub fn files(dir: &Path) -> PathBuf {
 
 /// [`files`], created when it is missing.
 pub fn files_for_write(dir: &Path) -> io::Result<PathBuf> {
+    worktree_root(dir)?;
     let folder = files(dir);
     if !folder.is_dir() {
         fs::create_dir_all(&folder)?;
@@ -183,6 +280,7 @@ fn ignore(dir: &Path) -> io::Result<()> {
 }
 
 pub fn load_keymap(dir: &Path) -> io::Result<Value> {
+    worktree_root(dir)?;
     let path = files(dir).join("keymap.json");
     let mut data = match fs::read(path) {
         Ok(bytes) if !bytes.is_empty() => serde_json::from_slice(&bytes)?,
@@ -207,6 +305,7 @@ pub struct PlanLock {
 }
 impl PlanLock {
     pub fn acquire(dir: &Path, wait: Option<Duration>) -> io::Result<Self> {
+        worktree_root(dir)?;
         // Move older effort files before the lock: the move takes the same lock.
         files(dir);
         let directory = File::open(dir)?;
@@ -371,5 +470,196 @@ mod tests {
         assert!(dir.join("specs").is_dir());
         assert!(!dir.join(".wg").exists());
         assert!(!dir.join(".gitignore").exists());
+    }
+
+    #[test]
+    fn the_effort_folder_is_not_a_plan_directory() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        let dir = root.join(".wg");
+        fs::create_dir(&dir).unwrap();
+        for name in ["plan.json", "keymap.json", "PLAN.md"] {
+            fs::write(dir.join(name), "{}").unwrap();
+        }
+
+        super::files(&dir);
+        let error = PlanLock::acquire(&dir, None).err().unwrap().to_string();
+        assert_eq!(
+            error,
+            format!(
+                "{} is the work-graph folder of an effort: give wg the worktree path {}",
+                dir.display(),
+                root.canonicalize().unwrap().display()
+            )
+        );
+        assert_eq!(load_keymap(&dir).unwrap_err().to_string(), error);
+        assert_eq!(files_for_write(&dir).unwrap_err().to_string(), error);
+        for name in ["plan.json", "keymap.json", "PLAN.md"] {
+            assert!(dir.join(name).is_file(), "{name}");
+        }
+        assert!(!dir.join(".wg").exists());
+        assert!(!root.join(".gitignore").exists());
+    }
+
+    /// A worktree with its plan files in `.wg`, and the files in it.
+    fn effort() -> (tempfile::TempDir, Vec<PathBuf>) {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir(root.join(".wg")).unwrap();
+        let files = ["plan.json", "keymap.json", "PLAN.md"].map(|n| root.join(".wg").join(n));
+        for file in &files {
+            fs::write(file, "{}").unwrap();
+        }
+        (repo, files.to_vec())
+    }
+
+    fn refused(root: &Path, dir: &Path, files: &[PathBuf]) {
+        super::files(dir);
+        for error in [
+            PlanLock::acquire(dir, None).err().unwrap(),
+            load_keymap(dir).unwrap_err(),
+            files_for_write(dir).unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("is the work-graph folder of an effort"),
+                "{error}"
+            );
+        }
+        for file in files {
+            assert!(file.is_file(), "{}", file.display());
+        }
+        assert!(!root.join(".wg/.wg").exists());
+        assert!(!root.join(".wg/.gitignore").exists());
+        assert!(!root.join(".gitignore").exists());
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@fixture.invalid",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn an_entry_with_the_name_of_a_git_folder_does_not_make_a_worktree() {
+        for kind in ["file", "folder", "link"] {
+            let (repo, files) = effort();
+            let entry = repo.path().join(".wg/.git");
+            match kind {
+                "file" => fs::write(&entry, "not a git file").unwrap(),
+                "folder" => fs::create_dir(&entry).unwrap(),
+                _ => std::os::unix::fs::symlink("missing", &entry).unwrap(),
+            }
+            refused(repo.path(), &repo.path().join(".wg"), &files);
+        }
+    }
+
+    #[test]
+    fn the_effort_folder_of_a_linked_worktree_is_not_a_plan_directory() {
+        let repo = tempfile::tempdir().unwrap();
+        let main = repo.path().join("main");
+        fs::create_dir(&main).unwrap();
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(&main, &["worktree", "add", "-q", "../linked"]);
+        let root = repo.path().join("linked");
+        fs::create_dir(root.join(".wg")).unwrap();
+        let files = ["plan.json", "keymap.json"].map(|n| root.join(".wg").join(n));
+        for file in &files {
+            fs::write(file, "{}").unwrap();
+        }
+        refused(&root, &root.join(".wg"), &files);
+    }
+
+    #[test]
+    fn a_chain_of_links_to_the_effort_folder_is_not_a_plan_directory() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("storage/data/child")).unwrap();
+        fs::create_dir(root.join("links")).unwrap();
+        use std::os::unix::fs::symlink;
+        symlink("storage/data", root.join(".wg")).unwrap();
+        symlink("../.wg", root.join("links/alias")).unwrap();
+        symlink(".wg/child", root.join("inner")).unwrap();
+        symlink("loop", root.join("loop")).unwrap();
+        let files = ["plan.json", "keymap.json", "PLAN.md"].map(|n| root.join(".wg").join(n));
+        for file in &files {
+            fs::write(file, "{}").unwrap();
+        }
+        refused(root, &root.join("links/alias"), &files);
+        refused(root, &root.join("inner/.."), &files);
+        // A path that does not resolve is not the folder: the command reports the path.
+        worktree_root(&root.join("loop")).unwrap();
+        worktree_root(&root.join(".wg/no-such-child/..")).unwrap();
+    }
+
+    #[test]
+    fn a_link_to_the_effort_folder_is_not_a_plan_directory() {
+        let (repo, files) = effort();
+        let alias = repo.path().join("alias");
+        std::os::unix::fs::symlink(".wg", &alias).unwrap();
+        refused(repo.path(), &alias, &files);
+    }
+
+    #[test]
+    fn another_case_of_the_effort_folder_is_not_a_plan_directory() {
+        let (repo, files) = effort();
+        let dir = repo.path().join(".WG");
+        // A file system that keeps case has no such folder.
+        if dir.is_dir() {
+            refused(repo.path(), &dir, &files);
+        }
+    }
+
+    #[test]
+    fn a_path_through_a_linked_effort_folder_is_not_a_plan_directory() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("storage/data/child")).unwrap();
+        std::os::unix::fs::symlink("storage/data", root.join(".wg")).unwrap();
+        let files = ["plan.json", "keymap.json", "PLAN.md"].map(|n| root.join(".wg").join(n));
+        for file in &files {
+            fs::write(file, "{}").unwrap();
+        }
+        refused(root, &root.join(".wg/child/.."), &files);
+        refused(root, &root.join(".wg"), &files);
+    }
+
+    #[test]
+    fn a_worktree_with_the_name_of_the_folder_is_a_plan_directory() {
+        let repo = tempfile::tempdir().unwrap();
+        let main = repo.path().join("main");
+        fs::create_dir(&main).unwrap();
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(&main, &["worktree", "add", "-q", "-b", "named", "../.wg"]);
+        let dir = repo.path().join(".wg");
+        fs::write(dir.join("plan.json"), "{}").unwrap();
+        fs::write(dir.join("keymap.json"), "{}").unwrap();
+        worktree_root(&dir).unwrap();
+        assert_eq!(load_keymap(&dir).unwrap()["nodes"], json!({}));
+        assert!(dir.join(".wg/plan.json").is_file());
+        assert_eq!(
+            fs::read_to_string(dir.join(".gitignore")).unwrap(),
+            ".wg/\n"
+        );
     }
 }

@@ -410,6 +410,10 @@ pub(super) fn doctor(
         .iter()
         .filter_map(|v| v.as_str().map(PathBuf::from))
         .collect::<Vec<_>>();
+    if let Some(dir) = dir {
+        // Stop before the scan of the tick roots: no check runs for a directory that is not one.
+        crate::state::worktree_root(dir).map_err(|e| e.to_string())?;
+    }
     let plan = dir.map(|p| install.config.load_plan(p));
     let mut lines = vec![];
     let mut dirs = machine::plans(&roots).map_err(|e| e.to_string())?;

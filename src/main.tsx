@@ -8,6 +8,8 @@ import { SignIn } from "./components/SignIn";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Join } from "./components/Join";
 import { ViewAsBanner } from "./components/ViewAs";
+import { watchView } from "./lib/viewsync";
+import { type ReactNode, useEffect, useState } from "react";
 import { configureSite, pageLink } from "./lib/site";
 import { signInSettings } from "./lib/site";
 import { pageLinkPath } from "./lib/link";
@@ -20,6 +22,24 @@ import type { SiteConfig } from "./lib/types";
 // A page with a sign-in and no session shows only the sign-in screen: the API gives it nothing else.
 const root = createRoot(document.getElementById("root")!);
 type PageConfig = Partial<SiteConfig> & { sentry?: BrowserSentryConfig };
+
+/**
+ * The join page renders at once and shows the banner of a view when its config arrives. The page keeps its place in
+ * the tree, so the banner does not start the join again.
+ */
+function JoinFrame({ config, children }: { config: Promise<PageConfig>; children: ReactNode }) {
+  const [viewAs, setViewAs] = useState<PageConfig["viewAs"]>();
+  useEffect(() => { void config.then((loaded) => setViewAs(loaded.viewAs)); }, [config]);
+  return <div className={viewAs ? "view-as-frame" : "view-as-none"}>
+    {viewAs && <ViewAsBanner viewAs={viewAs} />}
+    <div className={viewAs ? "view-as-page" : "view-as-none"}>{children}</div>
+  </div>;
+}
+
+/** An admin's view shows its banner above each page, the join page too. */
+const withView = (config: PageConfig, page: ReactNode) => config.viewAs
+  ? <div className="view-as-frame"><ViewAsBanner viewAs={config.viewAs} /><div className="view-as-page">{page}</div></div>
+  : page;
 
 function loadConfig(): Promise<PageConfig> {
   return fetch("/api/config")
@@ -41,14 +61,20 @@ const joinPath = location.pathname.startsWith("/join/") ? location.pathname : nu
 if (joinPath) {
   const returnedFromSignIn = new URLSearchParams(location.search).get("signed-in") === "1";
   history.replaceState(null, "", "/?join");
-  root.render(<StrictMode><Join path={joinPath} returnedFromSignIn={returnedFromSignIn} /></StrictMode>);
-  void loadConfig().then(config => {
+  const config = loadConfig().then(config => {
+    configureSite(config);
+    watchView();
+    return config;
+  });
+  root.render(<StrictMode><JoinFrame config={config}><Join path={joinPath} returnedFromSignIn={returnedFromSignIn} /></JoinFrame></StrictMode>);
+  void config.then(config => {
     if (config.sentry?.dsn) return loadMonitoring(config.sentry);
   });
 } else {
   void loadConfig()
     .then(config => {
       configureSite(config);
+      watchView();
       if (config.auth) watchStarterSession(config.user ?? null, config.createProjects === true);
       configureTelemetry(config.telemetry === true && !!config.user);
       signInSettings.provider = config.signIn;
@@ -57,9 +83,7 @@ if (joinPath) {
       // An admin's view of another account is read-only, but it is still the service page of that account.
       const service = config.signIn === "linear" && config.user && (!config.readOnly || config.viewAs);
       const app = signIn ? <SignIn /> : service ? <ServiceApp createProjects={config.createProjects} /> : <App createProjects={config.createProjects} />;
-      const page = config.viewAs && !signIn
-        ? <div className="view-as-frame"><ViewAsBanner viewAs={config.viewAs} /><div className="view-as-page">{app}</div></div>
-        : app;
+      const page = signIn ? app : withView(config, app);
       const monitoring = config.sentry?.dsn ? loadMonitoring(config.sentry) : undefined;
       root.render(<StrictMode>{monitoring
         ? <ErrorBoundary onError={(error, info) => { void monitoring.then(report => report?.(error, info)); }}>

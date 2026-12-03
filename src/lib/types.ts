@@ -159,12 +159,15 @@ export interface SiteConfig {
   admin?: boolean;
   /** The account that the admin views. The page is then read-only. */
   viewAs?: ViewAsAccount;
+  /** For an admin: the view that this page shows ("self" or a grant ID). Each request names it in `x-wg-view`. */
+  viewState?: string;
 }
 export interface ViewAsAccount { account: string; name: string; email: string }
 /** `GET /api/admin/view-as`: the accounts that an admin can view, by tracked workspace. */
 export interface ViewAsChoices {
   workspaces: { id: string; name: string; accounts: { id: string; name: string; email: string }[] }[];
   viewAs: ViewAsAccount | null;
+  viewState: string;
 }
 /** The counts of one link room. No message text. */
 export interface RoomCounts { workspace: string; project: string; coordinators: number; pages: number; queued: number; asks: number }

@@ -1,3 +1,5 @@
+import { viewHeaders } from "./viewsync.ts";
+
 export const pageEvents = {
   overview_viewed: { event: "page_view", fields: { page: "overview" } },
   project_viewed: { event: "page_view", fields: { page: "project" } },
@@ -24,7 +26,7 @@ export const usageEnabled = () => enabled;
 export function pageEvent(event: PageEvent, workspace: string) {
   if (!usageEnabled() || !workspace) return;
   void fetch("/api/events", {
-    method: "POST", keepalive: true, headers: { "Content-Type": "application/json" },
+    method: "POST", keepalive: true, headers: { "Content-Type": "application/json", ...viewHeaders() },
     body: JSON.stringify({ event, workspace }),
   }).catch(() => {});
 }

@@ -17,13 +17,7 @@ export interface Auth {
   /** The key that signs the cookies (`WG_SESSION_SECRET`), at least 32 characters. */
   secret: string;
 }
-/** An account that an admin views (server/admin.ts). */
-export interface ViewAs { account: string; name: string; email: string }
-/**
- * A signed-in session. With `viewAs`, `accountId` is the viewed account; `email`, `id`, and `viewAs.admin` stay those
- * of the admin who signed in.
- */
-export interface Session { email: string; id: string; expiresAt: number; accountId?: string; viewAs?: ViewAs & { admin: string } }
+export interface Session { email: string; id: string; expiresAt: number; accountId?: string }
 /** What the session cookie holds: the address, the Workspace domain of its account, and the end time (epoch s). */
 interface SessionValue { email: string; hd: string; exp: number; id?: string }
 

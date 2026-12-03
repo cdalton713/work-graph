@@ -958,20 +958,33 @@ what a change shows them.
 
 - `ADMINS` lists the admins: emails separated by commas, for example `admin@example.com,second@example.com`. The
   server removes spaces around each entry and compares emails without regard to case. Unset or empty: no admins.
-- An admin can view only an account that has a connected workspace with usage data on: [usage data](#usage-data) is
-  enabled and `WG_TELEMETRY_WORKSPACES` lists that workspace. Accounts of other workspaces are not offered.
+- An admin can view an account whose sign-in workspace has usage data on: [usage data](#usage-data) is enabled and
+  `WG_TELEMETRY_WORKSPACES` lists that workspace. Linear's sign-in verified that the account is a member of it. An
+  attached workspace does not make an account eligible.
+- The view shows only that workspace. It does not show attached workspaces, projects that others share with the
+  account, Settings, or the setup guide.
 - The server reads `ADMINS` and the usage data settings at start. After you change them, start the server again (on a
   function host, deploy again).
 - The view needs the Linear sign-in and Postgres (service mode). A config installation has no view as.
 
 An admin sees **View as** in the page header. It lists the accounts by workspace. When the admin selects an account,
-a banner above the page shows whom they view, and **Return to yourself** ends the view. A new sign-in also ends it.
+a banner above each page shows whom they view, and **Return to yourself** ends the view. The view belongs to the
+admin's signed-in session, so it changes in all open tabs. Sign-out ends it.
 
-The view is read-only. While it is on, the server refuses each request that changes data, and the page hides its edit
-controls. The server reads Linear with the credentials of the viewed account, so the admin sees what that account
-can see. Each request checks again that the signed-in account is an admin and that the viewed account is in a
-workspace with usage data on. A request from an account that is not an admin gets that account's own page, also
-with a view-as cookie. Page events of an admin's view send no usage data.
+The signed-in admin stays the account of each request. The view is a grant in the database for that session. On each
+request, the server checks that the session is active, that the admin's account exists, that its current email is in
+`ADMINS`, and that the viewed account is still eligible. If a check fails, the admin gets their own page.
+
+The view is read-only:
+
+- The server refuses each request that changes data.
+- Reads do not write. The view uses the viewed account's stored Linear credential, but never refreshes or replaces
+  it. When the credential has expired or Linear refuses it, the page shows the data as unavailable in view mode.
+- Share settings show no invitation links.
+- The page opens no live connection, so the viewed account's projects show no extra open page.
+- Each request of an admin's page names the view that the page shows. The server refuses a request from a tab that
+  still shows an earlier view, and that tab loads again.
+- Page events of a view send no usage data.
 
 ## Host a read-only viewer
 

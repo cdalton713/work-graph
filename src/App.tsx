@@ -98,13 +98,14 @@ export function ServiceApp({ createProjects }: { createProjects?: boolean } = {}
   }, []);
   useEffect(() => { void run(async () => { await refresh(); }); }, [refresh]);
   const [guide, setGuide] = useState(false);
-  const page = query.get("page");
+  // An admin's view has no Settings or setup guide: they change the account.
+  const page = site.viewAs ? null : query.get("page");
   const route = (page: string | null) => navigate({ page }, true);
   const overview = () => { setGuide(false); navigate({ page: null, project: null, workspace: null }, true); };
   // Each workspace needs its own team first: without one, work-graph has no team to load projects from.
-  const showGuide = !!account && (page === "setup" || (page !== "settings" && !account.onboarding.teams) || (!account.onboarding.skipped && (guide || !!firstStep(account.onboarding))));
+  const showGuide = !!account && !site.viewAs && (page === "setup" || (page !== "settings" && !account.onboarding.teams) || (!account.onboarding.skipped && (guide || !!firstStep(account.onboarding))));
   useEffect(() => {
-    if (account && firstStep(account.onboarding)) setGuide(true);
+    if (account && !site.viewAs && firstStep(account.onboarding)) setGuide(true);
   }, [account]);
   const onAccountScreen = page === "settings" || showGuide;
   useEffect(() => {
@@ -121,7 +122,7 @@ export function ServiceApp({ createProjects }: { createProjects?: boolean } = {}
     lastAccountView.current = accountView;
     if (accountView) pageEvent(accountView, signInWorkspace);
   }, [accountView, signInWorkspace]);
-  if (account && page !== "settings" && !showGuide) return <App service createProjects={createProjects} connections={account.connections} openSettings={() => route("settings")} overviewWorkspace={signInWorkspace} />;
+  if (account && page !== "settings" && !showGuide) return <App service createProjects={createProjects} connections={account.connections} openSettings={site.viewAs ? undefined : () => route("settings")} overviewWorkspace={signInWorkspace} />;
   const signOut = <a className="bar-user" href="/auth/logout" onClick={() => clearStarterHandoffs(site.user)}>Sign out</a>;
   return <div className="app">
     <header className="bar account-bar">

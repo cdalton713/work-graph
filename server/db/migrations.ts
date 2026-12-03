@@ -152,6 +152,19 @@ const migrations = [
   ["ALTER TABLE shares ADD COLUMN token text"],
   // The account default of the coordinator and worker agents, for the wg config block (src/lib/agents.ts).
   ["ALTER TABLE tenants ADD COLUMN agents jsonb NOT NULL DEFAULT '{}'::jsonb"],
+  // An admin's read-only view of another account (server/admin.ts): one live grant for each signed-in session.
+  [
+    `CREATE TABLE view_grants (
+      id uuid PRIMARY KEY,
+      admin_tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      target_tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      session_id text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      expires_at timestamptz NOT NULL,
+      revoked_at timestamptz
+    )`,
+    "CREATE UNIQUE INDEX view_grants_live_session ON view_grants (session_id) WHERE revoked_at IS NULL",
+  ],
 ];
 
 export async function migrate(sql: Sql): Promise<void> {

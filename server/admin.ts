@@ -1,13 +1,29 @@
 // Admin "view as" (README "View as another account"): an admin of a hosted service reads the page as another account
-// does. The admins are the emails in `ADMINS`. Only an account that has a workspace with usage data on (a workspace
-// in `WG_TELEMETRY_WORKSPACES`) can be viewed. The view is read-only: the server refuses each write while it is on.
-import type { Context } from "hono";
-import { deleteCookie, getSignedCookie, setSignedCookie } from "hono/cookie";
-import { cookie, pack, SESSION_S, unpack, type Session, type ViewAs } from "./auth.ts";
+// does. The admins are the emails in `ADMINS`.
+//
+// The signed-in account stays the principal. A view is a grant in the database (server/db/viewgrants.ts) that names
+// the admin's session and the viewed account; start, switch, stop and sign-out revoke it. Each request checks again
+// that the session is active, that the admin's account exists, that its current email is in `ADMINS`, and that the
+// viewed account is still eligible. Any failure gives the admin's own page, never the viewed account's.
+//
+// Eligibility and scope: an account can be viewed when its sign-in workspace has usage data on
+// (`WG_TELEMETRY_WORKSPACES`). Linear's OAuth sign-in verified that membership. The view reads only that workspace:
+// not attached workspaces, which need no proof of membership, and not projects that others share with the account.
+//
+// The view is read-only: the server refuses each write, and its reads cannot write either. Its Linear keys never
+// refresh, rotate or reject a stored credential; when a key no longer works, the read answers "unavailable".
+import type { Session } from "./auth.ts";
+import type { createAccounts } from "./db/accounts.ts";
+import type { ViewGrant } from "./db/viewgrants.ts";
+import { LinearError } from "./linear.ts";
 import type { UsageWorkspace } from "./telemetry.ts";
+import type { Tenant } from "./tenants.ts";
+import type { Workspace } from "./workspaces.ts";
 
-export const VIEW_AS_COOKIE = "wg_view_as";
 export const VIEW_AS_PATH = "/api/admin/view-as";
+/** The view state that the page shows ("self" or the grant ID). A request that names another one is stale. */
+export const VIEW_STATE_HEADER = "x-wg-view";
+export const SELF_VIEW = "self";
 
 /** The admins of `ADMINS`: emails separated by commas, trimmed and in lowercase. Unset or empty: no admins. */
 export function parseAdmins(value: string | undefined): Set<string> {
@@ -20,61 +36,113 @@ export const isAdmin = (admins: ReadonlySet<string>, email: string | undefined) 
 /** True when usage data covers the workspace. No usage data: no workspace is tracked. */
 export type Tracks = (workspace: Partial<UsageWorkspace>) => boolean;
 
-interface Member { id: string; name: string; email: string; workspaceId: string; linearOrgId: string; workspaceName: string }
-interface Directory {
-  listMembers(): Promise<Member[]>;
-  readTenant(id: string): Promise<{ id: string; user: { name: string; email: string };
-    connections: { workspaceId: string; linearOrgId: string }[] } | null>;
+/** A read that the view cannot make without a write, such as a Linear key that needs a refresh. */
+export class ViewUnavailable extends LinearError {
+  constructor(what = "This data") {
+    super(`${what} is unavailable in view mode.`, 409);
+  }
 }
 
+type Accounts = ReturnType<typeof createAccounts>;
+
+export interface ViewAsAccount { account: string; name: string; email: string }
 export interface ViewAsWorkspace { id: string; name: string; accounts: { id: string; name: string; email: string }[] }
 
-/** The accounts that an admin can view, by tracked workspace. The admin's own account is not in the list. */
-export async function viewAsChoices(directory: Directory, tracks: Tracks, self: string | undefined): Promise<ViewAsWorkspace[]> {
-  const workspaces = new Map<string, ViewAsWorkspace>();
-  for (const row of await directory.listMembers()) {
-    if (row.id === self || !tracks({ id: row.workspaceId, organization: row.linearOrgId })) continue;
-    let entry = workspaces.get(row.linearOrgId);
-    if (!entry) workspaces.set(row.linearOrgId, entry = { id: row.workspaceId, name: row.workspaceName, accounts: [] });
-    if (!entry.accounts.some(({ id }) => id === row.id)) entry.accounts.push({ id: row.id, name: row.name, email: row.email });
-  }
-  return [...workspaces.values()];
-}
+/** A live view: the grant, the viewed account, and the read-only tenant of its tracked sign-in workspace. */
+export interface View { grant: ViewGrant; target: ViewAsAccount; tenant: Tenant }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/** The account to view, or null: no such account, the admin's own account, or no tracked workspace. */
-export async function viewAsTarget(directory: Directory, tracks: Tracks, account: unknown, self: string | undefined): Promise<ViewAs | null> {
-  if (typeof account !== "string" || !UUID.test(account) || account.toLowerCase() === self?.toLowerCase()) return null;
-  const found = await directory.readTenant(account);
-  if (!found || !found.connections.some(({ workspaceId, linearOrgId }) => tracks({ id: workspaceId, organization: linearOrgId }))) return null;
-  return { account: found.id, name: found.user.name, email: found.user.email };
-}
 
 export interface ViewAsRules {
   admins: ReadonlySet<string>;
   tracks: Tracks;
-  /** The key that signs the cookies. */
-  secret: string;
-  directory: () => Promise<Directory | null> | Directory | null;
+  accounts: () => Promise<Accounts | null> | Accounts | null;
+  tenant: (id: string) => Promise<Tenant | null> | Tenant | null;
+  /** True only when the session is active now. It must throw, not answer true, when it cannot tell. */
+  sessionActive: (session: Session) => Promise<boolean>;
+  now: () => number;
 }
 
-/**
- * The session to use for a request: the signed-in session, or, for an admin with a valid view-as cookie, the same
- * session with the viewed account. The cookie names the session that set it, so a new sign-in ends the view.
- * Each request checks again that the signed-in account is an admin and that the viewed account may be viewed.
- */
-export async function viewAsSession(c: Context, session: Session | null, rules: ViewAsRules): Promise<Session | null> {
-  if (!session || !session.accountId || !isAdmin(rules.admins, session.email)) return session;
-  const value = unpack(await getSignedCookie(c, rules.secret, VIEW_AS_COOKIE, "host"));
-  if (!value || value.session !== session.id) return session;
-  const directory = await rules.directory();
-  const target = directory && await viewAsTarget(directory, rules.tracks, value.account, session.accountId);
-  return target ? { ...session, accountId: target.account, viewAs: { ...target, admin: session.accountId } } : session;
+export function viewAs(rules: ViewAsRules) {
+  const store = async () => {
+    const accounts = await rules.accounts();
+    if (!accounts) throw new LinearError("Account service unavailable", 503);
+    return accounts;
+  };
+
+  /** The signed-in admin: an active session of an existing account whose current email is in `ADMINS`. */
+  async function admin(session: Session | null): Promise<{ account: string; session: Session } | null> {
+    if (!session?.accountId || !isAdmin(rules.admins, session.email) || !UUID.test(session.accountId)) return null;
+    if (!await rules.sessionActive(session)) return null;
+    const account = await (await store()).readTenant(session.accountId);
+    return account && isAdmin(rules.admins, account.user.email) ? { account: account.id, session } : null;
+  }
+
+  /** A workspace whose reads cannot write: its key never refreshes, and a refused key is not marked. */
+  function readOnly(accounts: Accounts, tenant: string, workspace: Workspace): Workspace {
+    const { connectionId } = workspace;
+    let key: Promise<string> | undefined;
+    const current = async () => {
+      const credential = connectionId ? await accounts.readCredential(tenant, connectionId) : null;
+      if (!credential || credential.kind !== "oauth" || credential.expiresAt.getTime() <= rules.now()) {
+        throw new ViewUnavailable("This workspace's Linear data");
+      }
+      return credential.key;
+    };
+    return {
+      ...workspace,
+      ...(workspace.kind === "oauth" ? { oauthKey: (rejected?: string) => {
+        if (rejected !== undefined) return Promise.reject(new ViewUnavailable("This workspace's Linear data"));
+        return key ??= current();
+      } } : { oauthKey: undefined }),
+      rejectApiKey: workspace.kind === "api_key" ? () => Promise.reject(new ViewUnavailable("This workspace's Linear data")) : undefined,
+    };
+  }
+
+  /** The viewed account and its read-only tenant, or null when the account may not be viewed by `self`. */
+  async function target(account: unknown, self: string): Promise<{ target: ViewAsAccount; tenant: Tenant } | null> {
+    if (typeof account !== "string" || !UUID.test(account) || account.toLowerCase() === self.toLowerCase()) return null;
+    const accounts = await store();
+    const [row, tenant] = await Promise.all([accounts.readTenant(account), rules.tenant(account)]);
+    if (!row || !tenant) return null;
+    // The sign-in workspace: the connection of the organization that Linear's sign-in verified.
+    const workspaces = tenant.workspaces.filter((workspace) => !workspace.attached && !workspace.needsKey &&
+      workspace.organizationId === row.user.linearOrgId && rules.tracks({ id: workspace.id, organization: workspace.organizationId }));
+    if (!workspaces.length) return null;
+    return {
+      target: { account: row.id, name: row.user.name, email: row.user.email },
+      tenant: { id: tenant.id, human: tenant.human, workspaces: workspaces.map((workspace) => readOnly(accounts, tenant.id, workspace)) },
+    };
+  }
+
+  return {
+    admin,
+    target,
+
+    /** The accounts that an admin can view, by tracked workspace. The admin's own account is not in the list. */
+    async choices(self: string): Promise<ViewAsWorkspace[]> {
+      const workspaces = new Map<string, ViewAsWorkspace>();
+      for (const row of await (await store()).listMembers()) {
+        if (row.id === self || !rules.tracks({ id: row.workspaceId, organization: row.linearOrgId })) continue;
+        let entry = workspaces.get(row.linearOrgId);
+        if (!entry) workspaces.set(row.linearOrgId, entry = { id: row.workspaceId, name: row.workspaceName, accounts: [] });
+        if (!entry.accounts.some(({ id }) => id === row.id)) entry.accounts.push({ id: row.id, name: row.name, email: row.email });
+      }
+      return [...workspaces.values()];
+    },
+
+    /**
+     * The live view of a session, or null. Null also when the session has a grant that no longer holds: the admin
+     * left `ADMINS`, the admin's account is gone, or the viewed account is no longer eligible.
+     */
+    async live(session: Session | null): Promise<View | null> {
+      if (!session?.accountId || !isAdmin(rules.admins, session.email)) return null;
+      const grant = await (await store()).viewGrants.live(session.id);
+      if (!grant) return null;
+      const signedIn = await admin(session);
+      if (!signedIn || signedIn.account !== grant.admin) return null;
+      const viewed = await target(grant.target, signedIn.account);
+      return viewed && { grant, ...viewed };
+    },
+  };
 }
-
-export const setViewAsCookie = (c: Context, rules: ViewAsRules, session: Session, account: string) =>
-  setSignedCookie(c, VIEW_AS_COOKIE, pack({ account, session: session.id }), rules.secret, cookie(SESSION_S));
-
-export const clearViewAsCookie = (c: Context) =>
-  deleteCookie(c, VIEW_AS_COOKIE, { path: "/", secure: true, prefix: "host" });

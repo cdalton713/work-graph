@@ -10,7 +10,8 @@ import type { Telemetry } from "./telemetry.ts";
 import type { Tenant } from "./tenants.ts";
 import type { Workspace } from "./workspaces.ts";
 
-export type ShareAccess = { accounts: ReturnType<typeof createAccounts>; tenant: Tenant; session: Session };
+/** `view`: an admin's view of the account (server/admin.ts). It reads share settings without their link tokens. */
+export type ShareAccess = { accounts: ReturnType<typeof createAccounts>; tenant: Tenant; session: Session; view?: boolean };
 type Options = {
   runLinear: (tenant: Tenant, workspace: Workspace) => InWorkspace;
   access: (c: Context) => Promise<ShareAccess | Response>;
@@ -65,7 +66,8 @@ export function shareRoutes({ access, project, limit, pageUrl, telemetry, runLin
     const link = (kind: ShareKind) => {
       const live = result.links.find((link) => link.kind === kind);
       if (!live) return { exists: false };
-      return { exists: true, createdAt: live.createdAt, ...live.token && url(live.token) };
+      // A link token makes its holder a member, so only the owner's own page shows it.
+      return { exists: true, createdAt: live.createdAt, ...!account.view && live.token && url(live.token) };
     };
     // The answer holds the live link addresses.
     c.header("Cache-Control", "no-store");

@@ -32,7 +32,7 @@ import { claimRoutes } from "./claims.ts";
 import type { ClaimScope } from "./db/claims.ts";
 import { shareRoutes, type ShareAccess } from "./shares.ts";
 import { memberAccessRoutes, missingAccess, type InWorkspace } from "./linearaccess.ts";
-import { clearViewAsCookie, isAdmin, parseAdmins, setViewAsCookie, VIEW_AS_PATH, viewAsChoices, viewAsSession, viewAsTarget, type ViewAsRules } from "./admin.ts";
+import { isAdmin, parseAdmins, SELF_VIEW, VIEW_AS_PATH, VIEW_STATE_HEADER, viewAs, type View } from "./admin.ts";
 import { type Auth, type Session, LOGIN_PATH, authRoutes, clearSessionCookie, sessionOf } from "./auth.ts";
 import { LinearSignInRequired, linearAuthRoutes, linearSessionOf, type LinearAuth } from "./linearauth.ts";
 import { createGraphCache } from "./cache.ts";
@@ -246,23 +246,34 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       return claimed;
     });
   }
-  /** The session of the account that signed in. Only the view-as routes use it: other routes use `readSession`. */
-  const readSignedIn = (c: Parameters<typeof sessionOf>[0]) =>
+  /** The session of the account that signed in. It stays the principal of each request, also during a view. */
+  const readSession = (c: Parameters<typeof sessionOf>[0]) =>
     linearAuth ? linearSessionOf(c, linearAuth, clock) : auth ? sessionOf(c, auth, clock) : null;
-  // View-as needs accounts (service mode with Linear sign-in) and at least one admin in `ADMINS`.
+  // View-as (server/admin.ts) needs accounts (service mode with Linear sign-in) and at least one admin in `ADMINS`.
   const admins = parseAdmins(telemetryEnv.ADMINS);
-  const viewAsRules: ViewAsRules | null = linearAuth && accountStore && admins.size ? {
-    admins, secret: linearAuth.secret, directory: accountStore,
+  const views = linearAuth && accountStore && admins.size ? viewAs({
+    admins, accounts: accountStore, tenant: (id) => directory.byId(id), now: clock,
     tracks: (workspace) => !!telemetry?.tracks(workspace),
-  } : null;
-  // A request may read its session more than once. It resolves the view-as account once.
-  const sessions = new WeakMap<Request, Promise<Session | null>>();
-  /** The session whose account the request reads: the signed-in account, or the account that an admin views. */
-  const readSession = (c: Parameters<typeof sessionOf>[0]): Promise<Session | null> | null => {
-    if (!viewAsRules) return readSignedIn(c);
-    let session = sessions.get(c.req.raw);
-    if (!session) sessions.set(c.req.raw, session = Promise.resolve(readSignedIn(c)).then((signed) => viewAsSession(c, signed, viewAsRules)));
-    return session;
+    // Strict: a session whose end the server cannot check now gives no view.
+    sessionActive: (session) => sessionActive(session),
+  }) : null;
+  // The tenants of views. Their reads keep a private cache, and they have no shared projects.
+  const viewTenants = new WeakSet<Tenant>();
+  const viewLookups = new WeakMap<Request, Promise<View | null>>();
+  /** The live view of the request's session, once for each request. Only an admin's session can have one. */
+  const viewOf = (c: Context, session: Session | null): Promise<View | null> => {
+    if (!views || !session?.accountId || !isAdmin(admins, session.email)) return Promise.resolve(null);
+    let view = viewLookups.get(c.req.raw);
+    if (!view) viewLookups.set(c.req.raw, view = views.live(session).then((found) => {
+      if (found) viewTenants.add(found.tenant);
+      return found;
+    }));
+    return view;
+  };
+  /** Whose data a request reads: the account of the session, or the read-only tenant of the session's live view. */
+  const membershipOf = async (c: Context, session: Session | null) => {
+    const view = await viewOf(c, session);
+    return view ? { tenant: view.tenant, role: "owner" as const, view } : await directory.fromSession(session);
   };
   const started = clock();
   const contract = contractHash(contractFile);
@@ -287,51 +298,66 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (typeof ready === "string") return c.text(`Vercel full page requires ${ready}`, 500);
     await next();
   });
-  // View-as is read-only: each write while it is on is refused, except the routes that start and end it.
-  if (viewAsRules) app.use(async (c, next) => {
-    const method = c.req.method;
-    if (method === "GET" || method === "HEAD" || method === "OPTIONS" || c.req.path === VIEW_AS_PATH) return next();
-    if ((await readSession(c))?.viewAs) return c.json({ error: "View as is read-only. Return to your own account to make changes." }, 403);
+  // A view is read-only, and a page acts only in the view that it shows. Each request of an admin's page names that
+  // view (`x-wg-view`), and a request that names another view is stale. A request that names none (the join page
+  // before its config arrives) gets the read-only rule only. The routes that start and end a view are the exception,
+  // and so are `/auth/*` (sign-in and sign-out act on the signed-in session).
+  if (views) app.use("/api/*", async (c, next) => {
+    if (c.req.path === VIEW_AS_PATH) return next();
+    const session = await readSession(c);
+    const read = c.req.method === "GET" || c.req.method === "HEAD" || c.req.method === "OPTIONS";
+    // A request of an ended session gets the sign-in answer of its route.
+    if (!session || !isAdmin(admins, session.email) || !await sessionActive(session, read)) return next();
+    const view = await viewOf(c, session);
+    const sent = c.req.header(VIEW_STATE_HEADER);
+    if (sent !== undefined && sent !== (view?.grant.id ?? SELF_VIEW)) {
+      return c.json({ error: "This page shows another view. Load it again.", code: "view_changed" }, 409);
+    }
+    if (view && !read) return c.json({ error: "View as is read-only. Return to your own account to make changes." }, 403);
     return next();
   });
   if (linearAuth && accountStore) {
-    const viewAsAdmin = async (c: Context) => {
-      if (!viewAsRules) return { refused: c.json({ error: "View as is not set up" }, 404) };
+    const viewAdmin = async (c: Context) => {
+      if (!views) return { refused: c.json({ error: "View as is not set up" }, 404) };
       const reason = refusal(c.req.method, (name) => c.req.header(name), rules);
       if (reason) return { refused: c.json({ error: reason }, 403) };
-      const signed = await readSignedIn(c);
-      if (!signed?.accountId || !await sessionActive(signed)) return { refused: c.json({ error: "sign in", login: LOGIN_PATH }, 401) };
-      if (!isAdmin(admins, signed.email)) return { refused: c.json({ error: "Only an admin can view as another account" }, 403) };
-      const directory = await accountStore();
-      if (!directory) return { refused: c.json({ error: "Account service unavailable" }, 503) };
-      return { signed, directory, rules: viewAsRules };
+      const session = await readSession(c);
+      if (!session) return { refused: c.json({ error: "sign in", login: LOGIN_PATH }, 401) };
+      const admin = await views.admin(session);
+      if (!admin) return { refused: c.json({ error: "Only an admin can view as another account" }, 403) };
+      const accounts = await accountStore();
+      if (!accounts) return { refused: c.json({ error: "Account service unavailable" }, 503) };
+      return { ...admin, accounts, views };
     };
+    const viewAnswer = (view: Pick<View, "grant" | "target"> | null) => ({
+      viewAs: view?.target ?? null, viewState: view?.grant.id ?? SELF_VIEW,
+    });
     app.get(VIEW_AS_PATH, async (c) => {
       c.header("Cache-Control", "no-store");
-      const admin = await viewAsAdmin(c);
+      const admin = await viewAdmin(c);
       if ("refused" in admin) return admin.refused;
-      const current = (await readSession(c))?.viewAs;
-      return c.json({
-        workspaces: await viewAsChoices(admin.directory, admin.rules.tracks, admin.signed.accountId),
-        viewAs: current ? { account: current.account, name: current.name, email: current.email } : null,
-      });
+      return c.json({ workspaces: await admin.views.choices(admin.account), ...viewAnswer(await admin.views.live(admin.session)) });
     });
     app.post(VIEW_AS_PATH, bodyLimit({ maxSize: 1024 }), async (c) => {
       c.header("Cache-Control", "no-store");
-      const admin = await viewAsAdmin(c);
+      const admin = await viewAdmin(c);
       if ("refused" in admin) return admin.refused;
       const body = await c.req.json<{ account?: unknown }>().catch(() => null);
-      const target = await viewAsTarget(admin.directory, admin.rules.tracks, body?.account, admin.signed.accountId);
-      if (!target) return c.json({ error: "This account is not in a workspace with usage data on" }, 404);
-      await setViewAsCookie(c, admin.rules, admin.signed, target.account);
-      return c.json({ viewAs: target });
+      const found = await admin.views.target(body?.account, admin.account);
+      if (!found) return c.json({ error: "This account is not in a workspace with usage data on" }, 404);
+      // A new grant revokes the session's earlier one.
+      const grant = await admin.accounts.viewGrants.start(admin.account, found.target.account, admin.session.id, new Date(admin.session.expiresAt));
+      return c.json(viewAnswer({ grant, target: found.target }));
     });
-    app.delete(VIEW_AS_PATH, (c) => {
+    app.delete(VIEW_AS_PATH, async (c) => {
       c.header("Cache-Control", "no-store");
+      if (!views) return c.json({ error: "View as is not set up" }, 404);
       const reason = refusal(c.req.method, (name) => c.req.header(name), rules);
       if (reason) return c.json({ error: reason }, 403);
-      clearViewAsCookie(c);
-      return c.json({ viewAs: null });
+      const session = await readSession(c);
+      if (!session || !await sessionActive(session)) return c.json({ error: "sign in", login: LOGIN_PATH }, 401);
+      await (await accountStore())?.viewGrants.stop(session.id);
+      return c.json(viewAnswer(null));
     });
   }
   const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
@@ -365,7 +391,8 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   const runInTenant = async <T>(tenant: Tenant, run: () => Promise<T>, lookupRevision = revision): Promise<T> => {
     // The lookup can return an old tenant after a notice. Keep that request's cache private.
     // One revision also covers lookups that have not yet identified a tenant.
-    const canShare = lookupRevision === revision;
+    // A view reads only part of its account, so it never shares the cache of the account's own requests.
+    const canShare = lookupRevision === revision && !viewTenants.has(tenant);
     const state = (canShare ? states.get(tenant.id) : undefined) ?? newState(tenant);
     if (canShare) states.set(tenant.id, state);
     state.active++;
@@ -520,6 +547,8 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   };
   const signOut = async (session: Session) => {
     rememberEnded(session.id, session.expiresAt);
+    // The session ends, and with it its view. The view needs an active session, so this only cleans up.
+    if (views) await (await accountStore?.())?.viewGrants.stop(session.id).catch(() => console.warn("A view grant could not be revoked"));
     try {
       await hub.endSession(session.id, session.expiresAt, clock());
     } catch (error) {
@@ -720,10 +749,10 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (reason) return c.json({ error: reason }, 403);
     const signed = authorization ? null : await readSession(c);
     const session = signed && await sessionActive(signed, read) ? signed : null;
-    const membership = session ? await directory.fromSession(session) : null;
+    const membership = session ? await membershipOf(c, session) : null;
     const account = authorization ? await directory.fromToken(authorization) : membership?.tenant;
     if (!account) return c.json({ error: "sign in", login: LOGIN_PATH }, 401);
-    if (!read && (readOnly || membership?.role === "viewer" || (!authorization && (plan || method !== "DELETE")))) {
+    if (!read && (readOnly || membership?.role === "viewer" || (membership && "view" in membership) || (!authorization && (plan || method !== "DELETE")))) {
       return c.json({ error: plan ? "A coordinator token is required to write plans" : "A coordinator token is required to claim nodes" }, 403);
     }
 
@@ -731,6 +760,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     const selected = header("x-workspace");
     const sharedPrefix = "shared:";
     const isShared = selected?.startsWith(sharedPrefix);
+    if (isShared && viewTenants.has(account)) return c.json({ error: "Project not found" }, 404);
     const shared = isShared
       ? (await directory.sharedWorkspaces?.(account.id))?.find((entry) => entry.id === selected && entry.projectId === id)
       : undefined;
@@ -772,6 +802,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   });
   const sharedFor = (tenant: Tenant) => {
     const selected = sharedScope.getStore();
+    if (viewTenants.has(tenant)) return Promise.resolve([]);
     return selected ? Promise.resolve([selected]) : directory.sharedWorkspaces?.(tenant.id) ?? Promise.resolve([]);
   };
   const pushLimit = attemptLimit({ redis: redis ?? undefined, prefix: linkPrefix ?? LINK_PREFIX, now: clock }, "push-notices:", 60_000, 30);
@@ -845,6 +876,8 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     const coordinator = !!authorization && c.req.method === "GET"
       && (c.req.path === "/api/status" || /^\/api\/projects\/[^/]+\/presence$/.test(c.req.path));
     const session = authorization ? null : await readSession(c);
+    // A view has no shared projects: they belong to other owners and workspaces.
+    if (await viewOf(c, session)) return c.json(unknownWorkspace(id), 400);
     const account = coordinator ? await directory.fromToken(authorization)
       : session && await sessionActive(session, read) ? (await directory.fromSession(session))?.tenant : null;
     const entry = account && (await directory.sharedWorkspaces(account.id)).find((workspace) => workspace.id === id);
@@ -900,11 +933,12 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       await flushLogouts();
     }
     const lookupRevision = revision;
-    const membership = await directory.fromSession(session);
+    const membership = await membershipOf(c, session);
+    const view = membership && "view" in membership ? membership.view : null;
     if (tenants && membership) checkLinkTenant(membership.tenant.id);
     const role = membership?.role ?? null;
     const viewer = readOnly || role === "viewer";
-    if (creationEnabled && !viewer && membership?.role === "owner" && session && !session.viewAs) {
+    if (creationEnabled && !viewer && membership?.role === "owner" && session && !view) {
       c.set("creationActor", JSON.stringify([membership.tenant.id, session.accountId ?? session.email]));
     }
     if (viewer && method === "POST" && isAgentReply(c.req.path)) return c.json({ error: "Only the project owner can reply to agents" }, 403);
@@ -929,14 +963,15 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
           environment: telemetryEnv.WG_SENTRY_ENVIRONMENT || "production",
           release: releaseVersion(telemetryEnv),
         } } : {}),
-        push: !!(vapid && pushStore && session && membership && !viewer && !disconnected),
-        human: site.human, defaultWorkspace: site.defaultWorkspace, contract, version, telemetry: !!telemetry && !session?.viewAs,
-        readOnly: viewer || !!session?.viewAs, auth: !!(auth || linearAuth), user: membership && !disconnected ? session?.email ?? null : null,
-        ...(viewAsRules && isAdmin(admins, session?.email) ? { admin: true } : {}),
-        ...(session?.viewAs ? { viewAs: { account: session.viewAs.account, name: session.viewAs.name, email: session.viewAs.email } } : {}),
+        push: !!(vapid && pushStore && session && membership && !viewer && !disconnected && !view),
+        human: site.human, defaultWorkspace: site.defaultWorkspace, contract, version, telemetry: !!telemetry && !view,
+        readOnly: viewer || !!view, auth: !!(auth || linearAuth), user: membership && !disconnected ? session?.email ?? null : null,
+        // The page of an admin names its view in each request (`x-wg-view`). A view has no link: no live updates.
+        ...(views && session && await views.admin(session) ? { admin: true, viewState: view?.grant.id ?? SELF_VIEW } : {}),
+        ...(view ? { viewAs: view.target } : {}),
         role: disconnected ? null : role, ...(linearAuth ? { signIn: "linear" as const } : {}),
         linkStore: readOnly ? undefined : redis ? "redis" : "memory",
-        link: linkEnabled && role && !disconnected ? "/api/link" : null,
+        link: linkEnabled && role && !disconnected && !view ? "/api/link" : null,
       });
     }
     const tokenTenant = method === "GET" && (readOnly || coordinatorReads.some((route) => route.test(c.req.path)))
@@ -978,11 +1013,13 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       });
     }
     const entries = await sharedFor(tenant);
+    // A view counts only the rooms of the workspaces that it reads.
     const rooms = (redis && (readOnly || !redis.ready)) || (!readOnly && c.var.viewer)
-      ? [] : await linkRead(() => hub.counts(tenants ? tenant.id : undefined), []);
+      ? [] : (await linkRead(() => hub.counts(tenants ? tenant.id : undefined), []))
+        .filter((room) => !viewTenants.has(tenant) || tenant.workspaces.some(({ id }) => id === room.workspace));
     return c.json<ServerStatus & Pick<SiteConfig, "readOnly" | "link">>({
       version, contract, human: tenant.human, uptime: Math.floor((clock() - started) / 1000),
-      readOnly: c.var.viewer, link: linkEnabled ? "/api/link" : null,
+      readOnly: c.var.viewer || viewTenants.has(tenant), link: linkEnabled && !viewTenants.has(tenant) ? "/api/link" : null,
       workspaces: [
         ...tenant.workspaces.filter((w) => !c.var.viewer || !w.attached).map(({ id, name }) => ({ id, name, workspaceId: id })),
         ...entries.map((entry) => ({ ...sharedEntry(entry), workspaceId: entry.id })),
@@ -1481,6 +1518,8 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (redis) { await redis.checkWrites(); await flushLogouts(); }
     const session = role === "page" ? await readSession(c) : null;
     if ((auth || linearAuth || tenants) && role === "page" && (!session || !await sessionActive(session))) return c.json({ error: "sign in", login: LOGIN_PATH }, 401);
+    // A view has no live updates, so it adds no page to the rooms of the viewed account.
+    if (role === "page" && await viewOf(c, session)) return c.json({ error: "Live updates are off in view mode" }, 403);
     const membership = role === "page" ? await directory.fromSession(session) : null;
     const account = tokenTenant ?? membership?.tenant ?? (!tenants ? await directory.byId(CONFIG_TENANT_ID) : null);
     if (!account) return c.json({ error: "sign in", login: LOGIN_PATH }, 401);
@@ -1554,7 +1593,8 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
             ws.close(RESTART_CODE, "server restart");
             return false;
           }
-          if (valid() && (!session || await sessionActive(session))) {
+          // A view that started after the socket opened ends it: the page loads again in that view, with no link.
+          if (valid() && (!session || await sessionActive(session)) && !(session && views && isAdmin(admins, session.email) && await views.live(session))) {
             const membership = await directory.fromSession(session);
             if (membership?.tenant.id === account) {
               if (!member && membership.role === (viewer ? "viewer" : "owner")) return true;
@@ -1630,12 +1670,12 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       const signed = await readSession(c);
       const read = c.req.method === "GET" || c.req.method === "HEAD";
       const session = signed && await sessionActive(signed, read) ? signed : null;
-      const membership = session ? await directory.fromSession(session) : null;
+      const membership = session ? await membershipOf(c, session) : null;
       if (!session || !membership) return c.json({ error: "sign in", login: LOGIN_PATH }, 401);
       if (readOnly || membership.role !== "owner") return c.json({ error: "Account access requires the owner" }, 403);
       const accounts = await accountStore?.();
       if (!accounts) return c.json({ error: "Account service unavailable" }, 503);
-      return { accounts, tenant: membership.tenant, session };
+      return { accounts, tenant: membership.tenant, session, ...("view" in membership ? { view: true } : {}) };
     }
     const runLinear = (tenant: Tenant, workspace: Workspace): InWorkspace => (run) =>
       runInTenant(tenant, () => sharedLinear.exit(() => linearWorkspace.run(workspace, run)));
@@ -1735,7 +1775,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       async owner(c) {
         const signed = await readSession(c);
         // View-as is read-only: it attaches no workspace to the viewed account.
-        if (readOnly || !signed || signed.viewAs || !await sessionActive(signed)) return null;
+        if (readOnly || !signed || await viewOf(c, signed) || !await sessionActive(signed)) return null;
         const membership = await directory.fromSession(signed);
         return membership?.role === "owner" ? membership.tenant.id : null;
       },

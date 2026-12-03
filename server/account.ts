@@ -24,7 +24,8 @@ export function accountUsage(account: Account, selected?: Pick<Connection, "work
     tenant: account.id, workspace: { id: workspace.workspaceId, organization: workspace.linearOrgId },
   } : null;
 }
-type Scope = { accounts: Accounts; tenant: Tenant; session: Session };
+/** `view`: an admin's view of the account (server/admin.ts). It reads the account and its viewed workspaces only. */
+type Scope = { accounts: Accounts; tenant: Tenant; session: Session; view?: boolean };
 type Options = {
   runLinear: (tenant: Tenant, workspace: Workspace) => InWorkspace;
   access: (c: Context) => Scope | Response | Promise<Scope | Response>;
@@ -131,9 +132,15 @@ export function accountRoutes(options: Options) {
   routes.use(async (c, next) => {
     const access = await options.access(c);
     if (access instanceof Response) return access;
-    const { accounts, tenant, session } = access;
-    const account = await accounts.readTenant(tenant.id);
-    if (!account) return c.json({ error: "Account not found" }, 404);
+    const { accounts, tenant, session, view } = access;
+    // Settings and setup are not part of a view: their reads can refresh keys or show tokens.
+    if (view && !(c.req.method === "GET" && /^\/api\/account\/?$/.test(c.req.path))) {
+      return c.json({ error: "Settings are unavailable in view mode", code: "view_unavailable" }, 409);
+    }
+    const found = await accounts.readTenant(tenant.id);
+    if (!found) return c.json({ error: "Account not found" }, 404);
+    const account = view ? { ...found, connections: found.connections.filter(({ id }) =>
+      tenant.workspaces.some(({ connectionId }) => connectionId === id)) } : found;
     c.set("accounts", accounts);
     c.set("tenant", tenant);
     c.set("session", session);

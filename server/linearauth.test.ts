@@ -8,6 +8,7 @@ import { credentialCrypto } from "./db/crypto.ts";
 import { migrate } from "./db/migrations.ts";
 import { dbTenants } from "./db/tenants.ts";
 import { databaseSuites } from "./testing/sql.ts";
+import { withPageState } from "./testing/pagestate.ts";
 
 const host = "page.example.com";
 const secret = "test-session-secret-of-32-characters";
@@ -59,9 +60,9 @@ databaseSuites((open) => {
     const attachAuth = { ...auth, attachWorkspaces: true };
     const tenants = dbTenants(sql, crypto, { linearAuth: attachAuth, now: () => now });
     const app = createApp(rules, { team: "", dist: "/unused/", watchMs: 0, readOnly: false, linearAuth: attachAuth, now: () => now, tenants });
-    const request = (path: string, cookie?: string, method = "GET") => app.request(`https://${host}${path}`, { method, headers: {
+    const request = (path: string, cookie?: string, method = "GET") => app.request(`https://${host}${path}`, { method, headers: withPageState(secret, {
       host, ...(cookie ? { cookie } : {}), ...(method === "GET" ? {} : { origin: `https://${host}`, "content-type": "application/json" }),
-    } });
+    }) });
     const work = { id: allowedOrgId, name: "Work", urlKey: "work" };
     // Not in WG_ALLOWED_ORGS: the sign-up list does not limit attached workspaces.
     const side = { id: "0c1d2b9e-6f4a-4c3e-9d8b-2a1f5e7c9b30", name: "Side", urlKey: "side" };

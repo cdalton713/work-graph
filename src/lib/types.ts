@@ -231,6 +231,13 @@ export interface Account {
   oauthAttach?: boolean;
 }
 
+/** The account in an admin's view: its name and the workspaces of the view, no settings or tokens. */
+export interface ViewAccount {
+  view: true;
+  human: string;
+  connections: AccountConnection[];
+}
+
 export interface AccountTeam {
   key: string;
   name: string;

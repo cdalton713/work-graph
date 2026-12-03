@@ -12,6 +12,7 @@
 //
 // The view is read-only: the server refuses each write, and its reads cannot write either. Its Linear keys never
 // refresh, rotate or reject a stored credential; when a key no longer works, the read answers "unavailable".
+import { createHmac, timingSafeEqual } from "node:crypto";
 import type { Session } from "./auth.ts";
 import type { createAccounts } from "./db/accounts.ts";
 import type { ViewGrant } from "./db/viewgrants.ts";
@@ -21,9 +22,30 @@ import type { Tenant } from "./tenants.ts";
 import type { Workspace } from "./workspaces.ts";
 
 export const VIEW_AS_PATH = "/api/admin/view-as";
-/** The view state that the page shows ("self" or the grant ID). A request that names another one is stale. */
+/** The page state that a page shows (`pageStates`). A request that names another one is stale. */
 export const VIEW_STATE_HEADER = "x-wg-view";
+/** The scope of a page without a view: the signed-in account itself. */
 export const SELF_VIEW = "self";
+
+/**
+ * The page state: an opaque value bound to the signed-in session and the scope that the page shows (`SELF_VIEW` or
+ * the ID of a view grant). The server gives it with the page config, and a page sends it with each request. Only
+ * the session and the scope decide it, not `ADMINS`: a page of another session, or of a view that ended, never
+ * matches.
+ */
+export function pageStates(secret: string) {
+  const make = (session: string, scope: string) =>
+    createHmac("sha256", secret).update(`wg-page-state\0${session}\0${scope}`).digest("base64url");
+  return {
+    make,
+    matches(sent: string | undefined, session: string, scope: string) {
+      if (!sent) return false;
+      const want = Buffer.from(make(session, scope));
+      const got = Buffer.from(sent);
+      return got.length === want.length && timingSafeEqual(got, want);
+    },
+  };
+}
 
 /** The admins of `ADMINS`: emails separated by commas, trimmed and in lowercase. Unset or empty: no admins. */
 export function parseAdmins(value: string | undefined): Set<string> {

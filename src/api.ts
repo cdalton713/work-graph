@@ -8,9 +8,9 @@ import type { HoldInput } from "./lib/hold";
 import { pageEvent, type PageEvent } from "./lib/telemetry";
 import { maxEncodedWorkspaceLength, maxOmittedWorkspaces, omitWorkspacesHeader, retryDeadline } from "./lib/retry-after";
 import { site } from "./lib/site";
-import { reloadForView, viewHeaders } from "./lib/viewsync";
+import { pageReady, reloadForView, viewHeaders } from "./lib/viewsync";
 import type { OverviewData } from "./lib/overview";
-import type { ViewAsAccount, ViewAsChoices } from "./lib/types";
+import type { ViewAccount, ViewAsAccount, ViewAsChoices } from "./lib/types";
 import type { SetupTeam, SetupTeamInput, TeamSetupResult, TeamSetupState, StarterResult, Account, ListedTeam, Comment, GraphData, Issue, IssuePatch, ProjectJoin, ProjectJoinPreview, ProjectList, ProjectShare, NewShareLink, ShareKind, ShareMember, LinearAccess, AccessGrant, ServerStatus } from "./lib/types";
 
 /** The open project. A write names it (`x-project`), so the server can tell its coordinator at once. */
@@ -210,6 +210,8 @@ function accountWrite<T>(path: string, method: string, data?: object) {
 export function joinProject(token: string): Promise<ProjectJoinPreview | null>;
 export function joinProject(token: string, confirm: true): Promise<ProjectJoin | null>;
 export async function joinProject(token: string, confirm?: true): Promise<ProjectJoin | null> {
+  // The join names the page state, which comes with the page config.
+  await pageReady();
   const response = await fetch("/api/join", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...viewHeaders() },
@@ -217,6 +219,7 @@ export async function joinProject(token: string, confirm?: true): Promise<Projec
   });
   const body = await response.json().catch(() => ({}));
   if (response.status === 401 && body.login) return null;
+  if (response.status === 409 && body.code === "view_changed") reloadForView();
   if (!response.ok) throw new Error(body.error || "Could not join the project");
   return body;
 }
@@ -226,11 +229,13 @@ async function viewAsCall<T>(method: string, data?: object, signal?: AbortSignal
     method, signal, headers: { "Content-Type": "application/json", ...viewHeaders() }, body: data && JSON.stringify(data),
   });
   const body = await response.json().catch(() => ({}));
+  // Another tab changed the view first: this page shows an old one.
+  if (response.status === 409 && body.code === "view_changed") reloadForView();
   if (!response.ok) throw new ApiError(response.status, body);
   return body as T;
 }
 
-/** An admin's view of another account. The server sets and clears the view-as cookie. */
+/** An admin's view of another account: a grant of the session, which the server starts and ends. */
 export const viewAsApi = {
   list: (signal?: AbortSignal) => viewAsCall<ViewAsChoices>("GET", undefined, signal),
   start: (account: string) => viewAsCall<{ viewAs: ViewAsAccount; viewState: string }>("POST", { account }),
@@ -245,7 +250,7 @@ export const accountApi = {
   applyTeamSetup: (id: string, key: string) => accountWrite<TeamSetupResult>(setupPath(id, key), "POST"),
   createTeam: (id: string, input: SetupTeamInput) =>
     accountWrite<SetupTeam>(`/workspaces/${encodeURIComponent(id)}/teams`, "POST", input),
-  read: (signal?: AbortSignal) => call<Account>("account", { signal }),
+  read: (signal?: AbortSignal) => call<Account | ViewAccount>("account", { signal }),
   saveName: (human: string) => accountWrite("", "PATCH", { human }),
   saveAgents: (agents: AgentSettings) => accountWrite<{ agents: AgentSettings }>("/agents", "PUT", { agents }),
   onboarding: (state: { name?: true; skipped?: boolean; step?: "workspaces" | "teams" | "setup"; complete?: true }) => accountWrite("/onboarding", "POST", state),

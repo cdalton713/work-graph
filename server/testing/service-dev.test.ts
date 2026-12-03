@@ -73,8 +73,10 @@ test("the local service starts on loopback, serves service config, and stops", a
       ]),
     });
     const member = shareData.members.find(({ role }: { role: string }) => role === "collaborator");
+    // Like the page, a write names the page state of the config.
+    const { viewState } = await (await fetch(url + "/api/config", { headers: { cookie } })).json();
     const add = (invite: boolean) => fetch(url + `/api/projects/project/members/${member.id}/access`, {
-      method: "POST", headers: { cookie, origin: url, "content-type": "application/json", "x-workspace": "example" },
+      method: "POST", headers: { cookie, origin: url, "content-type": "application/json", "x-workspace": "example", "x-wg-view": viewState },
       body: JSON.stringify({ invite }),
     });
     expect(await (await add(false)).json()).toMatchObject({ status: "invite_required" });
@@ -84,7 +86,8 @@ test("the local service starts on loopback, serves service config, and stops", a
     const collaboratorCookie = signInCollab.headers.get("set-cookie")!.split(";")[0];
     const directory = await fetch(url + "/api/projects", { headers: { cookie: collaboratorCookie } });
     const shared = (await directory.json()).workspaces.find((workspace: { role?: string }) => workspace.role === "collaborator");
-    const sharedHeaders = { cookie: collaboratorCookie, "x-workspace": shared.id };
+    const collaboratorState = (await (await fetch(url + "/api/config", { headers: { cookie: collaboratorCookie } })).json()).viewState;
+    const sharedHeaders = { cookie: collaboratorCookie, "x-workspace": shared.id, "x-wg-view": collaboratorState };
     expect(await (await fetch(claimsPath, { headers: sharedHeaders })).json()).toMatchObject({
       role: "collaborator",
       claims: [{ node: "check", mine: true }, { node: "example", mine: false }],
@@ -92,8 +95,8 @@ test("the local service starts on loopback, serves service config, and stops", a
     const release = (headers: Record<string, string>, force: string) => fetch(claimsPath + "/check" + force, {
       method: "DELETE", headers: { ...headers, origin: url, "content-type": "application/json" },
     });
-    expect((await release(ownerHeaders, "")).status).toBe(409);
-    expect((await release(ownerHeaders, "?force=1")).status).toBe(204);
+    expect((await release({ ...ownerHeaders, "x-wg-view": viewState }, "")).status).toBe(409);
+    expect((await release({ ...ownerHeaders, "x-wg-view": viewState }, "?force=1")).status).toBe(204);
     const access = await fetch(url + "/api/projects/project/access", { headers: sharedHeaders });
     expect(await access.json()).toMatchObject({ status: "not_member", team: "WG", accessRequestedAt: member.accessRequestedAt });
     const graph = await fetch(url + "/api/projects/project/graph", { headers: sharedHeaders });

@@ -962,14 +962,16 @@ what a change shows them.
   `WG_TELEMETRY_WORKSPACES` lists that workspace. Linear's sign-in verified that the account is a member of it. An
   attached workspace does not make an account eligible.
 - The view shows only that workspace. It does not show attached workspaces, projects that others share with the
-  account, Settings, or the setup guide.
+  account, Settings, or the setup guide. Its account shows the name and that workspace only, not coordinator
+  tokens or account settings.
 - The server reads `ADMINS` and the usage data settings at start. After you change them, start the server again (on a
   function host, deploy again).
 - The view needs the Linear sign-in and Postgres (service mode). A config installation has no view as.
 
 An admin sees **View as** in the page header. It lists the accounts by workspace. When the admin selects an account,
 a banner above each page shows whom they view, and **Return to yourself** ends the view. The view belongs to the
-admin's signed-in session, so it changes in all open tabs. Sign-out ends it.
+admin's signed-in session, so it changes in all open tabs. Sign-out ends it. A start, a change, or a return applies
+only when the page that asks shows the current view; of two tabs that act at once, one loads again.
 
 The signed-in admin stays the account of each request. The view is a grant in the database for that session. On each
 request, the server checks that the session is active, that the admin's account exists, that its current email is in
@@ -982,9 +984,14 @@ The view is read-only:
   it. When the credential has expired or Linear refuses it, the page shows the data as unavailable in view mode.
 - Share settings show no invitation links.
 - The page opens no live connection, so the viewed account's projects show no extra open page.
-- Each request of an admin's page names the view that the page shows. The server refuses a request from a tab that
-  still shows an earlier view, and that tab loads again.
+- A request with a coordinator token is refused when it also comes from a view, so a view never reads with a
+  coordinator's scope or counts a token use.
 - Page events of a view send no usage data.
+
+Each page of the service gets a page state with its config, bound to the signed-in session and to what the page
+shows: the account itself or a view. The page sends it with each request. The server refuses a write without it, and
+any request whose state is not the current one, also after a sign-in to another account in another tab or after a
+change to `ADMINS`. That tab loads again.
 
 ## Host a read-only viewer
 

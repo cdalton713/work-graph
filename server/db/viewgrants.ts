@@ -22,14 +22,14 @@ export function createViewGrants(sql: Sql) {
      * shows that state. When it does not, nothing changes and the answer is "changed". `next` null ends the view;
      * otherwise a new grant replaces the live one.
      */
-    transition(session: string, expected: (live: string | null) => boolean,
+    transition(session: string, expected: (live: string | null) => boolean | Promise<boolean>,
       next: { admin: string; target: string; expiresAt: Date } | null): Promise<ViewGrant | null | "changed"> {
       return sql.transaction(async ({ query }) => {
         // One lock for each session, also when it has no grant row yet: two changes of one session never interleave.
         await query("SELECT pg_advisory_xact_lock(1970310517, hashtext($1))", [session]);
         const [live] = await query<{ id: string }>(`SELECT id FROM view_grants
           WHERE session_id = $1 AND revoked_at IS NULL AND expires_at > now()`, [session]);
-        if (!expected(live?.id ?? null)) return "changed" as const;
+        if (!await expected(live?.id ?? null)) return "changed" as const;
         await query("UPDATE view_grants SET revoked_at = now() WHERE session_id = $1 AND revoked_at IS NULL", [session]);
         if (!next) return null;
         const [row] = await query<ViewGrant & Record<string, unknown>>(`INSERT INTO view_grants

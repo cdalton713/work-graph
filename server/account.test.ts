@@ -689,7 +689,7 @@ databaseSuites((open) => {
     try {
       const { cookie } = await t.owner("ada");
       const attempt = (app: typeof first) => app.request(attach, {
-        method: "POST", headers: { host, cookie, origin: "https://" + host, "content-type": "application/json" },
+        method: "POST", headers: withPageState(auth.secret, { host, cookie, origin: "https://" + host, "content-type": "application/json" }),
         body: JSON.stringify({ key: key() }),
       });
       for (let i = 0; i < 10; i++) expect((await attempt(first)).status).toBe(400);

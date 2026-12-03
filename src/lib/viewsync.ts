@@ -31,6 +31,15 @@ export function reloadForView() {
   else location.reload();
 }
 
+/**
+ * Open the page after this tab started, changed, or ended a view: the overview, or the join screen's invitation, so a
+ * join starts again with fresh config and preview.
+ */
+export function openChangedView() {
+  if (reloadPath) location.replace(reloadPath);
+  else location.assign("/");
+}
+
 /** Tell the other tabs that the view is now `state`. */
 export function announceView(state: string) {
   try {

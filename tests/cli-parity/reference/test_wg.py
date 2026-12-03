@@ -1621,6 +1621,106 @@ class LocalTests(DirTests):
             self.assertEqual((root / ".gitignore").read_text(), "node_modules\n.wg/\n")
             self.assertIn("moved plan.json, keymap.json, journal.jsonl, specs into", err.getvalue())
 
+    def test_the_effort_folder_is_not_a_plan_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".git").mkdir()
+            (root / ".wg").mkdir()
+            (root / "alias").symlink_to(".wg")
+            files = [root / ".wg" / name for name in ("plan.json", "keymap.json", "PLAN.md")]
+            for file in files:
+                file.write_text("{}")
+            names = [".wg", "alias"] + [".WG"] * (root / ".WG").is_dir()  # .WG: a file system that ignores case
+            for name in names:
+                with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as stop:
+                    wg.effort_files(root / name)
+                self.assertEqual(stop.exception.code, 2)
+                self.assertIn("is the work-graph folder of an effort: give wg the worktree path", err.getvalue())
+                self.assertTrue(all(file.is_file() for file in files), name)
+                self.assertFalse((root / ".wg" / ".wg").exists(), name)
+                self.assertFalse((root / ".gitignore").exists(), name)
+
+    def test_a_path_through_a_linked_effort_folder_is_not_a_plan_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".git").mkdir()
+            (root / "storage/data/child").mkdir(parents=True)
+            (root / ".wg").symlink_to("storage/data")
+            files = [root / ".wg" / name for name in ("plan.json", "keymap.json", "PLAN.md")]
+            for file in files:
+                file.write_text("{}")
+            for name in (".wg/child/..", ".wg"):
+                with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as stop:
+                    wg.effort_files(root / name)
+                self.assertEqual(stop.exception.code, 2)
+                self.assertIn("is the work-graph folder of an effort", err.getvalue())
+                self.assertTrue(all(file.is_file() for file in files), name)
+                self.assertFalse((root / ".wg" / ".wg").exists(), name)
+                self.assertFalse((root / ".gitignore").exists(), name)
+
+    def test_the_effort_folder_is_found_through_links_and_with_a_stray_git_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".git").mkdir()
+            (root / "storage/data/child").mkdir(parents=True)
+            (root / "links").mkdir()
+            (root / ".wg").symlink_to("storage/data")
+            (root / "links/alias").symlink_to("../.wg")
+            (root / "inner").symlink_to(".wg/child")
+            (root / "loop").symlink_to("loop")
+            files = [root / ".wg" / name for name in ("plan.json", "keymap.json", "PLAN.md")]
+            for file in files:
+                file.write_text("{}")
+
+            def refused(name):
+                with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as stop:
+                    wg.effort_files(root / name)
+                self.assertEqual(stop.exception.code, 2)
+                self.assertIn("is the work-graph folder of an effort", err.getvalue())
+                self.assertTrue(all(file.is_file() for file in files), name)
+                self.assertFalse((root / ".wg" / ".wg").exists(), name)
+                self.assertFalse((root / ".wg" / ".gitignore").exists(), name)
+                self.assertFalse((root / ".gitignore").exists(), name)
+
+            refused("links/alias")
+            refused("inner/..")
+            # A path that does not resolve is not the folder: the command reports the path.
+            self.assertIsNone(wg.effort_folder_owner(root / "loop"))
+            self.assertIsNone(wg.effort_folder_owner(root / ".wg/no-such-child/.."))
+            entry = root / ".wg/.git"
+            for make in (lambda: entry.write_text("not a git file"), entry.mkdir, lambda: entry.symlink_to("missing")):
+                make()
+                refused(".wg")
+                entry.rmdir() if entry.is_dir() else entry.unlink()
+
+    def test_a_worktree_with_the_name_of_the_folder_is_a_plan_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            main = Path(directory) / "main"
+            main.mkdir()
+            for args in (("init", "-q"), ("commit", "-q", "--allow-empty", "-m", "first"),
+                         ("worktree", "add", "-q", "-b", "named", "../.wg")):
+                subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@fixture.invalid", *args],
+                               cwd=main, check=True, capture_output=True,
+                               env=os.environ | {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+            root = Path(directory) / ".wg"
+            for name in ("plan.json", "keymap.json"):
+                (root / name).write_text("{}")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(wg.effort_files(root), root / ".wg")
+            self.assertTrue((root / ".wg" / "plan.json").is_file())
+            self.assertEqual((root / ".gitignore").read_text(), ".wg/\n")
+
+    def test_a_tick_root_scan_skips_a_link_to_an_effort_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "real-core/.wg").mkdir(parents=True)
+            for name in ("plan.json", "keymap.json"):
+                (root / "real-core/.wg" / name).write_text("{}")
+            (root / "alias-core").symlink_to("real-core/.wg")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(wg.tick_plans([root]), [root / "real-core"])
+            self.assertFalse((root / "real-core/.wg/.wg").exists())
+
     def test_a_new_effort_folder_adds_one_gitignore_line(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

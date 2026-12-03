@@ -183,7 +183,132 @@ def rebuild_cases(pair):
     pair.compare("log", ".")
 
 
-for check in (input_cases, review_cases, unicode_keymap_hashes, graph_cases, rebuild_cases):
+def effort_files(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def refused(pair, names):
+    """Both runtimes refuse each name as a plan directory with the same result, and change no file."""
+    before = [effort_files(root) for root in pair.dirs]
+    for name in names:
+        for args in (("check", name), ("usage", name), ("run", "show", name),
+                     ("run", "set", name, "merge", "note=x"), ("doctor", name)):
+            seen = []
+            for reference, root in zip((True, False), pair.dirs):
+                code, out, err, _ = pair.observe(args, reference=reference)
+                seen.append((code, out, err.replace(str(root.resolve()).encode(), b"<root>")))
+            assert seen[0] == seen[1], (args, seen)
+            assert seen[0][0] == 2 and b"is the work-graph folder of an effort" in seen[0][2], (args, seen)
+            assert [effort_files(root) for root in pair.dirs] == before, args
+
+
+def folder_cases(pair):
+    """The .wg folder is not a plan directory: wg refuses it, moves no file, and leaves .gitignore."""
+    for root in pair.dirs:
+        (root / ".git").mkdir()
+        (root / "alias").symlink_to(".wg")
+    names = [".wg", "alias", "alias/../.wg/."]
+    if (pair.dirs[0] / ".WG").is_dir():  # a file system that ignores case
+        names.append(".WG")
+    refused(pair, names)
+
+
+def linked_folder_cases(pair):
+    """The .wg folder is a link to another folder: a path through the link is still the .wg folder."""
+    for root in pair.dirs:
+        (root / ".git").mkdir()
+        (root / "storage").mkdir()
+        (root / ".wg").rename(root / "storage/data")
+        (root / ".wg").symlink_to("storage/data")
+        (root / "storage/data/child").mkdir()
+    refused(pair, [".wg", ".wg/child/..", ".wg/child/../."])
+
+
+def link_chain_cases(pair):
+    """Each link on the way is followed one step at a time, so a chain that goes through .wg is found."""
+    for root in pair.dirs:
+        (root / ".git").mkdir()
+        (root / "storage").mkdir()
+        (root / "links").mkdir()
+        (root / ".wg").rename(root / "storage/data")
+        (root / ".wg").symlink_to("storage/data")
+        (root / "storage/data/child").mkdir()
+        (root / "links/alias").symlink_to("../.wg")
+        (root / "inner").symlink_to(".wg/child")
+        (root / "loop").symlink_to("loop")
+    refused(pair, ["links/alias", "inner/..", "links/../inner/../child/.."])
+    # A path that does not resolve is not the folder: both runtimes report the path.
+    before = [effort_files(root) for root in pair.dirs]
+    for name in ("loop", ".wg/no-such-child/..", "missing"):
+        for args in (("check", name), ("run", "show", name), ("usage", name)):
+            results = [pair.observe(args, reference=reference) for reference in (True, False)]
+            if name != "loop":  # the two runtimes word the system error for a loop of links differently
+                assert results[0] == results[1], (args, results)
+            for code, out, err, _ in results:
+                assert code == 2 and not out and err.count(b"\n") == 1, (args, code, out, err)
+                assert b"work-graph folder" not in err and b"Traceback" not in err, (args, err)
+    assert [effort_files(root) for root in pair.dirs] == before
+
+
+def stray_git_cases(pair):
+    """An entry with the name .git in the .wg folder does not make the folder a worktree."""
+    for kind in ("file", "folder", "link"):
+        for root in pair.dirs:
+            entry = root / ".wg/.git"
+            if entry.is_symlink() or entry.is_file():
+                entry.unlink()
+            elif entry.is_dir():
+                entry.rmdir()
+            if kind == "file":
+                entry.write_text("not a git file")
+            elif kind == "folder":
+                entry.mkdir()
+            else:
+                entry.symlink_to("missing")
+        refused(pair, [".wg"])
+
+
+def real_git(pair):
+    """Replace the git stand-in with git, and return a runner that ignores the user's git settings."""
+    (pair.bin / "git").unlink()
+    (pair.bin / "git").symlink_to(shutil.which("git"))
+
+    def git(root, *args):
+        env = {"HOME": str(root), "PATH": str(pair.bin), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@fixture.invalid", *args],
+                       cwd=root, env=env, check=True, capture_output=True)
+    return git
+
+
+def worktree_named_as_the_folder(pair):
+    """A worktree root can have the name .wg: git says that it is one, so it is a plan directory. The .wg
+    folder of a linked worktree stays the .wg folder."""
+    git = real_git(pair)
+    for root in pair.dirs:
+        (root / "main").mkdir()
+        git(root / "main", "init", "-q")
+        git(root / "main", "commit", "-q", "--allow-empty", "-m", "first")
+        (root / "nest").mkdir()
+        git(root / "main", "worktree", "add", "-q", "-b", "named", "../nest/.wg")
+        git(root / "main", "worktree", "add", "-q", "../linked")
+        shutil.copytree(root / ".wg", root / "linked/.wg")
+        (root / ".wg").rename(root / "nest/.wg/.wg")
+    refused(pair, ["linked/.wg"])
+    for args in (("check", "nest/.wg"), ("run", "show", "nest/.wg")):
+        expected = pair.observe(args, reference=True)
+        assert expected == pair.observe(args, reference=False), args
+        assert b"work-graph folder" not in expected[2] and expected[0] != 2, expected
+    # Its effort files of an older wg still move into its own .wg folder.
+    for root in pair.dirs:
+        for name in ("plan.json", "keymap.json"):
+            (root / "nest/.wg/.wg" / name).rename(root / "nest/.wg" / name)
+    pair.compare("run", "show", "nest/.wg")
+    assert all((root / "nest/.wg/.wg/plan.json").is_file() for root in pair.dirs)
+
+
+CASES = (folder_cases, linked_folder_cases, link_chain_cases, stray_git_cases, worktree_named_as_the_folder, input_cases, review_cases,
+         unicode_keymap_hashes, graph_cases, rebuild_cases)
+for check in CASES:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         check(Pair(root))

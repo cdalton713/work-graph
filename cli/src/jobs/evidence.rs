@@ -46,6 +46,17 @@ pub(super) fn suite(plan: &Value, cfg: &Value) -> Result<Vec<String>, String> {
     Ok(command)
 }
 
+/// A record of the repo-wide test run (`@full-<P>`) is valid when the run finished on one
+/// commit with the effort's test command. `wg next` and the ship-point transition both use
+/// this check, so that a run that is valid for one is valid for the other.
+pub(crate) fn full_suite_valid(plan: &Value, cfg: &Value, record: &Value) -> bool {
+    let sha = record["sha"].as_str().unwrap_or("");
+    record["valid"] == true
+        && suite(plan, cfg).is_ok_and(|command| record["command"] == json!(command))
+        && (40..=64).contains(&sha.len())
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub(super) fn run(
     dir: &Path,
     install: &Installation,
@@ -223,8 +234,47 @@ pub(super) fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::has_test_task;
+    use super::{full_suite_valid, has_test_task};
     use serde_json::json;
+
+    const SHA: &str = "e4b84e39e4b84e39e4b84e39e4b84e39e4b84e39";
+
+    #[test]
+    fn a_full_run_of_the_config_runner_is_valid() {
+        let cfg = json!({"test_runner": {
+            "run": ["tr", "run", "--"], "suite": [":test"], "options": ["--quiet"],
+            "commit_marker": "commit (\\w+)", "lint": ["tr", "lint"],
+        }});
+        let plan = json!({"effort": {}});
+        let command = json!(["tr", "run", "--", ":test", "--quiet"]);
+        let record = json!({"sha": SHA, "valid": true, "exit": 0, "command": command});
+        assert!(full_suite_valid(&plan, &cfg, &record));
+        let mut other = record.clone();
+        other["command"] = json!(["tr", "run", "--", "a:test"]);
+        assert!(!full_suite_valid(&plan, &cfg, &other));
+        other = record.clone();
+        other["valid"] = json!(false);
+        assert!(!full_suite_valid(&plan, &cfg, &other));
+        other = record.clone();
+        other["sha"] = json!("--exec");
+        assert!(!full_suite_valid(&plan, &cfg, &other));
+    }
+
+    #[test]
+    fn a_full_run_of_the_plan_test_command_is_valid() {
+        let cfg = json!({"test_runner": {"run": ["tr", "run", "--"], "suite": [":test"]}});
+        let plan = json!({"effort": {"test": ["make", "test"]}});
+        let record = json!({"sha": SHA, "valid": true, "exit": 1, "command": ["make", "test"]});
+        assert!(full_suite_valid(&plan, &cfg, &record));
+        let default = json!({"sha": SHA, "valid": true, "command": ["tr", "run", "--", ":test"]});
+        assert!(!full_suite_valid(&plan, &cfg, &default));
+        let none = json!({"test_runner": null});
+        assert!(!full_suite_valid(
+            &json!({"effort": {}}),
+            &none,
+            &json!({"sha": SHA, "valid": true})
+        ));
+    }
 
     #[test]
     fn reads_moon_1_task_lists() {

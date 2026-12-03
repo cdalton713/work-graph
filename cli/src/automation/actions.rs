@@ -922,15 +922,8 @@ fn suite_problem(
     else {
         return Ok(Some(format!("no repo-wide test run of phase {p}; {run}")));
     };
-    let cmd = e.plan["effort"]
-        .get("test")
-        .unwrap_or(&e.install.config.settings()["test_runner"]);
     let sha = text(&record["sha"]);
-    if record["valid"] != true
-        || cmd != &record["command"]
-        || !(40..=64).contains(&sha.len())
-        || !sha.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if !crate::jobs::full_suite_valid(&e.plan, e.install.config.settings(), &record) {
         return Ok(Some(format!(
             "the repo-wide test run of phase {p} is invalid; {run}"
         )));

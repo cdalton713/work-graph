@@ -9,6 +9,7 @@ use std::{
 
 mod base;
 mod evidence;
+pub(crate) use evidence::full_suite_valid;
 mod launch;
 mod lifecycle;
 mod verify;

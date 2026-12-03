@@ -539,18 +539,8 @@ fn suite(
         ));
         return Ok(());
     };
-    let runner = &i.config.settings()["test_runner"];
-    let default = Value::Array(
-        ["run", "suite", "options"]
-            .into_iter()
-            .filter_map(|f| runner[f].as_array())
-            .flatten()
-            .cloned()
-            .collect(),
-    );
-    let cmd = p["effort"].get("test").unwrap_or(&default);
     let sha = r["sha"].as_str().unwrap_or("");
-    if r["valid"] != true || &r["command"] != cmd || sha.is_empty() {
+    if !crate::jobs::full_suite_valid(p, i.config.settings(), &r) {
         failures.push(format!(
             "{k}: the repo-wide test run of phase {phase} is invalid; {hint}"
         ));

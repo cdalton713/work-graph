@@ -6,6 +6,7 @@ import { credentialCrypto } from "../db/crypto.ts";
 import { migrate } from "../db/migrations.ts";
 import { dbTenants } from "../db/tenants.ts";
 import type { Database } from "../db/sql.ts";
+import { withPageState } from "./pagestate.ts";
 
 export const host = "page.example.com";
 const origin = "https://" + host;
@@ -39,7 +40,7 @@ export async function projectFixture(
       request(url: string, method = "GET", data?: object, workspace?: string, session = false, extra: Record<string, string> = {}) {
         const credentials: Record<string, string> = session ? { cookie, origin } : { authorization: "Bearer " + token };
         return app.request(url, {
-          method, headers: { host, "content-type": "application/json", ...credentials, ...extra, ...(workspace && { "x-workspace": workspace }) },
+          method, headers: withPageState(auth.secret, { host, "content-type": "application/json", ...credentials, ...extra, ...(workspace && { "x-workspace": workspace }) }),
           body: data && JSON.stringify(data),
         });
       },

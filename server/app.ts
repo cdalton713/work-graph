@@ -32,7 +32,7 @@ import { claimRoutes } from "./claims.ts";
 import type { ClaimScope } from "./db/claims.ts";
 import { shareRoutes, type ShareAccess } from "./shares.ts";
 import { memberAccessRoutes, missingAccess, type InWorkspace } from "./linearaccess.ts";
-import { isAdmin, parseAdmins, SELF_VIEW, VIEW_AS_PATH, VIEW_STATE_HEADER, viewAs, type View } from "./admin.ts";
+import { isAdmin, pageStates, parseAdmins, SELF_VIEW, VIEW_AS_PATH, VIEW_STATE_HEADER, viewAs, type View } from "./admin.ts";
 import { type Auth, type Session, LOGIN_PATH, authRoutes, clearSessionCookie, sessionOf } from "./auth.ts";
 import { LinearSignInRequired, linearAuthRoutes, linearSessionOf, type LinearAuth } from "./linearauth.ts";
 import { createGraphCache } from "./cache.ts";
@@ -298,20 +298,36 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (typeof ready === "string") return c.text(`Vercel full page requires ${ready}`, 500);
     await next();
   });
-  // A view is read-only, and a page acts only in the view that it shows. Each request of an admin's page names that
-  // view (`x-wg-view`), and a request that names another view is stale. A request that names none (the join page
-  // before its config arrives) gets the read-only rule only. The routes that start and end a view are the exception,
-  // and so are `/auth/*` (sign-in and sign-out act on the signed-in session).
-  if (views) app.use("/api/*", async (c, next) => {
-    if (c.req.path === VIEW_AS_PATH) return next();
+  // The page state (server/admin.ts `pageStates`) binds a page to the signed-in session and the scope that it shows:
+  // the account itself, or an admin's view. Each request of a page names it (`x-wg-view`), so a page of another
+  // session, or of a view that changed, cannot act on the current one. The check does not read `ADMINS`.
+  //
+  // A request has one way to sign in. A coordinator token goes its own way; it may not come with a page state or with
+  // the session of a view, so a view never reads with a coordinator's scope or counts a token use. With a session:
+  // a write must name the current page state, a read that names another one is stale, and a view is read-only. The
+  // routes that start and end a view compare the state inside their serialized change, and `/auth/*` (sign-in and
+  // sign-out) act on the signed-in session.
+  const pageState = linearAuth ? pageStates(linearAuth.secret) : null;
+  const stateOf = (session: Session, view: Pick<View, "grant"> | null) => pageState!.make(session.id, view?.grant.id ?? SELF_VIEW);
+  const staleState = (c: Context, error = "This page shows another view. Load it again.") =>
+    c.json({ error, code: "view_changed" }, 409);
+  if (pageState) app.use("/api/*", async (c, next) => {
+    const sent = c.req.header(VIEW_STATE_HEADER);
     const session = await readSession(c);
+    if (c.req.header("authorization") !== undefined) {
+      if (sent !== undefined || await viewOf(c, session)) {
+        return c.json({ error: "Send a coordinator token or a page session, not both" }, 400);
+      }
+      return next();
+    }
     const read = c.req.method === "GET" || c.req.method === "HEAD" || c.req.method === "OPTIONS";
     // A request of an ended session gets the sign-in answer of its route.
-    if (!session || !isAdmin(admins, session.email) || !await sessionActive(session, read)) return next();
+    if (!session || !await sessionActive(session, read)) return next();
+    if (c.req.path === VIEW_AS_PATH && !read) return next();
+    if (sent === undefined && read) return next();
     const view = await viewOf(c, session);
-    const sent = c.req.header(VIEW_STATE_HEADER);
-    if (sent !== undefined && sent !== (view?.grant.id ?? SELF_VIEW)) {
-      return c.json({ error: "This page shows another view. Load it again.", code: "view_changed" }, 409);
+    if (!pageState.matches(sent, session.id, view?.grant.id ?? SELF_VIEW)) {
+      return staleState(c, sent === undefined ? "This page has no page state. Load it again." : undefined);
     }
     if (view && !read) return c.json({ error: "View as is read-only. Return to your own account to make changes." }, 403);
     return next();
@@ -329,14 +345,28 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       if (!accounts) return { refused: c.json({ error: "Account service unavailable" }, 503) };
       return { ...admin, accounts, views };
     };
-    const viewAnswer = (view: Pick<View, "grant" | "target"> | null) => ({
-      viewAs: view?.target ?? null, viewState: view?.grant.id ?? SELF_VIEW,
+    const viewAnswer = (session: Session, view: Pick<View, "grant" | "target"> | null) => ({
+      viewAs: view?.target ?? null, viewState: stateOf(session, view),
     });
+    /**
+     * Starts, switches or ends the view of a session, when the page that asks shows the current state. The change and
+     * the check are one serialized step (`viewGrants.transition`), so of two pages that act at once, one gets
+     * `view_changed`. A grant that is live but no longer gives a view (its account left the tracked workspaces) shows
+     * the account itself, so the page state of the account itself also matches it.
+     */
+    const changeView = async (c: Context, accounts: NonNullable<Awaited<ReturnType<NonNullable<typeof accountStore>>>>,
+      session: Session, next: { admin: string; target: string; expiresAt: Date } | null) => {
+      const sent = c.req.header(VIEW_STATE_HEADER);
+      const stored = await accounts.viewGrants.live(session.id);
+      const dead = stored && !await views?.live(session) ? stored.id : null;
+      return accounts.viewGrants.transition(session.id, (live) => pageState!.matches(sent, session.id, live ?? SELF_VIEW) ||
+        (live !== null && live === dead && pageState!.matches(sent, session.id, SELF_VIEW)), next);
+    };
     app.get(VIEW_AS_PATH, async (c) => {
       c.header("Cache-Control", "no-store");
       const admin = await viewAdmin(c);
       if ("refused" in admin) return admin.refused;
-      return c.json({ workspaces: await admin.views.choices(admin.account), ...viewAnswer(await admin.views.live(admin.session)) });
+      return c.json({ workspaces: await admin.views.choices(admin.account), ...viewAnswer(admin.session, await admin.views.live(admin.session)) });
     });
     app.post(VIEW_AS_PATH, bodyLimit({ maxSize: 1024 }), async (c) => {
       c.header("Cache-Control", "no-store");
@@ -346,8 +376,10 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       const found = await admin.views.target(body?.account, admin.account);
       if (!found) return c.json({ error: "This account is not in a workspace with usage data on" }, 404);
       // A new grant revokes the session's earlier one.
-      const grant = await admin.accounts.viewGrants.start(admin.account, found.target.account, admin.session.id, new Date(admin.session.expiresAt));
-      return c.json(viewAnswer({ grant, target: found.target }));
+      const grant = await changeView(c, admin.accounts, admin.session,
+        { admin: admin.account, target: found.target.account, expiresAt: new Date(admin.session.expiresAt) });
+      if (!grant || grant === "changed") return staleState(c);
+      return c.json(viewAnswer(admin.session, { grant, target: found.target }));
     });
     app.delete(VIEW_AS_PATH, async (c) => {
       c.header("Cache-Control", "no-store");
@@ -356,8 +388,10 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       if (reason) return c.json({ error: reason }, 403);
       const session = await readSession(c);
       if (!session || !await sessionActive(session)) return c.json({ error: "sign in", login: LOGIN_PATH }, 401);
-      await (await accountStore())?.viewGrants.stop(session.id);
-      return c.json(viewAnswer(null));
+      const accounts = await accountStore();
+      if (!accounts) return c.json({ error: "Account service unavailable" }, 503);
+      if (await changeView(c, accounts, session, null) === "changed") return staleState(c);
+      return c.json(viewAnswer(session, null));
     });
   }
   const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
@@ -548,7 +582,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   const signOut = async (session: Session) => {
     rememberEnded(session.id, session.expiresAt);
     // The session ends, and with it its view. The view needs an active session, so this only cleans up.
-    if (views) await (await accountStore?.())?.viewGrants.stop(session.id).catch(() => console.warn("A view grant could not be revoked"));
+    if (linearAuth) await (await accountStore?.())?.viewGrants.stop(session.id).catch(() => console.warn("A view grant could not be revoked"));
     try {
       await hub.endSession(session.id, session.expiresAt, clock());
     } catch (error) {
@@ -966,8 +1000,9 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
         push: !!(vapid && pushStore && session && membership && !viewer && !disconnected && !view),
         human: site.human, defaultWorkspace: site.defaultWorkspace, contract, version, telemetry: !!telemetry && !view,
         readOnly: viewer || !!view, auth: !!(auth || linearAuth), user: membership && !disconnected ? session?.email ?? null : null,
-        // The page of an admin names its view in each request (`x-wg-view`). A view has no link: no live updates.
-        ...(views && session && await views.admin(session) ? { admin: true, viewState: view?.grant.id ?? SELF_VIEW } : {}),
+        // Each request of the page names its page state (`x-wg-view`). A view has no link: no live updates.
+        ...(pageState && session ? { viewState: stateOf(session, view) } : {}),
+        ...(views && session && await views.admin(session) ? { admin: true } : {}),
         ...(view ? { viewAs: view.target } : {}),
         role: disconnected ? null : role, ...(linearAuth ? { signIn: "linear" as const } : {}),
         linkStore: readOnly ? undefined : redis ? "redis" : "memory",

@@ -13,6 +13,7 @@ import { migrate } from "./db/migrations.ts";
 import { dbTenants } from "./db/tenants.ts";
 import { databaseSuites } from "./testing/sql.ts";
 import { startTestRedis, testRedis } from "./testing/redis.ts";
+import { withPageState } from "./testing/pagestate.ts";
 
 const host = "page.example.com";
 const rules = { port: 443, tailnet: null, hosted: { host } };
@@ -342,7 +343,7 @@ databaseSuites((open) => {
     vi.stubGlobal("fetch", fetch);
     async function request(path: string, cookie: string, method = "GET", body?: object, extra?: Record<string, string>) {
       const response = await app.request(path, {
-        method, headers: { host, cookie, origin: "https://" + host, "content-type": "application/json", ...extra },
+        method, headers: withPageState(auth.secret, { host, cookie, origin: "https://" + host, "content-type": "application/json", ...extra }),
         body: body && JSON.stringify(body),
       });
       if (method !== "POST" || path !== root + "/tokens") output.push(await response.clone().text());
@@ -471,7 +472,7 @@ databaseSuites((open) => {
         const path = attach + "/" + connections[0].id + "/teams";
         const calls = t.fetch.mock.calls.length;
         for (const [method, endpoint] of [["POST", path], ["POST", path + "/WG/setup"], ["GET", path + "/WG/setup"]]) {
-          const response = await viewer.request(endpoint, { method, headers: { host, cookie, origin: "https://" + host } });
+          const response = await viewer.request(endpoint, { method, headers: withPageState(auth.secret, { host, cookie, origin: "https://" + host }) });
           expect(response.status).toBe(403);
         }
         expect(t.fetch.mock.calls).toHaveLength(calls);

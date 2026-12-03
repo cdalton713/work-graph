@@ -10,6 +10,7 @@ import { credentialCrypto } from "./db/crypto.ts";
 import { migrate } from "./db/migrations.ts";
 import { dbTenants } from "./db/tenants.ts";
 import { databaseSuites } from "./testing/sql.ts";
+import { withPageState } from "./testing/pagestate.ts";
 
 const host = "page.example.com";
 const origin = "https://" + host;
@@ -78,7 +79,7 @@ databaseSuites((open) => {
       })).toString("base64url");
       const cookie = (await serializeSigned("__Host-wg_session", packed, auth.secret, { secure: true, path: "/" })).split(";")[0];
       return { accountId, request: (path: string, method = "GET", data?: object, headers?: Record<string, string>) => app.request(path, {
-        method, headers: { host, origin, cookie, "content-type": "application/json", ...headers },
+        method, headers: withPageState(auth.secret, { host, origin, cookie, "content-type": "application/json", ...headers }),
         body: data && JSON.stringify(data),
       }) };
     }

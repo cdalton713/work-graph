@@ -28,7 +28,7 @@ import { type OverviewData, PROJECT_LAMP, movesWithAgents, movesWithAsks, readPr
 import { ownerWords } from "./lib/words";
 import { configureSite, site, statusOrder } from "./lib/site";
 import type { Layout } from "./lib/layout";
-import type { Account, AccountConnection, GraphData, Issue, IssuePatch, Project, ProjectList, ServerStatus } from "./lib/types";
+import type { Account, AccountConnection, ViewAccount, GraphData, Issue, IssuePatch, Project, ProjectList, ServerStatus } from "./lib/types";
 import { isStandalone, syncAge, useHover, useNarrow } from "./lib/screen";
 import { useLink } from "./useLink";
 import { canReleaseClaim, claimMarks, matchesClaim, parseClaimFilter, type ClaimFilter, type ProjectClaims } from "./lib/claims";
@@ -84,7 +84,7 @@ export function ServiceApp({ createProjects }: { createProjects?: boolean } = {}
   const installed = isStandalone();
   const compactBar = useCompactBar();
   const [query, navigate] = useQuery();
-  const [account, setAccount] = useState<Account | null>(null);
+  const [account, setAccount] = useState<Account | ViewAccount | null>(null);
   const { error, busy, run } = useAccountAction();
   const sequence = useRef(0);
   const refresh = useCallback(async () => {
@@ -97,16 +97,20 @@ export function ServiceApp({ createProjects }: { createProjects?: boolean } = {}
     return account;
   }, []);
   useEffect(() => { void run(async () => { await refresh(); }); }, [refresh]);
+  // Settings and setup show only outside a view, where the account is the full one.
+  const refreshFull = useCallback(async () => await refresh() as Account, [refresh]);
   const [guide, setGuide] = useState(false);
   // An admin's view has no Settings or setup guide: they change the account.
   const page = site.viewAs ? null : query.get("page");
   const route = (page: string | null) => navigate({ page }, true);
   const overview = () => { setGuide(false); navigate({ page: null, project: null, workspace: null }, true); };
   // Each workspace needs its own team first: without one, work-graph has no team to load projects from.
-  const showGuide = !!account && !site.viewAs && (page === "setup" || (page !== "settings" && !account.onboarding.teams) || (!account.onboarding.skipped && (guide || !!firstStep(account.onboarding))));
+  // The account of a view has no settings (ViewAccount).
+  const full = account && !("view" in account) ? account : null;
+  const showGuide = !!full && !site.viewAs && (page === "setup" || (page !== "settings" && !full.onboarding.teams) || (!full.onboarding.skipped && (guide || !!firstStep(full.onboarding))));
   useEffect(() => {
-    if (account && !site.viewAs && firstStep(account.onboarding)) setGuide(true);
-  }, [account]);
+    if (full && !site.viewAs && firstStep(full.onboarding)) setGuide(true);
+  }, [full]);
   const onAccountScreen = page === "settings" || showGuide;
   useEffect(() => {
     if (!installed || !onAccountScreen) return;
@@ -136,12 +140,12 @@ export function ServiceApp({ createProjects }: { createProjects?: boolean } = {}
       {compactBar ? <BarMenu title="Account controls">{() => <>{site.push && <Notices />}{signOut}</>}</BarMenu> : signOut}
     </header>
     {installed && account && <AccountError error={error} />}
-    {!account ? <main className="account-page"><div className="account-content">
+    {!full ? <main className="account-page"><div className="account-content">
       {error ? <><AccountError error={error} /><button disabled={busy} onClick={() => void run(async () => { await refresh(); })}>Retry</button></> :
         <p role="status">Loading your account…</p>}
     </div></main> : page === "settings" ?
-      <Settings account={account} refresh={refresh} openGuide={() => route("setup")} /> :
-      <Onboarding account={account} refresh={refresh} overview={overview} />}
+      <Settings account={full} refresh={refreshFull} openGuide={() => route("setup")} /> :
+      <Onboarding account={full} refresh={refreshFull} overview={overview} />}
   </div>;
 }
 

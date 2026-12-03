@@ -8,7 +8,7 @@ import { SignIn } from "./components/SignIn";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Join } from "./components/Join";
 import { ViewAsBanner } from "./components/ViewAs";
-import { watchView } from "./lib/viewsync";
+import { waitForPage, watchView } from "./lib/viewsync";
 import { type ReactNode, useEffect, useState } from "react";
 import { configureSite, pageLink } from "./lib/site";
 import { signInSettings } from "./lib/site";
@@ -66,6 +66,7 @@ if (joinPath) {
     watchView();
     return config;
   });
+  waitForPage(config);
   root.render(<StrictMode><JoinFrame config={config}><Join path={joinPath} returnedFromSignIn={returnedFromSignIn} /></JoinFrame></StrictMode>);
   void config.then(config => {
     if (config.sentry?.dsn) return loadMonitoring(config.sentry);

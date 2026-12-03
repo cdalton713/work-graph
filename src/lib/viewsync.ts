@@ -1,11 +1,17 @@
-// An admin's view (components/ViewAs.tsx) belongs to the session, so it changes in each open tab at once. A tab that
-// changes it tells the others, and they load again in the new view. The server also refuses a request of a tab whose
-// view is out of date (`x-wg-view`), so a tab that missed the notice loads again at its next request.
+// The page state (server/admin.ts `pageStates`) binds a page to the signed-in session and to what it shows: the
+// account itself or an admin's view (components/ViewAs.tsx). A view belongs to the session, so it changes in each open
+// tab at once. A tab that changes it tells the others, and they load again. The server also refuses a request whose
+// page state is out of date (`x-wg-view`), so a tab that missed the notice loads again at its next request.
 import { site } from "./site.ts";
 
 const CHANNEL = "wg-view-as";
 
-/** The header that names the view of this page, for each API request of an admin's page. */
+let ready: Promise<unknown> = Promise.resolve();
+/** Requests that must name the page state wait for `config`, the page config that holds it. */
+export function waitForPage(config: Promise<unknown>) { ready = config.catch(() => undefined); }
+export const pageReady = () => ready;
+
+/** The header that names the page state (the session and the view of this page), for each API request. */
 export const viewHeaders = (): Record<string, string> => site.viewState ? { "x-wg-view": site.viewState } : {};
 
 let reloading = false;

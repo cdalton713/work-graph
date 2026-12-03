@@ -144,6 +144,7 @@ export function accountRoutes(options: Options) {
     c.set("accounts", accounts);
     c.set("tenant", tenant);
     c.set("session", session);
+    c.set("view", !!view);
     c.set("account", account);
     await next();
   });
@@ -194,6 +195,9 @@ export function accountRoutes(options: Options) {
   routes.get("/", async (c) => {
     const { accounts, account } = c.var;
     const { id, human, connections, nameConfirmed, onboardingSkipped, agents } = account;
+    // A view shows the account's name and its scoped workspaces only. Coordinator tokens, agent defaults and setup
+    // state belong to the whole account, and no record ties them to one workspace.
+    if (c.var.view) return c.json({ view: true, human, connections: connections.map(publicConnection) });
     const { tokens, connected } = await accounts.tokenSummary(id);
     return c.json({
       human, connections: connections.map(publicConnection), tokens, pageUrl: options.pageUrl, agents: agents ?? {},

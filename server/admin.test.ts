@@ -46,6 +46,13 @@ databaseSuites((open) => {
       return new Response(null, { status: 401 });
     }));
     const app = createApp(rules, { ...options, linearAuth: auth, tenants, telemetryEnv: env });
+    const others: ReturnType<typeof createApp>[] = [];
+    /** Another server instance on the same database, as on a host with more than one. */
+    const another = (anotherEnv: NodeJS.ProcessEnv = env) => {
+      const server = createApp(rules, { ...options, linearAuth: auth, tenants, telemetryEnv: anotherEnv });
+      others.push(server);
+      return server;
+    };
 
     async function account(name: string, workspace: string, expiresAt = hour()) {
       const email = name.toLowerCase() + "@example.com";
@@ -54,21 +61,29 @@ databaseSuites((open) => {
         credential: { kind: "oauth", key: name + "-access", refreshToken: name + "-refresh", expiresAt },
       });
       await accounts.setHuman(accountId, name);
-      return { accountId, email, session: () => signIn(accountId, email) };
+      return { accountId, email, session: (server = app) => signIn(accountId, email, server) };
     }
 
-    /** A browser of a signed-in session. Like the page, it names the view that it shows in each request. */
-    async function signIn(accountId: string, email: string) {
+    /** A browser of a signed-in session. Like the page, it names the page state that it shows in each request. */
+    async function signIn(accountId: string, email: string, server = app) {
       const id = randomUUID();
       const packed = Buffer.from(JSON.stringify({ accountId, id, email: email.toUpperCase(),
         exp: Math.floor(Date.now() / 1000) + 600 })).toString("base64url");
       const cookie = (await serializeSigned("__Host-wg_session", packed, auth.secret, { secure: true, path: "/" })).split(";")[0];
+      return page(id, cookie, server);
+    }
+
+    /** A page (a tab) of the session with this cookie, on `server`. */
+    async function page(id: string, cookie: string, server = app) {
       const browser = {
         id,
-        /** The view that this page shows; undefined: a page that names none. */
+        cookie,
+        /** The page state that this page shows; undefined: a page that names none. */
         state: undefined as string | undefined,
+        /** Another tab of the same session, on `server`. */
+        tab: (other = server) => page(id, cookie, other),
         async request(path: string, method = "GET", data?: object, headers: Record<string, string> = {}) {
-          const response = await app.request(path, { method, headers: {
+          const response = await server.request(path, { method, headers: {
             host, origin, cookie, "content-type": "application/json",
             ...(browser.state ? { "x-wg-view": browser.state } : {}), ...headers,
           }, body: data && JSON.stringify(data) });
@@ -82,7 +97,7 @@ databaseSuites((open) => {
         },
         /** Load the page: read its config, as the page does at start. */
         async load() {
-          const config = await (await app.request("/api/config", { headers: { host, origin, cookie } })).json();
+          const config = await (await server.request("/api/config", { headers: { host, origin, cookie } })).json();
           browser.state = config.viewState;
           return config;
         },
@@ -91,8 +106,12 @@ databaseSuites((open) => {
       await browser.load();
       return browser;
     }
-    const close = async () => { app.link.stop(); await tenants.close(); await sql.close(); };
-    return { app, sql, accounts, account, linear, close };
+    const close = async () => {
+      for (const server of [app, ...others]) server.link.stop();
+      await tenants.close();
+      await sql.close();
+    };
+    return { app, another, sql, accounts, account, linear, close };
   }
 
   it("lets an admin view a tracked account read-only, then return to their own account", async () => {
@@ -102,14 +121,16 @@ databaseSuites((open) => {
       const ada = await t.account("Ada", "tracked");
       await t.account("Pat", "untracked");
 
-      expect(await admin.json(VIEW_AS)).toEqual({ viewAs: null, viewState: "self", workspaces: [
+      const self = admin.state;
+      expect(self).toMatch(/^[\w-]{43}$/);
+      expect(await admin.json(VIEW_AS)).toEqual({ viewAs: null, viewState: self, workspaces: [
         { id: "tracked", name: "tracked workspace", accounts: [{ id: ada.accountId, name: "Ada", email: "ada@example.com" }] },
       ] });
       expect((await admin.request(VIEW_AS, "POST", { account: ada.accountId })).status).toBe(200);
       const config = await admin.load();
       expect(config).toMatchObject({ admin: true, readOnly: true, telemetry: false, push: false, link: null,
         viewAs: { account: ada.accountId, name: "Ada", email: "ada@example.com" } });
-      expect(config.viewState).not.toBe("self");
+      expect(config.viewState).not.toBe(self);
       expect(await admin.human()).toBe("Ada");
       // Each write is refused, also one that the viewed account could make.
       expect((await admin.request("/api/account", "PATCH", { human: "Changed" })).status).toBe(403);
@@ -117,7 +138,7 @@ databaseSuites((open) => {
       expect(await (await ada.session()).human()).toBe("Ada");
 
       expect((await admin.request(VIEW_AS, "DELETE", {})).status).toBe(200);
-      expect(admin.state).toBe("self");
+      expect(admin.state).toBe(self);
       expect(await admin.human()).toBe("Admin");
       expect((await admin.request("/api/account", "PATCH", { human: "Admin" })).status).toBe(200);
     } finally { await t.close(); }
@@ -132,7 +153,7 @@ databaseSuites((open) => {
       expect((await ada.request(VIEW_AS)).status).toBe(403);
       expect((await ada.request(VIEW_AS, "POST", { account: admin.accountId })).status).toBe(403);
       // A grant that names the non-admin's session gives nothing: only an admin's session can have a view.
-      await t.accounts.viewGrants.start(adaAccount.accountId, admin.accountId, ada.id, hour());
+      await t.accounts.viewGrants.transition(ada.id, () => true, { admin: adaAccount.accountId, target: admin.accountId, expiresAt: hour() });
       expect(await ada.human()).toBe("Ada");
       const config = await ada.load();
       expect(config.viewAs).toBeUndefined();
@@ -162,6 +183,9 @@ databaseSuites((open) => {
 
       // The admin deletes the account in the second browser. The first one's session cannot list, start, or read.
       expect((await second.request("/api/account", "DELETE", { confirm: "delete" })).status).toBe(200);
+      // The first page shows a view that ended: it is stale. Loaded again, it is no admin's page.
+      expect((await first.request(VIEW_AS)).status).toBe(409);
+      await first.load();
       expect((await first.request(VIEW_AS)).status).toBe(403);
       expect((await first.request(VIEW_AS, "POST", { account: ada.accountId })).status).toBe(403);
       const after = await first.request("/api/account");
@@ -210,9 +234,33 @@ databaseSuites((open) => {
       // The untracked workspace and shared projects are not in the view.
       const untracked = await admin.request("/api/projects/project/graph", "GET", undefined, { "x-workspace": "private" });
       expect(untracked.status).toBe(400);
-      const shared = await admin.request("/api/projects/project/graph", "GET", undefined, { "x-workspace": "shared:" + randomUUID() });
-      expect(shared.status).toBe(400);
       expect(t.linear).toEqual([]);
+    } finally { await t.close(); }
+  });
+
+  it("keeps the projects that others share with the viewed account out of the view", async () => {
+    const t = await setup({ ...tracking, ADMINS: "admin@example.com" });
+    try {
+      const admin = await (await t.account("Admin", "tracked")).session();
+      const ada = await t.account("Ada", "tracked");
+      // Bea shares a project, and Ada joins it: a real membership.
+      const bea = await t.account("Bea", "tracked");
+      const beaConnection = (await t.accounts.readTenant(bea.accountId))!.connections[0].id;
+      const links = await t.accounts.shares.make([bea.accountId, beaConnection, "project"], "Project");
+      expect(await t.accounts.shares.join(ada.accountId, links!.created.collab!)).toBeTruthy();
+      const [membership] = await t.accounts.shares.memberships(ada.accountId);
+      const shared = "shared:" + membership.id;
+      const own = await ada.session();
+      expect((await own.json("/api/status")).workspaces.map(({ id }: { id: string }) => id)).toContain(shared);
+      expect((await own.request("/api/projects/project/claims", "GET", undefined, { "x-workspace": shared })).status).toBe(200);
+
+      await admin.request(VIEW_AS, "POST", { account: ada.accountId });
+      expect((await admin.json("/api/status")).workspaces.map(({ id }: { id: string }) => id)).toEqual(["tracked"]);
+      for (const path of ["/api/projects/project/graph", "/api/projects/project/claims", "/api/projects/project/share"]) {
+        const response = await admin.request(path, "GET", undefined, { "x-workspace": shared });
+        expect([400, 404]).toContain(response.status);
+        expect(JSON.stringify(await response.json())).not.toMatch(/Bea|join|collaborator/);
+      }
     } finally { await t.close(); }
   });
 
@@ -305,6 +353,171 @@ databaseSuites((open) => {
       // A write that names an unknown view is refused.
       expect((await viewing.request("/api/account", "PATCH", { human: "Admin" }, { "x-wg-view": "" })).status).toBe(409);
       expect((await viewing.request("/api/account", "PATCH", { human: "Admin" })).status).toBe(200);
+    } finally { await t.close(); }
+  });
+
+  it("binds each request to the session and the scope that its page shows (review 2, P1)", async () => {
+    const t = await setup({ ...tracking, ADMINS: "admin@example.com" });
+    try {
+      const adminAccount = await t.account("Admin", "tracked");
+      const ada = await t.account("Ada", "tracked");
+      const bob = await t.account("Bob", "tracked");
+      const changed = async (response: Response) => {
+        expect(response.status).toBe(409);
+        expect((await response.json()).code).toBe("view_changed");
+      };
+      // A tab shows Ada's account. Another tab signs in as Bob, so the first tab's next request carries Bob's cookie.
+      const adaPage = await ada.session();
+      const adminPage = await adminAccount.session();
+      const bobPage = await bob.session();
+      for (const stale of [adaPage.state!, adminPage.state!, "self"]) {
+        await changed(await bobPage.request("/api/account", "DELETE", { confirm: "delete" }, { "x-wg-view": stale }));
+        await changed(await bobPage.request("/api/account", "PATCH", { human: "Changed" }, { "x-wg-view": stale }));
+      }
+      expect(await bobPage.human()).toBe("Bob");
+
+      // A page without a state can read, but not write; the join is a write too.
+      const bare = await bob.session();
+      bare.state = undefined;
+      expect(await bare.human()).toBe("Bob");
+      await changed(await bare.request("/api/account", "PATCH", { human: "Changed" }));
+      await changed(await bare.request("/api/join", "POST", { token: "x".repeat(43), confirm: true }));
+      await changed(await bare.request("/api/account/tokens", "POST", { name: "token" }));
+      expect(await bobPage.human()).toBe("Bob");
+
+      // The admin views Ada. Then a deployment drops the admin from ADMINS, or sets none: the page of the view is
+      // stale there, so its writes and reads are refused, and they never act on the admin's own account.
+      const viewing = await adminAccount.session();
+      await viewing.request(VIEW_AS, "POST", { account: ada.accountId });
+      for (const env of [{ ...tracking, ADMINS: "other@example.com" }, { ...tracking, ADMINS: "" }]) {
+        const tab = await viewing.tab(t.another(env));
+        tab.state = viewing.state;
+        await changed(await tab.request("/api/account", "PATCH", { human: "Changed" }));
+        await changed(await tab.request("/api/account", "DELETE", { confirm: "delete" }));
+        await changed(await tab.request("/api/account"));
+        // Loaded again, the page shows the admin's own account and acts on it.
+        expect((await tab.load()).viewAs).toBeUndefined();
+        expect(await tab.human()).toBe("Admin");
+      }
+      expect(await t.accounts.readTenant(adminAccount.accountId)).not.toBeNull();
+      expect(await (await adminAccount.session()).human()).toBe("Admin");
+    } finally { await t.close(); }
+  });
+
+  it("changes a session's view in one serialized step on each server (review 2, P2)", async () => {
+    const t = await setup({ ...tracking, ADMINS: "admin@example.com" });
+    try {
+      const adminAccount = await t.account("Admin", "tracked");
+      const [ada, bea, cy] = [await t.account("Ada", "tracked"), await t.account("Bea", "tracked"), await t.account("Cy", "tracked")];
+      const second = t.another();
+      // Two tabs of one session on two servers with one database. Both show the admin's own account.
+      const one = await adminAccount.session();
+      const two = await one.tab(second);
+      expect(two.state).toBe(one.state);
+
+      // Two starts at once, with no grant row yet: one wins; the other is told that the view changed.
+      const [a, b] = await Promise.all([
+        one.request(VIEW_AS, "POST", { account: ada.accountId }), two.request(VIEW_AS, "POST", { account: bea.accountId })]);
+      expect([a.status, b.status].sort()).toEqual([200, 409]);
+      expect((await (a.status === 409 ? a : b).json()).code).toBe("view_changed");
+      const [winner, loser] = a.status === 200 ? [one, two] : [two, one];
+      const first = (await t.accounts.viewGrants.live(one.id))!;
+      expect(first.target).toBe(a.status === 200 ? ada.accountId : bea.accountId);
+
+      // The other tab still shows the admin's own account: its Change and its Return change nothing.
+      expect((await loser.request(VIEW_AS, "POST", { account: cy.accountId })).status).toBe(409);
+      expect((await loser.request(VIEW_AS, "DELETE", {})).status).toBe(409);
+      expect((await t.accounts.viewGrants.live(one.id))?.id).toBe(first.id);
+
+      // A tab of the first view, then a switch in another tab: the old tab's Return and Change are stale.
+      const behind = await winner.tab(winner === one ? second : t.app);
+      expect(behind.state).toBe(winner.state);
+      expect((await winner.request(VIEW_AS, "POST", { account: cy.accountId })).status).toBe(200);
+      const switched = (await t.accounts.viewGrants.live(one.id))!;
+      expect(switched.target).toBe(cy.accountId);
+      expect((await behind.request(VIEW_AS, "DELETE", {})).status).toBe(409);
+      expect((await behind.request(VIEW_AS, "POST", { account: ada.accountId })).status).toBe(409);
+      expect((await t.accounts.viewGrants.live(one.id))?.id).toBe(switched.id);
+
+      // Two changes at once that replace a grant: again one wins.
+      const twin = await winner.tab(winner === one ? second : t.app);
+      const [c, d] = await Promise.all([
+        winner.request(VIEW_AS, "POST", { account: ada.accountId }), twin.request(VIEW_AS, "DELETE", {})]);
+      expect([c.status, d.status].sort()).toEqual([200, 409]);
+      const live = await t.accounts.viewGrants.live(one.id);
+      expect(live?.target ?? null).toBe(c.status === 200 ? ada.accountId : null);
+      expect(await t.sql.query("SELECT 1 FROM view_grants WHERE session_id = $1 AND revoked_at IS NULL", [one.id]))
+        .toHaveLength(live ? 1 : 0);
+    } finally { await t.close(); }
+  });
+
+  it("refuses a cross-site start or end of a view", async () => {
+    const t = await setup({ ...tracking, ADMINS: "admin@example.com" });
+    try {
+      const admin = await (await t.account("Admin", "tracked")).session();
+      const ada = await t.account("Ada", "tracked");
+      for (const headers of [{ origin: "https://other.example.com" }, { "content-type": "text/plain" }] as Record<string, string>[]) {
+        expect((await admin.request(VIEW_AS, "POST", { account: ada.accountId }, headers)).status).toBe(403);
+      }
+      expect(await t.accounts.viewGrants.live(admin.id)).toBeNull();
+      expect((await admin.request(VIEW_AS, "POST", { account: ada.accountId })).status).toBe(200);
+      expect((await admin.request(VIEW_AS, "DELETE", {}, { origin: "https://other.example.com" })).status).toBe(403);
+      expect((await t.accounts.viewGrants.live(admin.id))?.target).toBe(ada.accountId);
+    } finally { await t.close(); }
+  });
+
+  it("answers the account of a view with its name and scoped workspaces only (review 2, P2)", async () => {
+    const t = await setup({ ...tracking, ADMINS: "admin@example.com" });
+    try {
+      const admin = await (await t.account("Admin", "tracked")).session();
+      const ada = await t.account("Ada", "tracked");
+      await t.accounts.attachOAuth(ada.accountId, { workspaceId: "private", linearOrgId: "private-id", name: "private workspace",
+        team: "WG", teamLabels: false, credential: { kind: "oauth", key: "ada-private", refreshToken: "r", expiresAt: hour() } });
+      await t.accounts.createToken(ada.accountId, "Private desk");
+      const own = await (await ada.session()).json("/api/account");
+      expect(own.tokens.map(({ name }: { name: string }) => name)).toEqual(["Private desk"]);
+
+      await admin.request(VIEW_AS, "POST", { account: ada.accountId });
+      const viewed = await admin.json("/api/account");
+      expect(Object.keys(viewed).sort()).toEqual(["connections", "human", "view"]);
+      expect(viewed).toMatchObject({ view: true, human: "Ada", connections: [{ workspace_id: "tracked" }] });
+      expect(viewed.connections).toHaveLength(1);
+      expect(JSON.stringify(viewed)).not.toContain("Private desk");
+    } finally { await t.close(); }
+  });
+
+  it("takes one way to sign in: a coordinator token with a view or a page state is refused (review 2, P2)", async () => {
+    const t = await setup({ ...tracking, ADMINS: "admin@example.com" });
+    try {
+      const admin = await (await t.account("Admin", "tracked")).session();
+      const ada = await t.account("Ada", "tracked");
+      await t.accounts.attachOAuth(ada.accountId, { workspaceId: "private", linearOrgId: "private-id", name: "private workspace",
+        team: "WG", teamLabels: false, credential: { kind: "oauth", key: "ada-private", refreshToken: "r", expiresAt: hour() } });
+      const { token } = await t.accounts.createToken(ada.accountId, "Private desk");
+      const authorization = "Bearer " + token;
+      const used = () => t.sql.query("SELECT last_used_at FROM coordinator_tokens WHERE tenant_id = $1", [ada.accountId]);
+      const before = await used();
+      await admin.request(VIEW_AS, "POST", { account: ada.accountId });
+
+      const paths = ["/api/status", "/api/projects/project/presence", "/api/projects/project/plan", "/api/projects/project/claims"];
+      for (const path of paths) {
+        // With the page state of the view, and with the cookie of the view only.
+        for (const state of [{ "x-wg-view": admin.state! }, {}] as Record<string, string>[]) {
+          const headers = { host, cookie: admin.cookie, authorization, "x-workspace": "private", ...state };
+          const response = await t.app.request(path, { headers });
+          expect(response.status).toBe(400);
+          expect(JSON.stringify(await response.json())).not.toContain("private workspace");
+        }
+      }
+      // A page state with a coordinator token, also without a view.
+      const page = await ada.session();
+      expect((await page.request("/api/status", "GET", undefined, { authorization })).status).toBe(400);
+      expect(await used()).toEqual(before);
+
+      // A coordinator alone reads as before, with all of its account's workspaces.
+      const coordinator = await t.app.request("/api/status", { headers: { host, authorization } });
+      expect(coordinator.status).toBe(200);
+      expect((await coordinator.json()).workspaces.map(({ id }: { id: string }) => id).sort()).toEqual(["private", "tracked"]);
     } finally { await t.close(); }
   });
 

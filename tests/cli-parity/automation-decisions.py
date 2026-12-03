@@ -4,6 +4,7 @@ from contextlib import ExitStack
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,9 @@ print(json.dumps(result))
 """
 
 
+STATUSES = ("Todo", "Ready", "In Progress", "In Review", "Ready to Merge", "Merged", "Verifying", "Done")
+
+
 class Services:
     def __init__(self, root, settings):
         self.root = root
@@ -126,6 +130,7 @@ class Services:
         self.docs = []
         self.cards = []
         self.triage_error = False
+        self.moves = []
 
     def node(self, key, status="Ready", kind="task", labels=(), lane=None, **row):
         node = {"key": key, "kind": kind, "title": key, "phase": "1"}
@@ -137,6 +142,7 @@ class Services:
             self.km["run"]["nodes"][key] = row
         self.live[key] = {
             "id": key,
+            "team": {"id": "team"},
             "identifier": "EX-" + key,
             "title": key,
             "state": {
@@ -256,6 +262,22 @@ class Services:
         elif "commentCreate(" in query:
             self.cards.append(v["i"]["body"])
             result = {"commentCreate": {"success": True, "comment": {"id": "card"}}}
+        elif "team(id:" in query and "states(" in query:
+            result = {"team": {"states": page({"id": name, "name": name} for name in STATUSES)}}
+        elif "team(id:" in query and "labels(first:" in query:
+            result = {"team": {"labels": page([])}}
+        elif "teams(filter:" in query:
+            states = page({"id": name, "name": name} for name in STATUSES)
+            result = {"teams": page([{"id": "team", "states": states}])}
+        elif "issueUpdate(" in query:
+            fields = v.get("input") or v.get("i") or v
+            self.moves.append((v["id"], fields.get("stateId")))
+            if fields.get("stateId"):
+                self.live[v["id"]]["state"] = {
+                    "name": fields["stateId"],
+                    "type": "completed" if fields["stateId"] == "Done" else "started",
+                }
+            result = {"issueUpdate": {"success": True, "issue": self.live[v["id"]]}}
         elif "organization{" in query:
             result = {"organization": {"subscription": {"type": "paid"}}}
         else:
@@ -445,6 +467,85 @@ def decisions(f):
     f.compare(expected=["do ship ship"])
     f.node("landed", "Merged", **f.pr(1, state="MERGED", mergeCommit={"oid": "b" * 40}))
     f.compare(expected=["do full-suite ship"])
+    full_suite(f)
+
+
+def ship_done(f, binary):
+    """The refusal of `wg move ship Done`: the guard stops the move before a write."""
+    p, _ = f.execute(binary, ["move", str(f.dir), "ship", "Done"], 1)
+    return p.stdout, p.stderr.replace("python3 -I " + REFERENCE[-1], "wg")
+
+
+def full_suite(f):
+    """A repo-wide run of the config test runner is valid in `wg next` and for the ship point."""
+    tool = f.root / "bin" / "git"
+    tool.symlink_to(shutil.which("git"))
+    # The settings of the user's git do not reach the fixture.
+    isolated = {"HOME": str(f.root), "PATH": str(f.root / "bin"), "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+    git = lambda *args: subprocess.run(
+        [str(tool), "-C", str(f.dir), *args], check=True, capture_output=True, text=True, env=isolated
+    ).stdout.strip()
+
+    def waiting():
+        f.live["ship"]["state"] = {"name": "Verifying", "type": "started"}
+        f.live["landed"]["state"] = {"name": "Merged", "type": "started"}
+
+    git("init", "-q")
+    git("-c", "user.name=fixture", "-c", "user.email=fixture@fixture.invalid",
+        "commit", "-q", "--allow-empty", "-m", "merged")
+    sha = git("rev-parse", "HEAD")
+    f.prs["1"]["mergeCommit"] = {"oid": sha}
+    settings = json.loads(f.config.read_text())
+    runner = {"run": ["runner", "run", "--"], "suite": [":test"], "options": ["--quiet"],
+              "commit_marker": "commit ([0-9a-f]+)", "lint": ["runner", "lint"]}
+    write(f.config, settings | {"test_runner": runner})
+    evidence = wgd(f.dir) / "evidence"
+    evidence.mkdir()
+    record = {"sha": sha, "valid": True, "exit": 0, "scope": "full",
+              "command": ["runner", "run", "--", ":test", "--quiet"]}
+    try:
+        write(evidence / "@full-1.json", record)
+        p, _ = f.compare()
+        assert "full-suite" not in p.stdout, p.stdout
+        # The ship point accepts the record: the move runs, and the merged task of the phase closes.
+        shipped = []
+        for binary in (REFERENCE, CANDIDATE):
+            waiting()
+            f.moves.clear()
+            p, _ = f.execute(binary, ["move", str(f.dir), "ship", "Done"])
+            shipped.append((p.stdout, f.moves.copy()))
+        assert shipped[0] == shipped[1], shipped
+        assert shipped[1] == (
+            "EX-ship: Verifying -> Done\nEX-landed: Merged -> Done\n",
+            [("ship", "Done"), ("landed", "Done")],
+        ), shipped
+        waiting()
+        # Both native paths need the full commit id. The reference accepts a short one that git can
+        # resolve, so only the native command runs here.
+        write(evidence / "@full-1.json", record | {"sha": sha[:12]})
+        invalid = "the repo-wide test run of phase 1 is invalid"
+        p, _ = f.execute(CANDIDATE, ["next", str(f.dir), "--all", "--no-publish"])
+        assert "do full-suite ship EX-ship: " + invalid in p.stdout, p.stdout
+        out, _ = ship_done(f, CANDIDATE)
+        assert f"FAIL ship: {invalid}" in out and not f.moves[2:], (out, f.moves)
+        # A failed run stops both paths with the exit status, which shows that each path took the
+        # record as a run of the effort's test command.
+        write(evidence / "@full-1.json", record | {"exit": 1, "log": "full.log"})
+        failed = f"the repo-wide test run on {sha[:10]} failed (exit 1)"
+        f.compare(expected=["do full-suite ship EX-ship: " + failed])
+        outputs = [ship_done(f, binary) for binary in (REFERENCE, CANDIDATE)]
+        assert outputs[0] == outputs[1] and f"FAIL ship: {failed}" in outputs[1][0], outputs
+        write(evidence / "@full-1.json", record | {"command": ["runner", "run", "--", "a:test"]})
+        f.compare(expected=["do full-suite ship EX-ship: " + invalid])
+        outputs = [ship_done(f, binary) for binary in (REFERENCE, CANDIDATE)]
+        assert outputs[0][0].replace(
+            "python3 -I " + REFERENCE[-1] + " evidence", "wg evidence"
+        ) == outputs[1][0] and f"FAIL ship: {invalid}" in outputs[1][0], outputs
+    finally:
+        write(f.config, settings)
+        (evidence / "@full-1.json").unlink()
+        tool.unlink()
 
 
 def scheduled(f):

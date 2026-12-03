@@ -7,6 +7,7 @@ import { App, ServiceApp } from "./App";
 import { SignIn } from "./components/SignIn";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Join } from "./components/Join";
+import { ViewAsBanner } from "./components/ViewAs";
 import { configureSite, pageLink } from "./lib/site";
 import { signInSettings } from "./lib/site";
 import { pageLinkPath } from "./lib/link";
@@ -53,7 +54,12 @@ if (joinPath) {
       signInSettings.provider = config.signIn;
       pageLink.path = pageLinkPath(config);
       const signIn = !!config.auth && !config.user;
-      const page = signIn ? <SignIn /> : config.signIn === "linear" && config.user && !config.readOnly ? <ServiceApp createProjects={config.createProjects} /> : <App createProjects={config.createProjects} />;
+      // An admin's view of another account is read-only, but it is still the service page of that account.
+      const service = config.signIn === "linear" && config.user && (!config.readOnly || config.viewAs);
+      const app = signIn ? <SignIn /> : service ? <ServiceApp createProjects={config.createProjects} /> : <App createProjects={config.createProjects} />;
+      const page = config.viewAs && !signIn
+        ? <div className="view-as-frame"><ViewAsBanner viewAs={config.viewAs} /><div className="view-as-page">{app}</div></div>
+        : app;
       const monitoring = config.sentry?.dsn ? loadMonitoring(config.sentry) : undefined;
       root.render(<StrictMode>{monitoring
         ? <ErrorBoundary onError={(error, info) => { void monitoring.then(report => report?.(error, info)); }}>

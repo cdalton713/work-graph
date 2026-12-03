@@ -9,6 +9,7 @@ import { pageEvent, type PageEvent } from "./lib/telemetry";
 import { maxEncodedWorkspaceLength, maxOmittedWorkspaces, omitWorkspacesHeader, retryDeadline } from "./lib/retry-after";
 import { site } from "./lib/site";
 import type { OverviewData } from "./lib/overview";
+import type { ViewAsAccount, ViewAsChoices } from "./lib/types";
 import type { SetupTeam, SetupTeamInput, TeamSetupResult, TeamSetupState, StarterResult, Account, ListedTeam, Comment, GraphData, Issue, IssuePatch, ProjectJoin, ProjectJoinPreview, ProjectList, ProjectShare, NewShareLink, ShareKind, ShareMember, LinearAccess, AccessGrant, ServerStatus } from "./lib/types";
 
 /** The open project. A write names it (`x-project`), so the server can tell its coordinator at once. */
@@ -216,6 +217,22 @@ export async function joinProject(token: string, confirm?: true): Promise<Projec
   if (!response.ok) throw new Error(body.error || "Could not join the project");
   return body;
 }
+
+async function viewAsCall<T>(method: string, data?: object, signal?: AbortSignal): Promise<T> {
+  const response = await fetch("/api/admin/view-as", {
+    method, signal, headers: { "Content-Type": "application/json" }, body: data && JSON.stringify(data),
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new ApiError(response.status, body);
+  return body as T;
+}
+
+/** An admin's view of another account. The server sets and clears the view-as cookie. */
+export const viewAsApi = {
+  list: (signal?: AbortSignal) => viewAsCall<ViewAsChoices>("GET", undefined, signal),
+  start: (account: string) => viewAsCall<{ viewAs: ViewAsAccount }>("POST", { account }),
+  stop: () => viewAsCall<{ viewAs: null }>("DELETE", {}),
+};
 
 const setupPath = (id: string, key: string) => `/workspaces/${encodeURIComponent(id)}/teams/${encodeURIComponent(key)}/setup`;
 

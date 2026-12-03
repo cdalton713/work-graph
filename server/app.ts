@@ -786,7 +786,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     const reason = authorization && !header("origin")
       ? linkRefusal("coordinator", header, rules) : refusal(method, header, rules);
     if (reason) return c.json({ error: reason }, 403);
-    const signed = authorization ? null : await readSession(c);
+    const signed = await readSession(c);
     const session = signed && await sessionActive(signed, read) ? signed : null;
     const membership = session ? await membershipOf(c, session) : null;
     const account = authorization ? await directory.fromToken(authorization) : membership?.tenant;
@@ -914,7 +914,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     const authorization = header("authorization");
     const coordinator = !!authorization && c.req.method === "GET"
       && (c.req.path === "/api/status" || /^\/api\/projects\/[^/]+\/presence$/.test(c.req.path));
-    const session = authorization ? null : await readSession(c);
+    const session = await readSession(c);
     // A view has no shared projects: they belong to other owners and workspaces.
     if (await viewOf(c, session)) return c.json(unknownWorkspace(id), 400);
     const account = coordinator ? await directory.fromToken(authorization)

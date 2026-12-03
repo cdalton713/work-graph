@@ -17,10 +17,11 @@ export const viewHeaders = (): Record<string, string> => site.viewState ? { "x-w
 let reloading = false;
 let reloadPath: string | null = null;
 /**
- * Where the page loads again when its view changes; null: the current address. The join screen replaces its address
- * (`/?join`), so it names its invitation path here: a reload starts the join again, with fresh config and preview.
+ * Where the page loads again when its view changes, in place of the current address. The join screen replaces
+ * its address (`/?join`), so it names its invitation path here: a reload starts the join again, with fresh config
+ * and preview.
  */
-export function reloadAt(path: string | null) { reloadPath = path; }
+export function reloadAt(path: string) { reloadPath = path; }
 
 /** Load the page again, once: its view changed. */
 export function reloadForView() {

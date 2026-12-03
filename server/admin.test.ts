@@ -580,7 +580,15 @@ databaseSuites((open) => {
       const status = await coordinator("/api/status");
       expect(status.status).toBe(200);
       expect((await status.json()).workspaces.map(({ id }: { id: string }) => id)).toEqual(["tracked"]);
-      expect((await coordinator("/api/projects/project/claims", "GET")).status).not.toBe(400);
+      // Linear knows the project: the coordinator reads its claims as the owner.
+      vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+        if (url.includes("datadoghq")) return new Response(null, { status: 202 });
+        const { variables } = JSON.parse(String(init.body));
+        return Response.json({ data: { project: variables.id === "project" ? { id: "project", name: "Example" } : null } });
+      }));
+      const claims = await coordinator("/api/projects/project/claims");
+      expect(claims.status).toBe(200);
+      expect(await claims.json()).toEqual({ role: "owner", claims: [] });
       expect([401, 403]).toContain((await coordinator("/api/account", "PATCH", { human: "Changed" })).status);
       expect([401, 403]).toContain((await coordinator("/api/join", "POST", { token: invitation, confirm: true })).status);
       expect(await t.accounts.shares.memberships(ada.accountId)).toEqual([]);

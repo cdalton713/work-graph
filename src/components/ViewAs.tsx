@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { viewAsApi } from "../api";
 import { site } from "../lib/site";
-import { announceView } from "../lib/viewsync";
+import { announceView, openChangedView } from "../lib/viewsync";
 import type { ViewAsAccount, ViewAsChoices } from "../lib/types";
 import { Picker, type Option } from "./ui";
 
@@ -15,10 +15,13 @@ export function viewAsOptions(choices: ViewAsChoices | null): Option[] {
   })));
 }
 
-/** The view starts or ends with a reload of the overview in each open tab: each page reads its config again. */
+/**
+ * The view starts or ends with a reload in each open tab: each page reads its config again. This tab opens the
+ * overview, or on the join screen its invitation again.
+ */
 const reload = ({ viewState }: { viewState: string }) => {
   announceView(viewState);
-  location.assign("/");
+  openChangedView();
 };
 
 function ViewAsPicker({ children, align, onError }: { children: React.ReactNode; align?: "left" | "right"; onError: (message: string) => void }) {

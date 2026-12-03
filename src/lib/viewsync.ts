@@ -15,11 +15,19 @@ export const pageReady = () => ready;
 export const viewHeaders = (): Record<string, string> => site.viewState ? { "x-wg-view": site.viewState } : {};
 
 let reloading = false;
+let reloadPath: string | null = null;
+/**
+ * Where the page loads again when its view changes; null: the current address. The join screen replaces its address
+ * (`/?join`), so it names its invitation path here: a reload starts the join again, with fresh config and preview.
+ */
+export function reloadAt(path: string | null) { reloadPath = path; }
+
 /** Load the page again, once: its view changed. */
 export function reloadForView() {
   if (reloading) return;
   reloading = true;
-  location.reload();
+  if (reloadPath) location.replace(reloadPath);
+  else location.reload();
 }
 
 /** Tell the other tabs that the view is now `state`. */

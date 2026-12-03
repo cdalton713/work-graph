@@ -152,6 +152,9 @@ databaseSuites((open) => {
       const ada = await adaAccount.session();
       expect((await ada.request(VIEW_AS)).status).toBe(403);
       expect((await ada.request(VIEW_AS, "POST", { account: admin.accountId })).status).toBe(403);
+      // Return has the same admin check: a non-admin page with its current page state cannot reach it.
+      expect(ada.state).toBeTruthy();
+      expect((await ada.request(VIEW_AS, "DELETE", {})).status).toBe(403);
       // A grant that names the non-admin's session gives nothing: only an admin's session can have a view.
       await t.accounts.viewGrants.transition(ada.id, () => true, { admin: adaAccount.accountId, target: admin.accountId, expiresAt: hour() });
       expect(await ada.human()).toBe("Ada");
@@ -518,6 +521,103 @@ databaseSuites((open) => {
       const coordinator = await t.app.request("/api/status", { headers: { host, authorization } });
       expect(coordinator.status).toBe(200);
       expect((await coordinator.json()).workspaces.map(({ id }: { id: string }) => id).sort()).toEqual(["private", "tracked"]);
+    } finally { await t.close(); }
+  });
+
+  it("chooses the sign-in mode once: an Authorization header never comes with a session cookie (review 3, P2)", async () => {
+    const t = await setup({ ...tracking, ADMINS: "admin@example.com" });
+    try {
+      const adminAccount = await t.account("Admin", "tracked");
+      const ada = await t.account("Ada", "tracked");
+      const bea = await t.account("Bea", "tracked");
+      const { token } = await t.accounts.createToken(ada.accountId, "Desk");
+      const beaConnection = (await t.accounts.readTenant(bea.accountId))!.connections[0].id;
+      const links = await t.accounts.shares.make([bea.accountId, beaConnection, "project"], "Project");
+      const invitation = links!.created.collab!;
+      const used = () => t.sql.query("SELECT last_used_at FROM coordinator_tokens WHERE tenant_id = $1", [ada.accountId]);
+      const before = await used();
+
+      // A cookie outside a view, and a cookie whose grant ended (Return), each with no page state.
+      const own = await ada.session();
+      const ended = await adminAccount.session();
+      await ended.request(VIEW_AS, "POST", { account: ada.accountId });
+      await ended.request(VIEW_AS, "DELETE", {});
+      expect(await t.accounts.viewGrants.live(ended.id)).toBeNull();
+      const expired = await adminAccount.session();
+      await t.accounts.viewGrants.transition(expired.id, () => true,
+        { admin: adminAccount.accountId, target: ada.accountId, expiresAt: new Date(Date.now() - 1000) });
+      const writes: [string, string, object][] = [
+        ["/api/account", "PATCH", { human: "Changed" }],
+        ["/api/account/tokens", "POST", { name: "token" }],
+        ["/api/join", "POST", { token: invitation, confirm: true }],
+        ["/api/join", "POST", { token: invitation }],
+      ];
+      for (const browser of [own, ended, expired]) {
+        for (const authorization of ["Bearer " + token, "Bearer not-a-token", "", "garbage"]) {
+          for (const [path, method, data] of [...writes, ["/api/status", "GET", undefined] as const]) {
+            const response = await t.app.request(path, { method, headers: {
+              host, origin, cookie: browser.cookie, authorization, "content-type": "application/json",
+            }, body: data && JSON.stringify(data) });
+            expect(response.status, `${path} ${method} ${JSON.stringify(authorization)}`).toBe(400);
+          }
+        }
+      }
+      expect(await (await ada.session()).human()).toBe("Ada");
+      expect(await (await adminAccount.session()).human()).toBe("Admin");
+      expect(await t.accounts.shares.memberships(ada.accountId)).toEqual([]);
+      expect(await t.accounts.shares.memberships(adminAccount.accountId)).toEqual([]);
+      expect((await t.accounts.readTenant(ada.accountId))!.user).toBeTruthy();
+      expect(await used()).toEqual(before);
+
+      // A cookie-authenticated write without a page state is stale, Join included.
+      own.state = undefined;
+      for (const [path, method, data] of writes) expect((await own.request(path, method, data)).status).toBe(409);
+      expect(await t.accounts.shares.memberships(ada.accountId)).toEqual([]);
+
+      // A coordinator token alone works as before, and it is never a session: account routes ask for a sign-in.
+      const coordinator = (path: string, method = "GET", data?: object) => t.app.request(path, { method, headers: {
+        host, authorization: "Bearer " + token, "content-type": "application/json" }, body: data && JSON.stringify(data) });
+      const status = await coordinator("/api/status");
+      expect(status.status).toBe(200);
+      expect((await status.json()).workspaces.map(({ id }: { id: string }) => id)).toEqual(["tracked"]);
+      expect((await coordinator("/api/projects/project/claims", "GET")).status).not.toBe(400);
+      expect([401, 403]).toContain((await coordinator("/api/account", "PATCH", { human: "Changed" })).status);
+      expect([401, 403]).toContain((await coordinator("/api/join", "POST", { token: invitation, confirm: true })).status);
+      expect(await t.accounts.shares.memberships(ada.accountId)).toEqual([]);
+      expect(await (await ada.session()).human()).toBe("Ada");
+    } finally { await t.close(); }
+  });
+
+  it("holds the second change of a session until the first one ends, also while the first one checks", async () => {
+    const t = await setup({ ...tracking, ADMINS: "admin@example.com" });
+    try {
+      const adminAccount = await t.account("Admin", "tracked");
+      const [ada, bea] = [await t.account("Ada", "tracked"), await t.account("Bea", "tracked")];
+      const session = randomUUID();
+      const grant = (target: string) => ({ admin: adminAccount.accountId, target, expiresAt: hour() });
+      // The first change stops inside its check, with its grant not written yet, until the second change has had
+      // time to reach its own check. With the lock, the second check sees the first grant; without it, both see none.
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let entered!: () => void;
+      const inFirst = new Promise<void>((resolve) => { entered = resolve; });
+      const seen: (string | null)[] = [];
+      const first = t.accounts.viewGrants.transition(session, (live) => {
+        entered();
+        return held.then(() => live === null);
+      }, grant(ada.accountId));
+      await inFirst;
+      const second = t.accounts.viewGrants.transition(session, (live) => { seen.push(live); return live === null; }, grant(bea.accountId));
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const during = [...seen];
+      release();
+      const [a, b] = await Promise.all([first, second]);
+      // The second change waited at the lock while the first one was in its check.
+      expect(during).toEqual([]);
+      expect(a).toMatchObject({ target: ada.accountId });
+      expect(b).toBe("changed");
+      expect(seen).toEqual([(a as { id: string }).id]);
+      expect(await t.sql.query("SELECT 1 FROM view_grants WHERE session_id = $1 AND revoked_at IS NULL", [session])).toHaveLength(1);
     } finally { await t.close(); }
   });
 

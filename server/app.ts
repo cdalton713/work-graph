@@ -246,9 +246,16 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       return claimed;
     });
   }
-  /** The session of the account that signed in. It stays the principal of each request, also during a view. */
-  const readSession = (c: Parameters<typeof sessionOf>[0]) =>
+  /** The session cookie of a request, whatever else the request sends. Only the sign-in mode check reads it. */
+  const sessionCookie = (c: Parameters<typeof sessionOf>[0]) =>
     linearAuth ? linearSessionOf(c, linearAuth, clock) : auth ? sessionOf(c, auth, clock) : null;
+  /**
+   * The session of the account that signed in. It stays the principal of each request, also during a view. A request
+   * with an Authorization header signs in with a coordinator token, so it has no session: no route can act with the
+   * cookie of such a request.
+   */
+  const readSession = (c: Parameters<typeof sessionOf>[0]) =>
+    c.req.header("authorization") !== undefined ? Promise.resolve(null) : sessionCookie(c);
   // View-as (server/admin.ts) needs accounts (service mode with Linear sign-in) and at least one admin in `ADMINS`.
   const admins = parseAdmins(telemetryEnv.ADMINS);
   const views = linearAuth && accountStore && admins.size ? viewAs({
@@ -313,13 +320,15 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     c.json({ error, code: "view_changed" }, 409);
   if (pageState) app.use("/api/*", async (c, next) => {
     const sent = c.req.header(VIEW_STATE_HEADER);
-    const session = await readSession(c);
+    // The sign-in mode, chosen once before a route reads the session or a token: an Authorization header selects the
+    // coordinator token, and then neither a page state nor a session cookie may come with it.
     if (c.req.header("authorization") !== undefined) {
-      if (sent !== undefined || await viewOf(c, session)) {
+      if (sent !== undefined || await sessionCookie(c)) {
         return c.json({ error: "Send a coordinator token or a page session, not both" }, 400);
       }
       return next();
     }
+    const session = await readSession(c);
     const read = c.req.method === "GET" || c.req.method === "HEAD" || c.req.method === "OPTIONS";
     // A request of an ended session gets the sign-in answer of its route.
     if (!session || !await sessionActive(session, read)) return next();
@@ -381,17 +390,13 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       if (!grant || grant === "changed") return staleState(c);
       return c.json(viewAnswer(admin.session, { grant, target: found.target }));
     });
+    // Return has the admin check of list and start. Sign-out ends the grant of its own session without it.
     app.delete(VIEW_AS_PATH, async (c) => {
       c.header("Cache-Control", "no-store");
-      if (!views) return c.json({ error: "View as is not set up" }, 404);
-      const reason = refusal(c.req.method, (name) => c.req.header(name), rules);
-      if (reason) return c.json({ error: reason }, 403);
-      const session = await readSession(c);
-      if (!session || !await sessionActive(session)) return c.json({ error: "sign in", login: LOGIN_PATH }, 401);
-      const accounts = await accountStore();
-      if (!accounts) return c.json({ error: "Account service unavailable" }, 503);
-      if (await changeView(c, accounts, session, null) === "changed") return staleState(c);
-      return c.json(viewAnswer(session, null));
+      const admin = await viewAdmin(c);
+      if ("refused" in admin) return admin.refused;
+      if (await changeView(c, admin.accounts, admin.session, null) === "changed") return staleState(c);
+      return c.json(viewAnswer(admin.session, null));
     });
   }
   const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });

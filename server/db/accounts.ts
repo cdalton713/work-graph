@@ -229,6 +229,14 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
       });
     },
 
+    /** Each account with its user and one row for each connected workspace, for the view-as list of an admin. */
+    listMembers() {
+      return sql.query<{ id: string; name: string; email: string; workspaceId: string; linearOrgId: string; workspaceName: string }>(`
+        SELECT t.id, u.name, u.email, c.workspace_id AS "workspaceId", c.linear_org_id AS "linearOrgId", c.name AS "workspaceName"
+        FROM tenants t JOIN users u ON u.id = t.owner_user_id JOIN linear_connections c ON c.tenant_id = t.id
+        ORDER BY c.name, u.name, t.id`, []);
+    },
+
     setHuman(tenant: string, human: string) {
       return change(tenant, async (query) => {
         await query("UPDATE tenants SET human = $2 WHERE id = $1", [tenant, human]);

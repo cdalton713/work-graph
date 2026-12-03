@@ -73,6 +73,9 @@ export function createTelemetry(
   }
   if (!workspaceIds.size || !sites.has(site)) return null;
 
+  /** True when usage data covers this workspace: `WG_TELEMETRY_WORKSPACES` names its ID, organization, or config ID. */
+  const tracks = (workspace: Partial<UsageWorkspace>) => [workspace.id, workspace.organization, workspace.configId]
+    .some((id) => id && workspaceIds.has(id.toLowerCase()));
   const hashKey = createHmac("sha256", secret).update("workgraph-usage-v1").digest();
   const hash = (kind: string, value: string) => createHmac("sha256", hashKey).update(kind + ":" + value).digest("hex");
   const queue: Entry[] = [];
@@ -144,6 +147,7 @@ export function createTelemetry(
   }
 
   return {
+    tracks,
     emit<E extends Event>(event: E, input: Fields<NoInfer<E>>, resolve: Resolve, _tenant = "", claim?: Claims) {
       if (!Object.hasOwn(fields, event)) return;
       const accepted: Log = {};
@@ -157,7 +161,7 @@ export function createTelemetry(
       const timestamp = Math.floor(now() / 1000);
       queue.push({ async prepare() {
         const scope = await resolve();
-        if (this.cancelled || !scope || ![scope.workspace.id, scope.workspace.organization, scope.workspace.configId].some((id) => id && workspaceIds.has(id.toLowerCase()))) return null;
+        if (this.cancelled || !scope || !tracks(scope.workspace)) return null;
         if (claim && !await claim(scope)) return null;
         const tags = [`mode:${mode}`, ...Object.entries(accepted).flatMap(([name, value]) => typeof value === "string" ? [`${name}:${value}`] : [])];
         return {

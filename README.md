@@ -737,6 +737,7 @@ Set these values in the server environment. Keep secrets in the host's secret st
 | `DD_API_KEY` | For usage data | Datadog intake key. See [Usage data](#usage-data). | Yes |
 | `DD_SITE` | No | Datadog intake site. See [Usage data](#usage-data) for the default and accepted sites. | No |
 | `WG_TELEMETRY_WORKSPACES` | For usage data | Workspaces to include. See [Usage data](#usage-data) for entry formats. | No |
+| `ADMINS` | No | Emails of the admins who can view the page as another account, separated by commas. See [View as another account](#view-as-another-account). | No |
 
 The Postgres driver also reads `PG*` environment values, such as `PGSSLMODE` for TLS.
 
@@ -949,6 +950,28 @@ Usage data is off by default. To enable it, set these values in the server envir
 The server sends count metrics and logs for sign-ups, sign-ins, account changes, setup progress, coordinator connections, page views, node opens, and types of page writes. Account events use the Linear workspace for sign-in. Other events use the workspace where the action occurred. Logs contain hashed account and workspace IDs. The data contains no names, email addresses, project or issue IDs, issue text, or tokens. The page sends its events through the server. The `wg` CLI sends no usage data.
 
 When the operator enables usage data, each account in a listed workspace sends it. Accounts have no usage data switch. To turn off usage data for all accounts, the operator can remove `DD_API_KEY` or clear `WG_TELEMETRY_WORKSPACES`.
+
+## View as another account
+
+An admin of the hosted service can see the page as another account sees it. Use this to help a user or to check
+what a change shows them.
+
+- `ADMINS` lists the admins: emails separated by commas, for example `admin@example.com,second@example.com`. The
+  server removes spaces around each entry and compares emails without regard to case. Unset or empty: no admins.
+- An admin can view only an account that has a connected workspace with usage data on: [usage data](#usage-data) is
+  enabled and `WG_TELEMETRY_WORKSPACES` lists that workspace. Accounts of other workspaces are not offered.
+- The server reads `ADMINS` and the usage data settings at start. After you change them, start the server again (on a
+  function host, deploy again).
+- The view needs the Linear sign-in and Postgres (service mode). A config installation has no view as.
+
+An admin sees **View as** in the page header. It lists the accounts by workspace. When the admin selects an account,
+a banner above the page shows whom they view, and **Return to yourself** ends the view. A new sign-in also ends it.
+
+The view is read-only. While it is on, the server refuses each request that changes data, and the page hides its edit
+controls. The server reads Linear with the credentials of the viewed account, so the admin sees what that account
+can see. Each request checks again that the signed-in account is an admin and that the viewed account is in a
+workspace with usage data on. A request from an account that is not an admin gets that account's own page, also
+with a view-as cookie. Page events of an admin's view send no usage data.
 
 ## Host a read-only viewer
 

@@ -7,6 +7,7 @@ import { Onboarding } from "./components/Onboarding";
 import { AccountError, Settings, useAccountAction } from "./components/Settings";
 import { firstStep } from "./lib/onboarding";
 import { BarMenu, useCompactBar } from "./components/BarMenu";
+import { ViewAsControl } from "./components/ViewAs";
 import { Board } from "./components/Board";
 import { EffortSheet } from "./components/EffortSheet";
 import { CreateProject, StarterSetup } from "./components/CreateProject";
@@ -128,6 +129,7 @@ export function ServiceApp({ createProjects }: { createProjects?: boolean } = {}
       {page === "settings" ?
         <button onClick={() => route(null)}>{showGuide ? "Setup guide" : installed && query.has("project") ? "Back to project" : "Overview"}</button> :
         <button onClick={() => route("settings")}>Settings</button>}
+      <ViewAsControl />
       {installed && <button className="installed-refresh" type="button" aria-label="Refresh account"
         disabled={busy} onClick={() => void run(async () => { await refresh(); })}>Refresh</button>}
       {compactBar ? <BarMenu title="Account controls">{() => <>{site.push && <Notices />}{signOut}</>}</BarMenu> : signOut}
@@ -971,6 +973,7 @@ export function App({ createProjects, openSettings, overviewWorkspace = site.def
             {hover && <button type="button" className="ghost" onClick={() => { dismiss(); setKeys(!keys); }}>{keysHelp}</button>}
             {!hover && <p>{keysHelp}</p>}
             {settings}
+            <ViewAsControl />
             {site.user && <div className="bar-menu-row"><span>{signOutHelp}</span>{signOut}</div>}
             {closeControl && <div className="bar-menu-danger"><p>{closeHelp}</p>{closeControl}</div>}
             {site.push && <Notices openSettings={() => { dismiss(); showNoticeSettings(); }} />}
@@ -979,6 +982,7 @@ export function App({ createProjects, openSettings, overviewWorkspace = site.def
           {serverVersion && <Hint className="bar-version mono" text={`The build of the server: ${status!.version}`}>{serverVersion}</Hint>}
           {keysControl}
           {settings}
+          <ViewAsControl />
           {signOut}
           {closeControl}
         </>}

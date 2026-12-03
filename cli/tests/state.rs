@@ -397,3 +397,46 @@ fn wgd(dir: &std::path::Path) -> std::path::PathBuf {
     std::fs::create_dir_all(&folder).unwrap();
     folder
 }
+
+#[test]
+fn a_git_dir_of_the_caller_does_not_make_the_effort_folder_a_worktree() {
+    // A Git hook sets GIT_DIR to the repository's Git folder.
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    let status = Command::new("git")
+        .current_dir(root)
+        .args(["init", "-q"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let folder = wgd(root);
+    for name in ["plan.json", "keymap.json"] {
+        fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../tests/cli-parity/fixture/.wg/"
+            )
+            .to_owned()
+                + name,
+            folder.join(name),
+        )
+        .unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_wg"))
+        .current_dir(root)
+        .args(["check", ".wg"])
+        .env("GIT_DIR", root.join(".git"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("is the work-graph folder of an effort"),
+        "{out:?}"
+    );
+    assert!(folder.join("plan.json").is_file());
+    assert!(!folder.join(".wg").exists());
+    assert!(!folder.join(".gitignore").exists());
+    assert!(!root.join(".gitignore").exists());
+}

@@ -39,7 +39,8 @@ including an agent CLI (Claude Code or Codex). A hosted deployment serves only t
 `wg` keeps the files of an effort (`PLAN.md`, `plan.json`, `keymap.json`, the journal, the test
 evidence, and the worker specs) in a `.wg/` folder at the root of the coordinator worktree. Give
 `wg` the worktree path, not the folder: `wg` refuses a plan directory that is the `.wg/` folder
-itself, and it moves no file. `wg` adds `.wg/` to the repository's `.gitignore` when that
+itself, and it moves no file. `wg` does not ask Git, so it also refuses a worktree that has the name
+`.wg`: a worktree with that name is not supported. `wg` adds `.wg/` to the repository's `.gitignore` when that
 line is missing. When an older effort has these files at the worktree root, the first `wg`
 command moves them into `.wg/`.
 

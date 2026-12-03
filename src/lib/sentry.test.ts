@@ -55,7 +55,8 @@ it("renders the join page while its config request is pending", async () => {
   vi.stubGlobal("fetch", () => new Promise(() => {}));
   await import("../main");
   expect(render).toHaveBeenCalledOnce();
-  expect(render.mock.calls[0][0].props.children.props.path).toBe("/join/invite");
+  // StrictMode, then the frame that adds the banner of a view, then the join page.
+  expect(render.mock.calls[0][0].props.children.props.children.props.path).toBe("/join/invite");
 });
 
 it("renders the main page once while the SDK loads and if initialization fails", async () => {

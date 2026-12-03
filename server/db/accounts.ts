@@ -8,6 +8,7 @@ import type { AgentSettings } from "../../src/lib/agents.ts";
 import { createPlans } from "./plans.ts";
 import { createClaims } from "./claims.ts";
 import { createShares } from "./shares.ts";
+import { createViewGrants } from "./viewgrants.ts";
 
 export const MAX_CONNECTIONS = 10;
 export const MAX_LIVE_TOKENS = 10;
@@ -135,6 +136,7 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
     shares: createShares(sql, crypto, notify),
     claims: createClaims(sql),
     plans: createPlans(sql),
+    viewGrants: createViewGrants(sql),
     async signIn(user: User, first: NewConnection, observed?: (id: string, created: boolean) => void) {
       const tenant = await sql.transaction(async ({ query }) => {
         // A concurrent first callback waits on the unique identity. For an existing
@@ -229,11 +231,16 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
       });
     },
 
-    /** Each account with its user and one row for each connected workspace, for the view-as list of an admin. */
+    /**
+     * Each account with its user and its sign-in workspace, for the view-as list of an admin. Linear's OAuth sign-in
+     * verified that the user is a member of that workspace. An attached workspace (another organization, added with a
+     * key or a consent that any Linear user could give) is not verified membership, so it is not in the list.
+     */
     listMembers() {
       return sql.query<{ id: string; name: string; email: string; workspaceId: string; linearOrgId: string; workspaceName: string }>(`
         SELECT t.id, u.name, u.email, c.workspace_id AS "workspaceId", c.linear_org_id AS "linearOrgId", c.name AS "workspaceName"
-        FROM tenants t JOIN users u ON u.id = t.owner_user_id JOIN linear_connections c ON c.tenant_id = t.id
+        FROM tenants t JOIN users u ON u.id = t.owner_user_id
+        JOIN linear_connections c ON c.tenant_id = t.id AND c.linear_org_id = u.linear_org_id
         ORDER BY c.name, u.name, t.id`, []);
     },
 

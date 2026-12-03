@@ -225,6 +225,7 @@
 /* An admin's view of another account (components/ViewAs.tsx): a banner above the page while it is on. */
 .view-as-frame { height: 100%; height: 100dvh; display: flex; flex-direction: column; }
 .view-as-page { flex: 1; min-height: 0; }
+.view-as-none { display: contents; }
 .view-as-page > .app { height: 100%; }
 .view-as-banner { align-items: center; padding-top: max(5px, env(safe-area-inset-top)); }
 .view-as-banner .effort-status b { color: var(--ink-1); font-weight: 600; }

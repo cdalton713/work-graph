@@ -8,6 +8,7 @@ import type { HoldInput } from "./lib/hold";
 import { pageEvent, type PageEvent } from "./lib/telemetry";
 import { maxEncodedWorkspaceLength, maxOmittedWorkspaces, omitWorkspacesHeader, retryDeadline } from "./lib/retry-after";
 import { site } from "./lib/site";
+import { reloadForView, viewHeaders } from "./lib/viewsync";
 import type { OverviewData } from "./lib/overview";
 import type { ViewAsAccount, ViewAsChoices } from "./lib/types";
 import type { SetupTeam, SetupTeamInput, TeamSetupResult, TeamSetupState, StarterResult, Account, ListedTeam, Comment, GraphData, Issue, IssuePatch, ProjectJoin, ProjectJoinPreview, ProjectList, ProjectShare, NewShareLink, ShareKind, ShareMember, LinearAccess, AccessGrant, ServerStatus } from "./lib/types";
@@ -133,7 +134,7 @@ function retryMessage(deadline: number, reason = "Linear rate limit") {
 }
 
 async function call<T>(path: string, init?: RequestInit, workspace = site.defaultWorkspace, event?: PageEvent, project = openProject, idempotencyKey?: string): Promise<T> {
-  const headers: Record<string, string> = { "Content-Type": "application/json", "x-workspace": workspace };
+  const headers: Record<string, string> = { "Content-Type": "application/json", "x-workspace": workspace, ...viewHeaders() };
   if (project && !(site.user && workspace.startsWith("shared:"))) headers["x-project"] = project;
   const method = init?.method?.toUpperCase() ?? "GET";
   if (method !== "GET" && method !== "HEAD") {
@@ -169,6 +170,8 @@ async function call<T>(path: string, init?: RequestInit, workspace = site.defaul
     reloading = true;
     location.reload();
   }
+  // Another tab started or ended an admin's view: this page shows the old one.
+  if (response.status === 409 && body.code === "view_changed") reloadForView();
   if (!response.ok) {
     if (response.status === 403 && body.code === "needs_linear_access" && method !== "GET" && method !== "HEAD") {
       window.dispatchEvent(new CustomEvent(linearAccessRequired, { detail: workspace }));
@@ -209,7 +212,7 @@ export function joinProject(token: string, confirm: true): Promise<ProjectJoin |
 export async function joinProject(token: string, confirm?: true): Promise<ProjectJoin | null> {
   const response = await fetch("/api/join", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...viewHeaders() },
     body: JSON.stringify({ token, confirm }),
   });
   const body = await response.json().catch(() => ({}));
@@ -220,7 +223,7 @@ export async function joinProject(token: string, confirm?: true): Promise<Projec
 
 async function viewAsCall<T>(method: string, data?: object, signal?: AbortSignal): Promise<T> {
   const response = await fetch("/api/admin/view-as", {
-    method, signal, headers: { "Content-Type": "application/json" }, body: data && JSON.stringify(data),
+    method, signal, headers: { "Content-Type": "application/json", ...viewHeaders() }, body: data && JSON.stringify(data),
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw new ApiError(response.status, body);
@@ -230,8 +233,8 @@ async function viewAsCall<T>(method: string, data?: object, signal?: AbortSignal
 /** An admin's view of another account. The server sets and clears the view-as cookie. */
 export const viewAsApi = {
   list: (signal?: AbortSignal) => viewAsCall<ViewAsChoices>("GET", undefined, signal),
-  start: (account: string) => viewAsCall<{ viewAs: ViewAsAccount }>("POST", { account }),
-  stop: () => viewAsCall<{ viewAs: null }>("DELETE", {}),
+  start: (account: string) => viewAsCall<{ viewAs: ViewAsAccount; viewState: string }>("POST", { account }),
+  stop: () => viewAsCall<{ viewAs: null; viewState: string }>("DELETE", {}),
 };
 
 const setupPath = (id: string, key: string) => `/workspaces/${encodeURIComponent(id)}/teams/${encodeURIComponent(key)}/setup`;

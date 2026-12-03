@@ -14,6 +14,8 @@ export interface Site {
   admin?: boolean;
   /** The account that the admin views. The page is then read-only. */
   viewAs?: { account: string; name: string; email: string };
+  /** For an admin: the view that this page shows. Each request names it, so the server refuses a stale page. */
+  viewState?: string;
   /** The human's name, for example "Human". */
   human: string;
   waitNames?: readonly string[];
@@ -36,10 +38,11 @@ export function createSite(human: string, defaultWorkspace: string, readOnly = f
 /** The page settings. Change them only with `configureSite`, before the first render. */
 export const site: Site = createSite(DEFAULT_HUMAN, "default");
 
-export function configureSite({ push, admin, viewAs, human, defaultWorkspace, readOnly, user }: { push?: boolean; admin?: boolean; viewAs?: Site["viewAs"]; human?: string; defaultWorkspace?: string; readOnly?: boolean; user?: string | null }) {
+export function configureSite({ push, admin, viewAs, viewState, human, defaultWorkspace, readOnly, user }: { push?: boolean; admin?: boolean; viewAs?: Site["viewAs"]; viewState?: string; human?: string; defaultWorkspace?: string; readOnly?: boolean; user?: string | null }) {
   if (push !== undefined) site.push = push;
   if (admin !== undefined) site.admin = admin;
   if (viewAs !== undefined) site.viewAs = viewAs;
+  if (viewState !== undefined) site.viewState = viewState;
   Object.assign(site, createSite(human ?? site.human, defaultWorkspace ?? site.defaultWorkspace, readOnly ?? site.readOnly, user === undefined ? site.user : user));
 }
 

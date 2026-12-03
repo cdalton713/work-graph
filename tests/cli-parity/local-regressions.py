@@ -281,8 +281,8 @@ def real_git(pair):
 
 
 def worktree_named_as_the_folder(pair):
-    """A worktree root can have the name .wg: git says that it is one, so it is a plan directory. The .wg
-    folder of a linked worktree stays the .wg folder."""
+    """A worktree that has the name .wg is refused, as is the .wg folder of a linked worktree: wg does not ask
+    git, so a worktree cannot have the name .wg."""
     git = real_git(pair)
     for root in pair.dirs:
         (root / "main").mkdir()
@@ -292,18 +292,9 @@ def worktree_named_as_the_folder(pair):
         git(root / "main", "worktree", "add", "-q", "-b", "named", "../nest/.wg")
         git(root / "main", "worktree", "add", "-q", "../linked")
         shutil.copytree(root / ".wg", root / "linked/.wg")
-        (root / ".wg").rename(root / "nest/.wg/.wg")
-    refused(pair, ["linked/.wg"])
-    for args in (("check", "nest/.wg"), ("run", "show", "nest/.wg")):
-        expected = pair.observe(args, reference=True)
-        assert expected == pair.observe(args, reference=False), args
-        assert b"work-graph folder" not in expected[2] and expected[0] != 2, expected
-    # Its effort files of an older wg still move into its own .wg folder.
-    for root in pair.dirs:
         for name in ("plan.json", "keymap.json"):
-            (root / "nest/.wg/.wg" / name).rename(root / "nest/.wg" / name)
-    pair.compare("run", "show", "nest/.wg")
-    assert all((root / "nest/.wg/.wg/plan.json").is_file() for root in pair.dirs)
+            shutil.copy(root / ".wg" / name, root / "nest/.wg" / name)
+    refused(pair, ["linked/.wg", "nest/.wg"])
 
 
 CASES = (folder_cases, linked_folder_cases, link_chain_cases, stray_git_cases, worktree_named_as_the_folder, input_cases, review_cases,

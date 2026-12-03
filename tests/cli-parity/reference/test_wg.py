@@ -1693,22 +1693,73 @@ class LocalTests(DirTests):
                 refused(".wg")
                 entry.rmdir() if entry.is_dir() else entry.unlink()
 
-    def test_a_worktree_with_the_name_of_the_folder_is_a_plan_directory(self):
+    @staticmethod
+    def git(cwd, *args):
+        subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@fixture.invalid", *args],
+                       cwd=cwd, check=True, capture_output=True,
+                       env=os.environ | {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+
+    def repository(self, directory):
+        main = Path(directory) / "main"
+        main.mkdir()
+        self.git(main, "init", "-q")
+        self.git(main, "commit", "-q", "--allow-empty", "-m", "first")
+        return main
+
+    def assert_refused(self, root, folder, env=None):
+        files = [folder / name for name in ("plan.json", "keymap.json")]
+        with patch.dict(os.environ, env or {}), contextlib.redirect_stderr(io.StringIO()) as err, \
+                self.assertRaises(SystemExit) as stop:
+            wg.effort_files(folder)
+        self.assertEqual(stop.exception.code, 2)
+        self.assertIn("is the work-graph folder of an effort: give wg the worktree path", err.getvalue())
+        self.assertIn("(a worktree cannot have the name .wg)", err.getvalue())
+        self.assertTrue(all(file.is_file() for file in files))
+        self.assertFalse((folder / ".wg").exists())
+        self.assertFalse((folder / ".gitignore").exists())
+        self.assertFalse((root / ".gitignore").exists())
+
+    def test_a_worktree_with_the_name_of_the_folder_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
-            main = Path(directory) / "main"
-            main.mkdir()
-            for args in (("init", "-q"), ("commit", "-q", "--allow-empty", "-m", "first"),
-                         ("worktree", "add", "-q", "-b", "named", "../.wg")):
-                subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@fixture.invalid", *args],
-                               cwd=main, check=True, capture_output=True,
-                               env=os.environ | {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+            self.git(self.repository(directory), "worktree", "add", "-q", "-b", "named", "../.wg")
             root = Path(directory) / ".wg"
             for name in ("plan.json", "keymap.json"):
                 (root / name).write_text("{}")
-            with contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(wg.effort_files(root), root / ".wg")
-            self.assertTrue((root / ".wg" / "plan.json").is_file())
-            self.assertEqual((root / ".gitignore").read_text(), ".wg/\n")
+            self.assert_refused(Path(directory), root)
+
+    def test_a_git_dir_of_the_caller_does_not_make_the_effort_folder_a_worktree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.git(root, "init", "-q")  # A Git hook sets GIT_DIR to the repository's Git folder.
+            (root / ".wg").mkdir()
+            for name in ("plan.json", "keymap.json"):
+                (root / ".wg" / name).write_text("{}")
+            self.assert_refused(root, root / ".wg", {"GIT_DIR": str(root / ".git")})
+
+    def test_a_git_file_in_the_effort_folder_does_not_make_a_worktree(self):
+        for kind in ("copy", "parent"):
+            with tempfile.TemporaryDirectory() as directory:
+                main = self.repository(directory)
+                self.git(main, "worktree", "add", "-q", "../linked")
+                (main / ".wg").mkdir()
+                for name in ("plan.json", "keymap.json"):
+                    (main / ".wg" / name).write_text("{}")
+                gitfile = (Path(directory) / "linked/.git").read_text() if kind == "copy" else "gitdir: ../.git\n"
+                (main / ".wg/.git").write_text(gitfile)
+                self.assert_refused(main, main / ".wg")
+
+    def test_a_worktree_with_another_name_is_a_plan_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            main = self.repository(directory)
+            (Path(directory) / ".wg").mkdir()
+            self.git(main, "worktree", "add", "-q", "-b", "long", "../named.wg")
+            self.git(main, "worktree", "add", "-q", "-b", "under", "../.wg/child")
+            for root in (main, Path(directory) / "named.wg", Path(directory) / ".wg/child"):
+                for name in ("plan.json", "keymap.json"):
+                    (root / name).write_text("{}")
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(wg.effort_files(root), root / ".wg")
+                self.assertTrue((root / ".wg" / "plan.json").is_file(), root)
 
     def test_a_tick_root_scan_skips_a_link_to_an_effort_folder(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1720,6 +1771,20 @@ class LocalTests(DirTests):
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(wg.tick_plans([root]), [root / "real-core"])
             self.assertFalse((root / "real-core/.wg/.wg").exists())
+
+    def test_a_sibling_link_with_the_name_of_the_folder_does_not_refuse_its_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            real = root / "real-core"
+            (real / ".git").mkdir(parents=True)
+            for name in ("plan.json", "keymap.json"):
+                (real / name).write_text("{}")
+            (root / ".wg").symlink_to("real-core")
+            self.assertIsNone(wg.effort_folder_owner(real))
+            self.assertEqual(wg.effort_folder_owner(root / ".wg"), root)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(wg.tick_plans([root]), [real])
+            self.assertTrue((real / ".wg/plan.json").is_file())
 
     def test_a_new_effort_folder_adds_one_gitignore_line(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -374,8 +374,8 @@ def effort_folder_owner(plan_dir):
     plan_dir is the .wg folder when the walk ends in a recorded folder. Thus a link to the folder, a chain of
     links through it, and a path that goes through it and comes back (.wg/child/..) all end in a recorded folder.
 
-    One exception: git says that the end folder is the root of a worktree. A worktree root is a plan directory
-    with any name. An entry with the name .git is not sufficient.
+    wg does not ask git: a worktree that has the name .wg is refused too, so wg never runs git to classify a plan
+    directory.
 
     A path that does not resolve (a missing entry, a loop of links) is not the folder: the command then reports
     the path. The walk cannot find the target of a .wg link when the path does not go through the link.
@@ -383,6 +383,10 @@ def effort_folder_owner(plan_dir):
     Returns the worktree that owns the folder, else None."""
     def identity(path):
         info = os.stat(path)
+        return info.st_dev, info.st_ino
+
+    def entry(path):
+        info = os.lstat(path)
         return info.st_dev, info.st_ino
 
     def parts(path):
@@ -399,9 +403,10 @@ def effort_folder_owner(plan_dir):
                 continue
             step = current / name
             target = identity(step)
-            # The second test finds another case of the name on a file system that ignores case.
-            if name == EFFORT_FOLDER or (os.path.exists(current / EFFORT_FOLDER)
-                                         and identity(current / EFFORT_FOLDER) == target):
+            # The second test finds another case of the name on a file system that ignores case. It compares the
+            # entries, not their targets: a sibling link .wg to step is not step.
+            if name == EFFORT_FOLDER or (os.path.lexists(current / EFFORT_FOLDER)
+                                         and entry(current / EFFORT_FOLDER) == entry(step)):
                 recorded.setdefault(target, current)
             if not step.is_symlink():
                 current = step
@@ -414,20 +419,9 @@ def effort_folder_owner(plan_dir):
                 current = Path("/")
             pending[:0] = parts(link)
         end = identity(current)
-        owner = recorded.get(end)
+        return recorded.get(end)
     except OSError:
         return None
-    if owner is None:
-        return None
-    try:
-        git = subprocess.run(["git", "-C", str(current), "rev-parse", "--show-toplevel"],
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        root = git.stdout.removesuffix("\n")
-        if git.returncode == 0 and os.path.exists(root) and identity(root) == end:
-            return None
-    except OSError:
-        pass  # no git: no proof of a worktree
-    return owner
 
 
 def worktree_root(plan_dir):
@@ -435,7 +429,7 @@ def worktree_root(plan_dir):
     directory is the worktree root: wg locks it and names the effort by it."""
     owner = effort_folder_owner(plan_dir)
     if owner is not None:
-        die(f"{plan_dir} is the work-graph folder of an effort: give wg the worktree path {owner}")
+        die(f"{plan_dir} is the work-graph folder of an effort: give wg the worktree path {owner} (a worktree cannot have the name .wg)")
 
 
 def effort_files(plan_dir):

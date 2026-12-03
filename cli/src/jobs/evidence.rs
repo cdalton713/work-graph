@@ -21,10 +21,10 @@ fn args(v: &Value) -> Result<Vec<String>, String> {
 /// One project's tasks in `moon query tasks`: moon 1 gives a list of task
 /// names, moon 2 an object keyed by task name.
 fn has_test_task(tasks: &Value) -> Result<bool, String> {
-    match tasks {
-        Value::Object(map) => Ok(map.contains_key("test")),
-        _ => Ok(list(tasks)?.iter().any(|n| n == "test")),
-    }
+    Ok(match tasks {
+        Value::Object(map) => map.contains_key("test"),
+        _ => list(tasks)?.iter().any(|n| n == "test"),
+    })
 }
 
 pub(super) fn suite(plan: &Value, cfg: &Value) -> Result<Vec<String>, String> {

@@ -16,7 +16,7 @@ export function viewAsOptions(choices: ViewAsChoices | null): Option[] {
 }
 
 /**
- * The view starts or ends with a reload in each open tab: each page reads its config again. This tab opens the
+ * The view starts or ends with a new load in each open tab: each page reads its config again. Each tab opens the
  * overview, or on the join screen its invitation again.
  */
 const reload = ({ viewState }: { viewState: string }) => {

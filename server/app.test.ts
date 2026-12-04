@@ -22,7 +22,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { serializeSigned } from "hono/utils/cookie";
 import type { Rules } from "./access.ts";
-import { SLOW_MS, contractHash, createApp } from "./app.ts";
+import { CONFIRM_LIMIT, CONFIRM_WINDOW_MS, SLOW_MS, contractHash, createApp } from "./app.ts";
 import { setTransport } from "./linear.ts";
 import { DEAD_MS, linkSettings, PING_MS, RESTART_CODE, stopOnSignals, type Timers } from "./link.ts";
 import { memoryLinkBus } from "./linkbus.ts";
@@ -766,6 +766,7 @@ function graphLinear() {
       asked.one++;
       data = { issues: { nodes: state.changed.includes(variables.id) ? [{ id: "x" }] : [] }, comments: { nodes: [] }, project: { documents: { nodes: [] } } };
     }
+    else if (query.includes("project(id:$id){ id name url }")) data = { project: { id: variables.id, name: variables.id, url: "u" } };
     else if (query.includes("viewer{")) { asked.loads.push(variables.id); data = { viewer: { id: "me" }, project: { id: variables.id, name: variables.id, url: "u", projectMilestones: { nodes: [] }, documents: { nodes: [] } } }; }
     else if (query.includes("issues(first:25")) data = { project: { issues: { ...empty, nodes: state.issues[variables.id] ?? [] } } };
     else if (query.includes("commentCreate")) {
@@ -850,6 +851,40 @@ describe("graph cache of the server", () => {
       ada.link.stop();
       grace.link.stop();
     }
+  });
+
+  it("honors the Linear cooldown of the credential for a project check, with no retry", async () => {
+    graphLinear();
+    const respond = vi.mocked(fetch).getMockImplementation()!;
+    let checks = 0;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      const { query } = JSON.parse(init!.body as string);
+      if (!query.includes("project(id:$id){ id name url }")) return respond(url, init);
+      checks++;
+      return new Response(JSON.stringify({ errors: [{ message: "Rate limit exceeded", extensions: { code: "RATELIMITED" } }] }),
+        { status: 429, headers: { "retry-after": "30" } });
+    });
+    // A key of its own: the cooldown of the credential must not reach the other tests.
+    const server = createApp(rules, { team: TEAM, dist, workspaces: [{ ...workspace(), key: "cooldown-key" }], watchMs: 0, now: () => clock.at });
+    const confirm = () => server.request("/api/projects/p9/confirm", { headers: local });
+    const limited = await confirm();
+    expect(limited.status).toBe(429);
+    expect(checks).toBe(1);
+    // In the cooldown, the next check does not ask Linear.
+    expect((await confirm()).status).toBe(429);
+    expect(checks).toBe(1);
+  });
+
+  it("limits the project checks of each caller", async () => {
+    graphLinear();
+    const server = cached();
+    const confirm = () => server.request("/api/projects/p1/confirm", { headers: local });
+    for (let i = 0; i < CONFIRM_LIMIT; i++) expect((await confirm()).status).toBe(200);
+    const refused = await confirm();
+    expect(refused.status).toBe(429);
+    expect(Number(refused.headers.get("retry-after"))).toBeGreaterThan(0);
+    clock.at += CONFIRM_WINDOW_MS;
+    expect((await confirm()).status).toBe(200);
   });
 
   it("confirms an unlisted project with Linear now, not from a warm graph, after the account lost access", async () => {

@@ -241,7 +241,15 @@ export function App({ createProjects, openSettings, overviewWorkspace = site.def
   // only the projects of its team: a project of the owner's in another team (the team changed after a share link
   // was made) opens by its id. Only the server can confirm that an unlisted project still exists for this owner.
   const unlistedId = !selection.project && ownedWorkspace ? starter?.project.id ?? (selection.missing ? query.get("project") : null) : null;
-  const unlisted = unlistedId ? `${selectedWorkspace}\n${unlistedId}` : null;
+  // Each visit of an unlisted project needs its own confirmation: an answer of an earlier visit (before Overview and
+  // browser Back) does not open the project, since the account can have lost access since then. Until the answer of this
+  // visit, the project is not open, so the page loads no graph of it.
+  const unlistedProject = unlistedId ? `${selectedWorkspace}\n${unlistedId}` : null;
+  // A visit is the time that the address names the project; a poll of the list does not start a new one.
+  const address = `${selectedWorkspace}\n${query.get("project") ?? ""}`;
+  const [visit, setVisit] = useState({ address, count: 0 });
+  if (visit.address !== address) setVisit({ address, count: visit.count + 1 });
+  const unlisted = unlistedProject ? `${visit.count}\n${unlistedProject}` : null;
   const ownedName = ownedWorkspace?.name;
   const [confirmed, setConfirmed] = useState<{ key: string; project: DirectoryProject | null } | null>(null);
   // A failed confirmation is no answer: it is not saved, and the page asks again at the next poll or on focus.

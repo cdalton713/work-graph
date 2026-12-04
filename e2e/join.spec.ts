@@ -254,3 +254,34 @@ test("the owner's page asks again after a failed confirmation of an unlisted pro
   expect(asked.length).toBe(2);
   await expect(page.getByText(/No project "/)).toHaveCount(0);
 });
+
+test("browser Back to an unlisted project waits for a fresh confirmation, and shows no graph after access is gone", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop-1440x900");
+  for (const path of ["**/api/projects", "**/api/overview*"]) {
+    await page.route(path, async (route) => {
+      const response = await route.fetch();
+      const list = await response.json();
+      await route.fulfill({ response, json: { ...list, projects: list.projects.filter(({ id }: { id: string }) => id !== "project") } });
+    });
+  }
+  let revoked = false;
+  const graphs: boolean[] = [];
+  await page.route("**/api/projects/project/graph*", (route) => { graphs.push(revoked); return route.fallback(); });
+  await page.route("**/api/projects/project/confirm", async (route) => {
+    if (!revoked) return route.fallback();
+    // The answer comes late: the page must not load the graph in the meantime.
+    await new Promise(resolve => setTimeout(resolve, 500));
+    return route.fulfill({ status: 404, json: { error: "project not found" } });
+  });
+  await page.goto(`${serviceUrl()}/auth/login?as=ada&next=${encodeURIComponent("/?workspace=example&project=project")}`);
+  await expect(page.locator(".service-app .bar").getByRole("button", { name: /Example project/ })).toBeVisible();
+  await page.locator(".service-app .bar").getByRole("button", { name: /Overview/ }).click();
+  await expect(page).toHaveURL(serviceUrl() + "/?");
+  // The account loses access in Linear; the server still has a warm graph of the project.
+  revoked = true;
+  await page.goBack();
+  await expect(page).toHaveURL(serviceUrl() + "/?workspace=example&project=project");
+  await expect(page.getByText('No project "project"', { exact: false }).first()).toBeVisible();
+  await expect(page.locator(".service-app .bar").getByRole("button", { name: /Example project/ })).toHaveCount(0);
+  expect(graphs.filter(Boolean)).toEqual([]);
+});

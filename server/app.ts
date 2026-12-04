@@ -59,6 +59,9 @@ import { CONFIG_TENANT_ID, configTenants, TENANT_IDLE_MS, type SharedWorkspace, 
 /** How many project graphs the overview loads at the same time. */
 const OVERVIEW_LOADS = 4;
 /** An API request that takes longer than this writes a log line. */
+/** At most this many project checks (`/api/projects/:id/confirm`) for one caller in `CONFIRM_WINDOW_MS`. */
+export const CONFIRM_LIMIT = 10;
+export const CONFIRM_WINDOW_MS = 60_000;
 export const SLOW_MS = 5_000;
 
 /**
@@ -952,7 +955,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   }
   const creationEnabled = process.env.WG_CREATE_PROJECTS === "1";
   const api = new Hono<{ Variables: { viewer: boolean; creationActor?: string } }>();
-  api.use((c, next) => boardRead.run(c.req.method === "GET" && /^\/api\/(?:projects|overview|projects\/[^/]+\/graph|issues\/[^/]+\/comments)$/.test(c.req.path), next));
+  api.use((c, next) => boardRead.run(c.req.method === "GET" && /^\/api\/(?:projects|overview|projects\/[^/]+\/(?:graph|confirm)|issues\/[^/]+\/comments)$/.test(c.req.path), next));
   // The API can change Linear with the user's key. Accept only this page as the caller.
   api.use(async (c, next) => {
     const shared = sharedScope.getStore();
@@ -1271,6 +1274,8 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
    * When Linear does not give the list, the answer is 503 and no older list counts: the server gives a project only
    * while it knows that the project is shared. Each server process has its own list.
    */
+  /** The times of the recent project checks (`/confirm`) of each caller: its tenant and workspace. */
+  const confirmCalls = new Map<string, number[]>();
   const sharedProject = async (id: string | undefined, workspace = linearWorkspace.getStore()!.id): Promise<string> => {
     const { state } = scope();
     const { sharedNames } = state;
@@ -1292,9 +1297,26 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
    * with the account's own credential. The graph cache cannot answer this: it can give a graph that loaded before the
    * account lost access. 404: Linear says that this account cannot read the project. Another error: try again.
    */
+  //
+  // Like the other Linear reads of the board, it honors the cooldown of the credential after a rate limit (`boardRead`),
+  // and it has its own limit for each caller (`CONFIRM_LIMIT` in `CONFIRM_WINDOW_MS`), since no cache stands before it.
+  //
+  // In the mode with no sign-in (no auth, see `configTenants`), each caller that reaches the server is the owner. This
+  // route then gives that caller no more than the graph route does already: the graph of any project id (with its name
+  // and URL) through the same credential. A read-only page checks the shared list first, as the graph route does.
   api.get("/projects/:id/confirm", async (c) => {
     c.header("Cache-Control", "no-store");
     const id = c.req.param("id");
+    const caller = `${scope().tenant.id}\n${linearWorkspace.getStore()!.id}`;
+    const at = clock();
+    for (const [key, times] of confirmCalls) if (times.at(-1)! <= at - CONFIRM_WINDOW_MS) confirmCalls.delete(key);
+    const recent = (confirmCalls.get(caller) ?? []).filter((time) => time > at - CONFIRM_WINDOW_MS);
+    if (recent.length >= CONFIRM_LIMIT) {
+      const error = new LinearError("Too many project checks. Try again soon.", 429);
+      error.retryAfter = String(Math.max(1, Math.ceil((recent[0] + CONFIRM_WINDOW_MS - at) / 1000)));
+      throw error;
+    }
+    confirmCalls.set(caller, [...recent, at]);
     if (c.var.viewer) await sharedProject(id);
     const project = await readProject(id);
     if (project.id !== id) throw new LinearError("project not found", 404);

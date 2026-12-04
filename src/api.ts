@@ -286,10 +286,10 @@ export const api = {
   /** The projects, with a summary of each open one. */
   waiting: () => call<ProjectList & { summaries: Pick<OverviewData["summaries"][number], "id" | "workspace" | "you">[] }>("overview?view=waiting"),
   overview: () => call<OverviewData>("overview"),
-  /** The graph with its version, or null when the page already has version `have`. */
   /** Linear confirms now that this account can read a project that the list of its workspace does not have. */
   confirmProject: (projectId: string, workspace: string) =>
     call<Pick<Project, "id" | "name" | "url"> & { workspace: string }>(`${projectPath(projectId)}/confirm`, undefined, workspace),
+  /** The graph with its version, or null when the page already has version `have`. */
   graph: (projectId: string, have?: string, workspace?: string) => call<(GraphData & { version: string }) | null>(`projects/${projectId}/graph${have ? `?have=${have}` : ""}`, undefined, workspace),
   claims: (id: string, workspace: string, signal: AbortSignal) =>
     call<ProjectClaims>(`${projectPath(id)}/claims`, { signal, cache: "no-store" }, workspace),

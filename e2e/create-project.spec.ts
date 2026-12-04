@@ -149,8 +149,11 @@ test("hosted setup follows the owner across tabs and clears on sign-out", async 
     return route.fulfill({ json: { workspace: "example", project: { id: entry.id, url: entry.url },
       handoff: { plan, keymap, command: "wg pull . --force && wg next ." } } });
   });
-  await context.route("**/api/projects/project/graph*", route => removed
-    ? route.fulfill({ status: 404, json: { error: "Project removed" } }) : route.continue());
+  // The page confirms an unlisted project with Linear (`/confirm`) before it loads its graph.
+  for (const path of ["**/api/projects/project/graph*", "**/api/projects/project/confirm"]) {
+    await context.route(path, route => removed
+      ? route.fulfill({ status: 404, json: { error: "Project removed" } }) : route.continue());
+  }
 
   const login = (target: Page, who: string, next = "/") => target.goto(origin + "/auth/login?" + new URLSearchParams({ as: who, next }));
   async function controls(target: Page) {
@@ -193,7 +196,7 @@ test("hosted setup follows the owner across tabs and clears on sign-out", async 
 
   // Both accounts can see this workspace and project. Only its creator saved the handoff.
   removed = true;
-  const denied = tab.waitForResponse(response => response.url().includes("/project/graph") && response.status() === 404);
+  const denied = tab.waitForResponse(response => response.url().includes("/project/confirm") && response.status() === 404);
   await tab.reload();
   await denied;
   await expect(tab.locator(".bar-project")).toHaveText("Open a project");

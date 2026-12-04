@@ -300,7 +300,10 @@ const server = serve({ port, hostname: "127.0.0.1", async fetch(request) {
   return response;
 } }, ({ port }) => console.log(`Service preview at http://127.0.0.1:${port}/`));
 
-server.on("upgrade", (request) => {
+server.on("upgrade", (request, socket) => {
+  // A page that leaves resets its socket. Before the link takes the socket (or when it refuses the upgrade), nothing
+  // else handles that error, and it would stop the preview.
+  socket.on("error", () => socket.destroy());
   const address = server.address();
   if (!address || typeof address === "string") return;
   const localHost = `127.0.0.1:${address.port}`;

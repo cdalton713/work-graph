@@ -17,10 +17,15 @@ afterEach(() => {
   site.viewState = undefined;
 });
 
+const PROJECT = "https://example.com/?workspace=example&project=project";
+/** The address of a reload at the project that expects the view `view`. */
+const marked = (view: string) => `${PROJECT}&wg-view=${view}`;
+
 /** A page that shows the page state `self` and watches for a change of the view. */
 async function watchingPage() {
   vi.resetModules();
-  const location = { reload: vi.fn(), assign: vi.fn(), replace: vi.fn() };
+  // A reload at the page's own address is a `replace` with the marker of the view that it expects.
+  const location = { href: PROJECT, assign: vi.fn(), replace: vi.fn() };
   vi.stubGlobal("location", location);
   let shown: ((event: { persisted: boolean }) => void) | undefined;
   vi.stubGlobal("addEventListener", (type: string, handler: typeof shown) => { if (type === "pageshow") shown = handler; });
@@ -54,7 +59,7 @@ it("opens the overview in a tab when another tab changes the view", async () => 
   await vi.waitFor(() => expect(location.assign).toHaveBeenCalledTimes(1));
   // The address of the old view has a project that the new view may not have: no reload at that address.
   expect(location.assign).toHaveBeenCalledWith("/");
-  expect(location.reload).not.toHaveBeenCalled();
+  expect(location.replace).not.toHaveBeenCalled();
 });
 
 it("opens the overview once in the tab that changes the view, and does not load the old address again", async () => {
@@ -66,7 +71,7 @@ it("opens the overview once in the tab that changes the view, and does not load 
   await delivered();
   await refusedRequest("grace");
   expect(location.assign.mock.calls).toEqual([["/"]]);
-  expect(location.reload).not.toHaveBeenCalled();
+  expect(location.replace).not.toHaveBeenCalled();
 });
 
 it("opens the overview at a refusal for another view, before the tab that changed the view sends its notice", async () => {
@@ -79,13 +84,14 @@ it("opens the overview at a refusal for another view, before the tab that change
   sync.announceView("grant");
   await delivered();
   expect(location.assign.mock.calls).toEqual([["/"]]);
-  expect(location.reload).not.toHaveBeenCalled();
+  expect(location.replace).not.toHaveBeenCalled();
 });
 
 it("keeps the address at a refusal for the view that the page shows: the account signed in again", async () => {
   const { location } = await watchingPage();
   await refusedRequest(null);
-  expect(location.reload).toHaveBeenCalledTimes(1);
+  // It loads again at its address, and the load names the view that it expects.
+  expect(location.replace.mock.calls).toEqual([[marked("self")]]);
   expect(location.assign).not.toHaveBeenCalled();
 });
 
@@ -93,7 +99,7 @@ it("keeps the address of a page that views an account when the refusal is for th
   const { location } = await watchingPage();
   (await import("./site")).site.viewAs = { account: "grace", name: "Grace", email: "grace@example.com" };
   await refusedRequest("grace");
-  expect(location.reload).toHaveBeenCalledTimes(1);
+  expect(location.replace.mock.calls).toEqual([[marked("grace")]]);
   expect(location.assign).not.toHaveBeenCalled();
 });
 
@@ -102,7 +108,7 @@ it("opens the overview after a refused request already started a reload at the o
   await refusedRequest(null);
   sync.announceView("grant");
   await vi.waitFor(() => expect(location.assign.mock.calls).toEqual([["/"]]));
-  expect(location.reload).toHaveBeenCalledTimes(1);
+  expect(location.replace).toHaveBeenCalledTimes(1);
 });
 
 it("loads again a page that browser Back shows as it was when it left", async () => {
@@ -110,11 +116,11 @@ it("loads again a page that browser Back shows as it was when it left", async ()
   sync.openChangedView();
   show(false);
   await refusedRequest(null);
-  expect(location.reload).not.toHaveBeenCalled();
+  expect(location.replace).not.toHaveBeenCalled();
   // The browser shows the kept page: its page state is old, so the refusal of its next request loads it again.
   show(true);
   await refusedRequest(null);
-  expect(location.reload).toHaveBeenCalledTimes(1);
+  expect(location.replace).toHaveBeenCalledTimes(1);
 });
 
 it("sends the join only with the page state of the config, and loads again when the state changed", async () => {
@@ -122,8 +128,8 @@ it("sends the join only with the page state of the config, and loads again when 
   const sync = await import("./viewsync");
   const { site: freshSite } = await import("./site");
   const { joinProject } = await import("../api");
-  const reload = vi.fn();
-  vi.stubGlobal("location", { reload });
+  const replace = vi.fn();
+  vi.stubGlobal("location", { href: PROJECT, replace });
   const sent: (string | undefined)[] = [];
   vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
     sent.push((init.headers as Record<string, string>)["x-wg-view"]);
@@ -139,7 +145,7 @@ it("sends the join only with the page state of the config, and loads again when 
   loaded();
   await expect(join).rejects.toThrow(/another view/);
   expect(sent).toEqual(["state"]);
-  expect(reload).toHaveBeenCalledTimes(1);
+  expect(replace.mock.calls).toEqual([[marked("self")]]);
 });
 
 it("starts the join again at its invitation when the view changes during the preview, and sends no stale confirm", async () => {
@@ -165,48 +171,50 @@ it("starts the join again at its invitation when the view changes during the pre
   expect(reload).not.toHaveBeenCalled();
 });
 
-/** The loads of one tab: each a fresh page with the view `viewAs` (undefined: the account itself) at `address`. */
-function tabLoads() {
-  const stored = new Map<string, string>();
-  const replaced: string[] = [];
-  return {
-    replaced,
-    async load(address: string, viewAs?: string) {
-      vi.resetModules();
-      const url = new URL(address, "https://example.com");
-      vi.stubGlobal("location", { pathname: url.pathname, search: url.search, hash: url.hash });
-      vi.stubGlobal("sessionStorage", { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => stored.set(key, value) });
-      vi.stubGlobal("history", { replaceState: (_state: unknown, _title: string, path: string) => replaced.push(path) });
-      const sync = await import("./viewsync");
-      const { site: fresh } = await import("./site");
-      fresh.viewAs = viewAs ? { account: viewAs, name: viewAs, email: `${viewAs}@example.com` } : undefined;
-      return sync;
-    },
-  };
+
+/**
+ * A fresh page at `address` that gets the view `viewAs` (undefined: the account itself) with its config. No storage:
+ * the check needs none, and a use of it fails the test.
+ */
+async function startPage(address: string, viewAs?: string) {
+  vi.resetModules();
+  const page = { href: new URL(address, "https://example.com").href };
+  const url = () => new URL(page.href);
+  vi.stubGlobal("location", {
+    get href() { return page.href; }, get pathname() { return url().pathname; },
+    get search() { return url().search; }, get hash() { return url().hash; },
+  });
+  vi.stubGlobal("history", { state: null, replaceState: (_state: unknown, _title: string, path: string) => {
+    page.href = new URL(path, page.href).href;
+  } });
+  const refuse = () => { throw new Error("no storage"); };
+  vi.stubGlobal("sessionStorage", { getItem: refuse, setItem: refuse });
+  vi.stubGlobal("localStorage", { getItem: refuse, setItem: refuse });
+  const sync = await import("./viewsync");
+  sync.takeViewMark();
+  const afterStart = page.href;
+  const { site: fresh } = await import("./site");
+  fresh.viewAs = viewAs ? { account: viewAs, name: viewAs, email: `${viewAs}@example.com` } : undefined;
+  sync.checkViewAddress();
+  return { afterStart, address: page.href };
 }
 
-it("opens the overview at a load that gets another view than the last load of the tab", async () => {
+it("opens the overview at a load that the view sync started, when the load got another view than it expected", async () => {
   // A refusal for the view that the page shows (a new sign-in) reloads the tab at its project. Before its config
   // comes, another tab starts a view: the reload gets that view, and its notice comes later or never.
-  const tab = tabLoads();
-  (await tab.load("/?workspace=example&project=project")).checkViewAddress();
-  expect(tab.replaced).toEqual([]);
-  (await tab.load("/?workspace=example&project=project", "grace")).checkViewAddress();
-  expect(tab.replaced).toEqual(["/"]);
-  // The next load has the same view: the address stays.
-  (await tab.load("/?workspace=extra&project=other", "grace")).checkViewAddress();
-  expect(tab.replaced).toEqual(["/"]);
-  // Return to the account itself: the project of Grace's view is not one of the admin's.
-  (await tab.load("/?workspace=extra&project=other")).checkViewAddress();
-  expect(tab.replaced).toEqual(["/", "/"]);
+  const page = await startPage("/?workspace=example&project=project&wg-view=self", "grace");
+  expect(page.afterStart).toBe(PROJECT);
+  expect(page.address).toBe("https://example.com/");
 });
 
-it("keeps the address at the first load of a tab, and on the join screen", async () => {
-  const tab = tabLoads();
-  (await tab.load("/?workspace=example&project=project", "grace")).checkViewAddress();
-  (await tab.load("/?join")).checkViewAddress({ keep: true });
-  expect(tab.replaced).toEqual([]);
-  // The join screen noted the view that it got.
-  (await tab.load("/?workspace=example&project=project")).checkViewAddress();
-  expect(tab.replaced).toEqual([]);
+it("keeps the address of a marked load that got the view it expected, without the marker", async () => {
+  expect((await startPage("/?workspace=example&project=project&wg-view=self")).address).toBe(PROJECT);
+  expect((await startPage("/?workspace=example&project=project&wg-view=grace#top", "grace")).address).toBe(`${PROJECT}#top`);
+});
+
+it("never changes a load that the view sync did not start", async () => {
+  // A share link that a tab opens after it showed another view, or after the browser signed in as another account.
+  const share = "https://example.com/?workspace=shared%3Am1&project=project";
+  expect((await startPage(share)).address).toBe(share);
+  expect((await startPage(share, "grace")).address).toBe(share);
 });

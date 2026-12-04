@@ -98,11 +98,11 @@ async function adminTabs(page: Page, context: BrowserContext) {
   return other;
 }
 /**
- * The same account signs in again: a new session for each tab of the browser. It goes past the pages, so that no page
+ * The same account (or `account`) signs in again: a new session for each tab of the browser. It goes past the pages, so that no page
  * of the old session can cut it short with a load of its own.
  */
-async function signInAgain(context: BrowserContext) {
-  const response = await context.request.get(adminUrl() + "/auth/login?as=ada", { maxRedirects: 0 });
+async function signInAgain(context: BrowserContext, account = "ada") {
+  const response = await context.request.get(adminUrl() + `/auth/login?as=${account}`, { maxRedirects: 0 });
   expect(response.status()).toBe(302);
 }
 /** The body of the first refusal of an old page state in the page. The page leaves at the refusal: the route keeps it. */
@@ -207,11 +207,12 @@ test("a tab that loads again for a new sign-in opens the overview when the load 
   // A new sign-in of the same account: the refusal of the other tab is for the view that it shows, so it loads again
   // at its project.
   const firstTabRefusal = await firstRefusal(page);
+  // The first tab loads again in the new session too, and keeps its project. A poll of its own can start that load at
+  // once, so the test waits for it from here.
+  const loaded = page.waitForEvent("load");
   await signInAgain(context);
   expect(await refusal()).toMatchObject({ code: "view_changed", viewAs: null });
   await configAsked;
-  // The first tab loads again in the new session too, and keeps its project.
-  const loaded = page.waitForEvent("load");
   expect(await firstTabRefusal()).toMatchObject({ code: "view_changed", viewAs: null });
   await loaded;
   await expect(openedProject(page)).toBeVisible();
@@ -241,6 +242,28 @@ test("a tab keeps its project when the same account signs in again in another ta
 
   expect(await refusal()).toMatchObject({ code: "view_changed", viewAs: null });
   await reloaded;
+  // The load named the view that it expected; the address does not keep that marker.
   await expect(other).toHaveURL(adminUrl() + projectAddress);
   await expect(openedProject(other)).toBeVisible();
+});
+
+test("a share link keeps its address in a tab that showed a view, after the browser signs in to another account", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop-1440x900");
+  const at = (path: string) => adminUrl() + path;
+  await page.goto(at("/auth/login?as=ada&next=/"));
+  await pick(page, "View as", "Grace");
+  await expect(banner(page)).toContainText("Viewing as Grace");
+  await expect(page).toHaveURL(at("/"));
+  // The tab leaves, and the browser signs in as Grace, who is no admin. She has a share of Ada's project.
+  await page.goto("about:blank");
+  await signInAgain(page.context(), "grace");
+  const projects = await (await page.context().request.get(at("/api/projects"))).json() as { projects: { id: string; workspace: string }[] };
+  const shared = projects.projects.find(({ id, workspace }) => id === "project" && workspace.startsWith("shared:"))!;
+  const shareAddress = `/?${new URLSearchParams({ workspace: shared.workspace, project: shared.id })}`;
+
+  // The link is a load that the user starts: it opens the project.
+  await page.goto(at(shareAddress));
+  await expect(openedProject(page)).toBeVisible();
+  await expect(page).toHaveURL(at(shareAddress));
+  await expect(banner(page)).toHaveCount(0);
 });

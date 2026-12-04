@@ -32,7 +32,7 @@ function load(next: "same" | "view") {
   leaving = next;
   if (reloadPath) location.replace(reloadPath);
   else if (next === "view") location.assign("/");
-  else location.reload();
+  else location.replace(markedAddress());
 }
 
 /**
@@ -55,24 +55,43 @@ export function refusedView({ viewAs }: { viewAs?: string | null }) {
   else load("same");
 }
 
-const SHOWN = "wg-view-shown";
 /**
- * Keep the address of a page only for the view that showed it. Each load of a tab notes its view, and a load that gets
- * another view than the last load of the tab opens the overview in place of the address: the project of the old view
- * may not be one of the new view. Called with the config of each load, before the page renders. This check does not
- * depend on the order of a refusal, a reload, the config, and the notice of the tab that changed the view: a reload at
- * the old address that gets the new view still opens the overview. The join screen (`keep`) notes the view and keeps
- * its address, which `reloadAt` starts again.
+ * The marker of a load that this code starts at the page's own address: the view that the load expects (the account of
+ * the view, or `self`). Only such a load is checked. A load that the user starts (a link, a share or join link, a copied
+ * tab) has no marker, and its address stays.
  */
-export function checkViewAddress({ keep = false } = {}) {
-  const shown = site.viewAs?.account ?? "";
-  let before: string | null = null;
-  try {
-    before = sessionStorage.getItem(SHOWN);
-    sessionStorage.setItem(SHOWN, shown);
-  } catch { /* No session storage: the notice and the refusals of requests still open the overview. */ }
-  if (keep || before === null || before === shown) return;
-  if (location.pathname !== "/" || location.search || location.hash) history.replaceState(null, "", "/");
+const MARK = "wg-view";
+const shownView = () => site.viewAs?.account ?? "self";
+function markedAddress() {
+  const url = new URL(location.href);
+  url.searchParams.set(MARK, shownView());
+  return url.href;
+}
+
+let expected: string | null = null;
+/**
+ * Take the marker out of the address at the start of a page, before the app reads it: the address never keeps it.
+ * Call once, before anything else reads the address.
+ */
+export function takeViewMark() {
+  const query = new URLSearchParams(location.search);
+  expected = query.get(MARK);
+  if (expected === null) return;
+  query.delete(MARK);
+  const rest = query.toString();
+  history.replaceState(history.state, "", location.pathname + (rest ? `?${rest}` : "") + (location.hash ?? ""));
+}
+
+/**
+ * Keep the address of a marked load only when the load got the view that it expected. The server can commit the change
+ * of another tab after a refusal for the page's own view and before the load fetches its config, and the notice of that
+ * tab can come after the config: the load then has the new view at the old address, so it opens the overview in place
+ * of the address. Called with the config of the load, before the page renders.
+ */
+export function checkViewAddress() {
+  const wanted = expected;
+  expected = null;
+  if (wanted !== null && wanted !== shownView()) history.replaceState(null, "", "/");
 }
 
 /** Tell the other tabs that the view is now `state`. */

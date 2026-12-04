@@ -8,7 +8,7 @@ import { SignIn } from "./components/SignIn";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Join } from "./components/Join";
 import { ViewAsBanner } from "./components/ViewAs";
-import { checkViewAddress, reloadAt, waitForPage, watchView } from "./lib/viewsync";
+import { checkViewAddress, reloadAt, takeViewMark, waitForPage, watchView } from "./lib/viewsync";
 import { type ReactNode, useEffect, useState } from "react";
 import { configureSite, pageLink } from "./lib/site";
 import { signInSettings } from "./lib/site";
@@ -57,6 +57,8 @@ async function loadMonitoring(config: BrowserSentryConfig) {
   }
 }
 
+// A load that the view sync started names the view that it expects (lib/viewsync.ts). The address never keeps it.
+takeViewMark();
 const joinPath = location.pathname.startsWith("/join/") ? location.pathname : null;
 if (joinPath) {
   const returnedFromSignIn = new URLSearchParams(location.search).get("signed-in") === "1";
@@ -65,7 +67,6 @@ if (joinPath) {
   reloadAt(joinPath);
   const config = loadConfig().then(config => {
     configureSite(config);
-    checkViewAddress({ keep: true });
     watchView();
     return config;
   });

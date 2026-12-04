@@ -521,7 +521,7 @@ describe("close project", () => {
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
       const { query, variables } = JSON.parse(init.body as string);
       let data: unknown;
-      if (query.includes("CloseProjectInfo")) data = { project: { id: "p1", name: "Example", teams: { nodes: [{ key: "CD" }] } }, projectStatuses: { nodes: [{ id: "complete", name: "Completed", type: "completed" }] } };
+      if (query.includes("CloseProjectInfo")) data = { project: { id: "p1", name: "Example", status: { createdAt: "set" }, teams: { nodes: [{ key: "CD" }] } }, projectStatuses: { nodes: [{ id: "complete", name: "Completed", type: "completed", createdAt: "set" }] } };
       else if (query.includes("CloseProjectIssues")) data = { issues: { nodes: variables.id !== "p1" ? [] : [{ id: variables.after ? "i2" : "i1", team: { key: "CD", states: { nodes: [{ id: "done", name: "Done", type: "completed" }] } }, state: { id: "todo" } }], pageInfo: { hasNextPage: !variables.after, endCursor: "next" } } };
       else if (query.includes("issueUpdate")) { updates.push(variables); data = { issueUpdate: { success: true } }; }
       else if (query.includes("projectUpdate")) { updates.push(variables); data = { projectUpdate: { success: true } }; }
@@ -537,6 +537,8 @@ describe("close project", () => {
 });
 
 
+const close = (id = "p1", confirm: unknown = true, headers = write) => app().request(`/api/projects/${id}/close`, { method: "POST", headers, body: JSON.stringify({ confirm }) });
+
 describe("close project safety", () => {
   function setup(options: { failIssue?: boolean; team?: string; issueTeam?: string; missing?: boolean; failProject?: boolean; trashed?: boolean } = {}) {
     const writes: string[] = [];
@@ -544,7 +546,7 @@ describe("close project safety", () => {
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
       const { query, variables } = JSON.parse(init.body as string);
       let data: unknown;
-      if (query.includes("CloseProjectInfo")) data = { project: options.missing ? null : { id: "p1", teams: { nodes: [{ key: options.team ?? "CD" }] } }, projectStatuses: { nodes: [{ id: "complete", name: "Completed", type: "completed" }] } };
+      if (query.includes("CloseProjectInfo")) data = { project: options.missing ? null : { id: "p1", status: { createdAt: "set" }, teams: { nodes: [{ key: options.team ?? "CD" }] } }, projectStatuses: { nodes: [{ id: "complete", name: "Completed", type: "completed", createdAt: "set" }] } };
       else if (query.includes("CloseProjectIssues")) data = { issues: { nodes: [{ id: "i1", trashed: options.trashed, state: { id: "todo" }, team: { key: options.issueTeam ?? "CD", states: { nodes: [{ id: "done", name: "Done", type: "completed" }] } } }], pageInfo: { hasNextPage: false } } };
       else if (query.includes("issueUpdate")) { writes.push("issue"); data = { issueUpdate: { success: !options.failIssue } }; }
       else if (query.includes("projectUpdate")) { writes.push("project"); data = { projectUpdate: { success: !options.failProject } }; }
@@ -553,7 +555,6 @@ describe("close project safety", () => {
     }));
     return writes;
   }
-  const close = (id = "p1", confirm: unknown = true, headers = write) => app().request(`/api/projects/${id}/close`, { method: "POST", headers, body: JSON.stringify({ confirm }) });
   it("requires explicit confirmation and a real project", async () => {
     const writes = setup();
     expect((await close("p1", false)).status).toBe(400);
@@ -596,6 +597,61 @@ describe("close project safety", () => {
     expect((await close("p1", true, { ...write, origin: "https://evil.example" })).status).toBe(403);
     expect((await close("p1", true, { ...write, "x-workspace": "unknown" } as typeof write)).status).toBe(400);
     expect(writes).toEqual([]);
+  });
+});
+
+// Linear lists the project statuses of every team together: a private team has its own set. Linear
+// refuses a status that the lead team of the project does not have, and then changes nothing.
+describe("close project with the status sets of several teams", () => {
+  function setup(current: string, answer: (statusId: string) => "accepted" | "refused" | "failed" = (id) => id === "complete" ? "accepted" : "refused") {
+    const tried: string[] = [];
+    vi.stubEnv("LINEAR_API_KEY", "test-key");
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      const { query, variables } = JSON.parse(init.body as string);
+      let data: unknown;
+      if (query.includes("CloseProjectInfo")) data = {
+        project: { id: "p1", name: "Example", status: { createdAt: current }, teams: { nodes: [{ key: "CD" }] } },
+        projectStatuses: { nodes: [
+          { id: "other-complete", name: "Completed", type: "completed", createdAt: "other-team" },
+          { id: "backlog", name: "Backlog", type: "backlog", createdAt: "project-team" },
+          { id: "complete", name: "Completed", type: "completed", createdAt: "project-team" },
+          { id: "workspace-complete", name: "Completed", type: "completed", createdAt: "workspace" },
+        ] },
+      };
+      else if (query.includes("CloseProjectIssues")) data = { issues: { nodes: [], pageInfo: { hasNextPage: false } } };
+      else if (query.includes("projectUpdate")) {
+        tried.push(variables.statusId);
+        const result = answer(variables.statusId);
+        if (result === "refused") return { ok: true, status: 200, json: async () => ({ data: null, errors: [{ message: "status not in scope", extensions: { code: "INPUT_ERROR" } }] }) };
+        if (result === "failed") return { ok: false, status: 500, json: async () => ({ errors: [{ message: "Internal server error" }] }) };
+        data = { projectUpdate: { success: true } };
+      } else throw new Error(`Unexpected query: ${query}`);
+      return { ok: true, json: async () => ({ data }) };
+    }));
+    return tried;
+  }
+  it("completes the project with the status of its own set", async () => {
+    const tried = setup("project-team");
+    expect((await close()).status).toBe(200);
+    expect(tried).toEqual(["complete"]);
+  });
+  it("tries the next completed status when Linear refuses one", async () => {
+    // A status that a person added to the set later has another time than the set.
+    const tried = setup("added-later");
+    expect((await close()).status).toBe(200);
+    expect(tried).toEqual(["other-complete", "complete"]);
+  });
+  it("reports a project that Linear lets no status complete", async () => {
+    const tried = setup("project-team", () => "refused");
+    const result = await close();
+    expect(result.status).toBe(502);
+    expect((await result.json()).error).toContain("project could not be closed");
+    expect(tried).toEqual(["complete", "other-complete", "workspace-complete"]);
+  });
+  it("does not try another status after a failure that is not a refusal", async () => {
+    const tried = setup("project-team", () => "failed");
+    expect((await close()).status).toBe(502);
+    expect(tried).toEqual(["complete"]);
   });
 });
 

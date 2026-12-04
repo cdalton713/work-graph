@@ -86,6 +86,19 @@ test("the project bar keeps one row and gives touch controls room", async ({ pag
   await expect(page.getByRole("option", { name: /Planned project/ })).toBeVisible();
 });
 
+test("a close that the server refuses shows the error and keeps the project open", async ({ page }, info) => {
+  test.skip(!info.project.name.startsWith("desktop-"), "The desktop bar shows Close project without the menu.");
+  await screens.project(page);
+  await page.route("**/api/projects/fixture/close", (route) => route.fulfill({
+    status: 502, json: { error: "issues are Done, but the project could not be closed. Retry to finish." },
+  }));
+  page.once("dialog", (dialog) => void dialog.accept());
+  const close = page.locator(".bar").getByRole("button", { name: "Close project" });
+  await close.click();
+  await expect(page.getByRole("alert")).toContainText("“Example project” was not closed: issues are Done, but the project could not be closed.");
+  await expect(close).toBeEnabled();
+});
+
 test("the account bar keeps sign out available on touch screens", async ({ page }, info) => {
   const desktop = info.project.name.startsWith("desktop-");
   await screens.settings(page);

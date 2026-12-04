@@ -167,10 +167,12 @@ test("a tab whose request the server refuses opens the overview before the tab t
   // Grace is in another workspace, so her view has no project at the address of Ada's project.
   const at = (path: string) => adminUrl() + path;
   const other = await adminTabs(page, context);
+  // The other tab can poll as soon as the server commits the view: the test sees its refusal from before that.
+  const refusal = await firstRefusal(other);
   const change = await holdViewChange(page);
 
   // The other tab reads its project again: the server refuses its page state, for Grace's view.
-  expect(await (await firstRefusal(other))()).toMatchObject({ code: "view_changed", viewAs: expect.any(String) });
+  expect(await refusal()).toMatchObject({ code: "view_changed", viewAs: expect.any(String) });
   await expect(banner(other)).toContainText("Viewing as Grace");
   await expect(other).toHaveURL(at("/"));
   await recordNotices(other);

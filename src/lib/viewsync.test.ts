@@ -185,7 +185,10 @@ async function startPage(address: string, viewAs?: string) {
     get search() { return url().search; }, get hash() { return url().hash; },
   });
   vi.stubGlobal("history", { state: null, replaceState: (_state: unknown, _title: string, path: string) => {
-    page.href = new URL(path, page.href).href;
+    // As in a browser: an address of another origin is refused.
+    const next = new URL(path, page.href);
+    if (next.origin !== new URL(page.href).origin) throw new DOMException("Another origin", "SecurityError");
+    page.href = next.href;
   } });
   const refuse = () => { throw new Error("no storage"); };
   vi.stubGlobal("sessionStorage", { getItem: refuse, setItem: refuse });
@@ -217,4 +220,20 @@ it("never changes a load that the view sync did not start", async () => {
   const share = "https://example.com/?workspace=shared%3Am1&project=project";
   expect((await startPage(share)).address).toBe(share);
   expect((await startPage(share, "grace")).address).toBe(share);
+});
+
+it("takes the marker out of an address whose path starts with two slashes", async () => {
+  // The app answers such a path too. Read as a relative address, the path would name another host.
+  const page = await startPage("https://example.com//x?wg-view=self");
+  expect(page.afterStart).toBe("https://example.com//x");
+  expect(page.address).toBe("https://example.com//x");
+  expect((await startPage("https://example.com//x?wg-view=self", "grace")).address).toBe("https://example.com/");
+});
+
+it("starts the page when the address cannot be read", async () => {
+  vi.resetModules();
+  vi.stubGlobal("location", {});
+  const sync = await import("./viewsync");
+  expect(() => sync.takeViewMark()).not.toThrow();
+  expect(() => sync.checkViewAddress()).not.toThrow();
 });

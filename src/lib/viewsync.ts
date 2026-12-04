@@ -71,15 +71,17 @@ function markedAddress() {
 let expected: string | null = null;
 /**
  * Take the marker out of the address at the start of a page, before the app reads it: the address never keeps it.
- * Call once, before anything else reads the address.
+ * Call once, before anything else reads the address. It never stops the start of the page.
  */
 export function takeViewMark() {
-  const query = new URLSearchParams(location.search);
-  expected = query.get(MARK);
-  if (expected === null) return;
-  query.delete(MARK);
-  const rest = query.toString();
-  history.replaceState(history.state, "", location.pathname + (rest ? `?${rest}` : "") + (location.hash ?? ""));
+  try {
+    const url = new URL(location.href);
+    expected = url.searchParams.get(MARK);
+    if (expected === null) return;
+    url.searchParams.delete(MARK);
+    // An absolute address of this origin: a path that starts with two slashes is not read as another host.
+    history.replaceState(history.state, "", url.href);
+  } catch { /* The page starts in any case. A marker that stays in the address changes nothing that the page shows. */ }
 }
 
 /**

@@ -1,5 +1,5 @@
 import type { ELK, ElkExtendedEdge, ElkNode } from "elkjs/lib/elk-api.js";
-import type { GEdge, GNode } from "./graph";
+import { type GEdge, type GNode, isCanceled } from "./graph";
 import type { Milestone } from "./types";
 
 export const NODE_W = 264;
@@ -69,17 +69,36 @@ async function calculate(root: ElkNode) {
 
 const PHASE_PAD = "[top=44,left=24,bottom=24,right=24]";
 const LANE_PAD = "[top=30,left=14,bottom=14,right=14]";
+const NODE_GAP = 28, GRID_COLUMNS = 4;
+
+/**
+ * A block of `count` nodes with `across` nodes in each row: its size, and the place of node `i` in it.
+ * With `byColumn`, `across` nodes go down each column instead.
+ */
+function grid(count: number, across: number, gap: number, byColumn = false) {
+  const lines = Math.ceil(count / across), along = Math.min(count, across);
+  const [columns, rows] = byColumn ? [lines, along] : [along, lines];
+  const at = (i: number): Point => {
+    const [column, row] = byColumn ? [Math.floor(i / across), i % across] : [i % across, Math.floor(i / across)];
+    return { x: column * (NODE_W + gap), y: row * (NODE_H + gap) };
+  };
+  return { width: columns * NODE_W + (columns - 1) * gap, height: rows * NODE_H + (rows - 1) * gap, at };
+}
 
 /**
  * One layered layout for the whole graph. The work flows from top to bottom with no wrap, so each
  * edge points down. (Left to right makes a long chain one thin strip that is too small to read.) ELK routes each edge at right angles around the nodes; the result
  * holds those routes, and the canvas draws them as they are.
  * A phase is a box. A lane with two or more nodes is a box inside its phase.
+ * The nodes of a phase that have no edge wrap into a grid, so a large phase does not become one long
+ * row. A canceled node is out of the flow: it has no edge, and it goes in a grid at the end of its phase.
  */
-export async function layout(nodes: GNode[], edges: GEdge[], milestones: Milestone[]): Promise<Layout> {
+export async function layout(nodes: GNode[], allEdges: GEdge[], milestones: Milestone[]): Promise<Layout> {
+  const off = new Set(nodes.filter(isCanceled).map((n) => n.id));
+  const edges = allEdges.filter((e) => !off.has(e.from) && !off.has(e.to));
   const laneSize = new Map<string, number>();
   const laneId = (n: GNode) => `lane:${n.phaseId}:${n.lane}`;
-  for (const n of nodes) if (n.phaseId && n.lane) laneSize.set(laneId(n), (laneSize.get(laneId(n)) ?? 0) + 1);
+  for (const n of nodes) if (n.phaseId && n.lane && !off.has(n.id)) laneSize.set(laneId(n), (laneSize.get(laneId(n)) ?? 0) + 1);
 
   const phases = new Map<string, ElkNode>(milestones.map((m) => [m.id, { id: `phase:${m.id}`, children: [], layoutOptions: { "elk.padding": PHASE_PAD } }]));
   const lanes = new Map<string, ElkNode>();
@@ -88,7 +107,7 @@ export async function layout(nodes: GNode[], edges: GEdge[], milestones: Milesto
     layoutOptions: {
       "elk.algorithm": "layered", "elk.direction": "DOWN",
       "elk.hierarchyHandling": "INCLUDE_CHILDREN", "elk.edgeRouting": "ORTHOGONAL",
-      "elk.layered.spacing.nodeNodeBetweenLayers": "52", "elk.spacing.nodeNode": "28",
+      "elk.layered.spacing.nodeNodeBetweenLayers": "52", "elk.spacing.nodeNode": `${NODE_GAP}`,
       "elk.spacing.edgeNode": "26", "elk.spacing.edgeEdge": "18",
       "elk.layered.spacing.edgeNodeBetweenLayers": "20", "elk.layered.spacing.edgeEdgeBetweenLayers": "16",
       "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX", "elk.layered.layering.strategy": "LONGEST_PATH_SOURCE", "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES",
@@ -103,11 +122,19 @@ export async function layout(nodes: GNode[], edges: GEdge[], milestones: Milesto
   const linked = new Set(edges.flatMap((e) => [e.from, e.to]));
   const ordered = [...nodes].sort((a, b) => a.issue.sortOrder - b.issue.sortOrder);
   const loose = ordered.filter((n) => !(n.phaseId && phases.has(n.phaseId)) && !linked.has(n.id));
-  for (const n of ordered.filter((n) => !loose.includes(n))) {
+  const placed = new Set(loose);
+  // The grids of each phase, by ELK id: one of live nodes with no edge, one of canceled nodes.
+  const grids = new Map<string, { phase: ElkNode; off: boolean; members: string[] }>();
+  for (const n of ordered.filter((n) => !placed.has(n))) {
     const leaf: ElkNode = { id: n.id, width: NODE_W, height: NODE_H };
     const phase = n.phaseId ? phases.get(n.phaseId) : undefined;
+    const inLane = !!n.lane && laneSize.get(laneId(n))! >= 2;
     if (!phase) root.children!.push(leaf);
-    else if (!n.lane || laneSize.get(laneId(n))! < 2) phase.children!.push(leaf);
+    else if (off.has(n.id) || (!linked.has(n.id) && !inLane)) {
+      const id = `grid:${n.phaseId}${off.has(n.id) ? ":off" : ""}`;
+      if (!grids.has(id)) grids.set(id, { phase, off: off.has(n.id), members: [] });
+      grids.get(id)!.members.push(n.id);
+    } else if (!inLane) phase.children!.push(leaf);
     else {
       if (!lanes.has(laneId(n))) {
         lanes.set(laneId(n), { id: laneId(n), children: [], layoutOptions: { "elk.padding": LANE_PAD } });
@@ -116,6 +143,11 @@ export async function layout(nodes: GNode[], edges: GEdge[], milestones: Milesto
       lanes.get(laneId(n))!.children!.push(leaf);
       boxed.add(n.id);
     }
+  }
+  for (const [id, { phase, off, members }] of grids) {
+    const { width, height } = grid(members.length, GRID_COLUMNS, NODE_GAP);
+    // The canceled nodes take a layer of their own below the rest of the phase.
+    phase.children!.push({ id, width, height, ...(off && { layoutOptions: { "elk.layered.layering.layerConstraint": "LAST_SEPARATE" } }) });
   }
   for (const m of milestones) if (phases.get(m.id)!.children!.length) root.children!.push(phases.get(m.id)!);
 
@@ -130,7 +162,9 @@ export async function layout(nodes: GNode[], edges: GEdge[], milestones: Milesto
     for (const child of node.children ?? []) {
       const here = { x: at.x + (child.x ?? 0), y: at.y + (child.y ?? 0) };
       if (!child.children) {
-        positions.set(child.id, here);
+        const members = grids.get(child.id)?.members ?? [child.id];
+        const { at } = grid(members.length, GRID_COLUMNS, NODE_GAP);
+        members.forEach((id, i) => positions.set(id, { x: here.x + at(i).x, y: here.y + at(i).y }));
         continue;
       }
       origin.set(child.id, here);
@@ -144,13 +178,10 @@ export async function layout(nodes: GNode[], edges: GEdge[], milestones: Milesto
   };
   walk(done, { x: 0, y: 0 });
   if (loose.length) {
-    const PER_COLUMN = 8, GAP = 16, PAD = 20, TOP = 40;
-    const columns = Math.ceil(loose.length / PER_COLUMN), rows = Math.min(loose.length, PER_COLUMN);
-    const width = columns * NODE_W + (columns - 1) * GAP + PAD * 2, height = TOP + rows * NODE_H + (rows - 1) * GAP + PAD;
+    const PAD = 20, TOP = 40, block = grid(loose.length, 8, 16, true);
+    const width = block.width + PAD * 2, height = TOP + block.height + PAD;
     const x = positions.size ? -width - 56 : 0;
-    loose.forEach((n, i) => positions.set(n.id, {
-      x: x + PAD + Math.floor(i / PER_COLUMN) * (NODE_W + GAP), y: TOP + (i % PER_COLUMN) * (NODE_H + GAP),
-    }));
+    loose.forEach((n, i) => positions.set(n.id, { x: x + PAD + block.at(i).x, y: TOP + block.at(i).y }));
     boxes.push({ id: "loose", kind: "phase", label: "No phase, no links", note: "", x, y: 0, width, height });
   }
 
@@ -162,6 +193,21 @@ export async function layout(nodes: GNode[], edges: GEdge[], milestones: Milesto
     if (points.length >= 2) routes.set(edge.id, points.map((p) => ({ x: p.x + base.x, y: p.y + base.y })));
   }
   return { positions, boxes, routes, boxed };
+}
+
+/** The done and total count of each box, for its plate. A canceled node counts in neither. */
+export function boxTally(nodes: GNode[], { positions, boxed }: Layout): Map<string, { done: number; total: number }> {
+  const tally = new Map<string, { done: number; total: number }>();
+  const count = (boxId: string, n: GNode) => {
+    const t = tally.get(boxId) ?? { done: 0, total: 0 };
+    tally.set(boxId, { done: t.done + (n.status === "Done" ? 1 : 0), total: t.total + 1 });
+  };
+  for (const n of nodes) {
+    if (!positions.has(n.id) || isCanceled(n)) continue;
+    if (n.phaseId) count(`phase:${n.phaseId}`, n);
+    if (boxed.has(n.id)) count(`lane:${n.phaseId}:${n.lane}`, n);
+  }
+  return tally;
 }
 
 /** An SVG path through `points` with each corner rounded. */

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { CARD_PREFIX, agentStep, ageText, boardGroups, boardOrder, startNode, buildGraph, cardText, isClaim, moveWarnings, parseCard, parseStatus, projectGroups, reach, reduceEdges, reviewMark, reviewOf, runTime, satisfied, shapeKey, soakLeft, statusName, statusTiming, toggleReviewed, trace, yourMove } from "./graph";
+import { CARD_PREFIX, agentStep, ageText, boardGroups, boardOrder, startNode, buildGraph, cardText, flowEdges, isClaim, moveWarnings, parseCard, parseStatus, projectGroups, reach, reduceEdges, reviewMark, reviewOf, runTime, satisfied, shapeKey, soakLeft, statusName, statusTiming, toggleReviewed, trace, yourMove } from "./graph";
 import type { GraphData, Issue, IssueRef, State } from "./types";
 import { DEFAULT_HUMAN, configureSite, createSite, site } from "./site";
 
@@ -141,6 +141,12 @@ describe("reduceEdges", () => {
   it("keeps both edges of a diamond and every edge of separate lanes", () => {
     const g = buildGraph(data([issue("a"), issue("b"), issue("c"), issue("d")], [["a", "b"], ["a", "c"], ["b", "d"], ["c", "d"]]));
     expect(ids(g)).toEqual(["a>b", "a>c", "b>d", "c>d"]);
+  });
+  it("keeps an edge whose only longer path goes through a canceled node", () => {
+    const g = buildGraph(data([issue("a"), issue("b"), issue("c", { state: state("Canceled", "canceled") })], [["a", "c"], ["c", "b"], ["a", "b"]]));
+    expect(flowEdges(g).map((e) => e.id)).toEqual(["a>b"]);
+    expect(reduceEdges(g, flowEdges(g)).map((e) => e.id)).toEqual(["a>b"]);
+    expect(ids(g)).toEqual(["a>c", "c>b"]);
   });
 });
 
@@ -352,6 +358,11 @@ describe("statusName and shapeKey", () => {
     const after = shapeKey(buildGraph(data([issue("a", { state: DONE }), issue("b")], [["a", "b"]])));
     expect(after).toBe(before);
     expect(shapeKey(buildGraph(data([issue("a"), issue("b")], [])))).not.toBe(before);
+  });
+  it("changes the shape key when a node is canceled, because a canceled node leaves the flow", () => {
+    const before = shapeKey(buildGraph(data([issue("a"), issue("b")], [["a", "b"]])));
+    const after = shapeKey(buildGraph(data([issue("a", { state: state("Canceled", "canceled") }), issue("b")], [["a", "b"]])));
+    expect(after).not.toBe(before);
   });
 });
 

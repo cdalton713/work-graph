@@ -1,7 +1,7 @@
 import { BaseEdge, Controls, type Edge, type EdgeProps, getViewportForBounds, Handle, MiniMap, type Node, type NodeProps, Panel as Corner, Position, ReactFlow, ReactFlowProvider, useReactFlow, useViewportStore } from "@xyflow/react";
 import { type CSSProperties, type MouseEvent, memo, useEffect, useMemo, useRef, useState } from "react";
 import { type GEdge, type GNode, type Graph, reviewMark, runTime, satisfied, soakLeft, startNode, trace } from "../lib/graph";
-import { EDGE_TAP_REACH, type Layout, NODE_H, NODE_W, type Point, arrow, roundedPath, routeAt } from "../lib/layout";
+import { EDGE_TAP_REACH, type Layout, NODE_H, NODE_W, type Point, arrow, boxTally, roundedPath, routeAt } from "../lib/layout";
 import { PHONE_MAX_WIDTH, TABLET_OR_WIDER } from "../lib/screen";
 import { Lamp, Sheet } from "./ui";
 
@@ -181,17 +181,8 @@ function Flow({ graph, marks, now, edges: shown, layout, selectedId, hoverId, st
   const lit = useMemo(() => trace(graph, shown, { edge: pointed?.id, hover: hoverId, selected: selectedId }), [graph, shown, pointed?.id, hoverId, selectedId]);
   const dimmed = useMemo(() => new Set(graph.nodes.filter((n) => (lit?.dim ? !lit.nodes.has(n.id) : statusFilter.size > 0 && !statusFilter.has(n.status))).map((n) => n.id)), [graph, lit, statusFilter]);
 
+  const tally = useMemo(() => boxTally(graph.nodes, layout), [graph, layout]);
   const nodes = useMemo(() => {
-    const tally = new Map<string, { done: number; total: number }>();
-    const count = (boxId: string, n: GNode) => {
-      const t = tally.get(boxId) ?? { done: 0, total: 0 };
-      tally.set(boxId, { done: t.done + (n.status === "Done" ? 1 : 0), total: t.total + 1 });
-    };
-    for (const n of graph.nodes) {
-      if (!layout.positions.has(n.id)) continue;
-      if (n.phaseId) count(`phase:${n.phaseId}`, n);
-      if (layout.boxed.has(n.id)) count(`lane:${n.phaseId}:${n.lane}`, n);
-    }
     const fixed = { selectable: false, draggable: false, focusable: false, className: "box-node" };
     const boxes: BoxNode[] = layout.boxes.map((b) => ({
       ...fixed, id: b.id, type: "box", position: { x: b.x, y: b.y }, data: { kind: b.kind },
@@ -207,7 +198,7 @@ function Flow({ graph, marks, now, edges: shown, layout, selectedId, hoverId, st
       data: { node: n, now, claim: n.card?.key ? marks.get(n.card.key) : undefined, selected: n.id === selectedId, showLane: !layout.boxed.has(n.id), dim: dimmed.has(n.id) },
     }));
     return [...boxes, ...plates, ...stations];
-  }, [graph, marks, now, layout, selectedId, dimmed]);
+  }, [graph, marks, now, layout, tally, selectedId, dimmed]);
 
   // Colour is the state of the blocker. A lit edge is brighter and thicker and keeps that colour.
   const edges = useMemo<RouteEdge[]>(() => shown.filter((e) => layout.routes.has(e.id)).map((e) => {

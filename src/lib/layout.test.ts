@@ -1,29 +1,32 @@
 import { describe, expect, it } from "vitest";
 import { buildGraph, reduceEdges } from "./graph";
-import { EDGE_TAP_REACH, NODE_H, NODE_W, arrow, layout, roundedPath, routeAt } from "./layout";
+import { EDGE_TAP_REACH, NODE_H, NODE_W, arrow, boxTally, layout, roundedPath, routeAt } from "./layout";
 import type { GraphData, Issue, Milestone } from "./types";
 
 const card = (lane: string) => ({ id: "c", body: `**work-graph node card** \`k\`\n\n\`\`\`json\n${JSON.stringify({ wg: 1, lane })}\n\`\`\`` });
-function issue(id: string, milestoneId: string | null, sortOrder: number, lane?: string): Issue {
+const CANCELED = { id: "x", name: "Canceled", type: "canceled" as const, color: "" };
+function issue(id: string, milestoneId: string | null, sortOrder: number, lane?: string, state: Issue["state"] = { id: "s", name: "Todo", type: "unstarted", color: "" }): Issue {
   return {
     id, identifier: id, title: id, description: "", priority: 0, url: "", sortOrder, updatedAt: "", teamId: "t", teamKey: "CD",
-    state: { id: "s", name: "Todo", type: "unstarted", color: "" }, assignee: null, labels: [], milestoneId,
+    state, assignee: null, labels: [], milestoneId,
     blocks: [], blockedBy: [], card: lane ? card(lane) : null, external: false, pullRequests: [],
   };
 }
 const milestones: Milestone[] = [{ id: "p1", name: "Phase 1", sortOrder: 1, description: null }, { id: "p2", name: "Phase 2", sortOrder: 2, description: null }];
 
-// Two lanes in phase 1 that join at a merge point, then a chain in phase 2, and one node with no phase.
-function sample() {
-  const issues = [
-    issue("a1", "p1", 1, "a"), issue("a2", "p1", 2, "a"), issue("b1", "p1", 3, "b"), issue("b2", "p1", 4, "b"),
-    issue("mp", "p1", 5), issue("ship", "p1", 6), issue("x", "p2", 7), issue("y", "p2", 8), issue("free", null, 0),
-  ];
-  const pairs = [["a1", "a2"], ["b1", "b2"], ["a1", "mp"], ["a2", "mp"], ["b1", "mp"], ["b2", "mp"], ["mp", "ship"], ["ship", "x"], ["x", "y"], ["ship", "y"]];
+function graphOf(issues: Issue[], pairs: string[][]) {
   const byId = new Map(issues.map((i) => [i.id, i]));
   for (const [from, to] of pairs) byId.get(from)!.blocks.push({ id: to, identifier: to, title: to, url: "", teamKey: "CD", state: byId.get(to)!.state, inProject: true });
   const data: GraphData = { project: { id: "p", name: "P", url: "" }, milestones, issues, teams: {}, labels: [], viewerId: "", status: null };
   return buildGraph(data);
+}
+
+// Two lanes in phase 1 that join at a merge point, then a chain in phase 2, and one node with no phase.
+function sample() {
+  return graphOf([
+    issue("a1", "p1", 1, "a"), issue("a2", "p1", 2, "a"), issue("b1", "p1", 3, "b"), issue("b2", "p1", 4, "b"),
+    issue("mp", "p1", 5), issue("ship", "p1", 6), issue("x", "p2", 7), issue("y", "p2", 8), issue("free", null, 0),
+  ], [["a1", "a2"], ["b1", "b2"], ["a1", "mp"], ["a2", "mp"], ["b1", "mp"], ["b2", "mp"], ["mp", "ship"], ["ship", "x"], ["x", "y"], ["ship", "y"]]);
 }
 const overlaps = (a: { x: number; y: number }, b: { x: number; y: number }) => Math.abs(a.x - b.x) < NODE_W && Math.abs(a.y - b.y) < NODE_H;
 
@@ -66,6 +69,60 @@ describe("layout", () => {
       expect(last.x).toBeLessThanOrEqual(to.x + NODE_W);
       for (let i = 1; i < route.length; i++) expect(Math.min(Math.abs(route[i].x - route[i - 1].x), Math.abs(route[i].y - route[i - 1].y))).toBeLessThan(0.5);
     }
+  });
+});
+
+// One phase: a chain s1 > s2 > s3 and many nodes with no edge. c1 and c2 are canceled, and c1 still blocks s3.
+function large(loose = 14) {
+  const issues = [
+    issue("s1", "p1", 1), issue("s2", "p1", 2), issue("s3", "p1", 3),
+    issue("c1", "p1", 4, undefined, CANCELED), issue("c2", "p1", 5, undefined, { ...CANCELED, type: "duplicate" }),
+    ...Array.from({ length: loose }, (_, i) => issue(`n${i}`, "p1", 10 + i)),
+  ];
+  return graphOf(issues, [["s1", "s2"], ["s2", "s3"], ["c1", "s3"]]);
+}
+
+describe("layout of a large phase", () => {
+  it("wraps the nodes with no edge into rows that fit the phase box", async () => {
+    const graph = large();
+    const result = await layout(graph.nodes, graph.edges, milestones);
+    const box = result.boxes.find((b) => b.id === "phase:p1")!;
+    const placed = [...result.positions];
+    expect(placed).toHaveLength(graph.nodes.length);
+    for (const [i, [, a]] of placed.entries()) for (const [, b] of placed.slice(i + 1)) expect(overlaps(a, b)).toBe(false);
+    for (const [, p] of placed) {
+      expect(p.x).toBeGreaterThanOrEqual(box.x);
+      expect(p.x + NODE_W).toBeLessThanOrEqual(box.x + box.width);
+      expect(p.y + NODE_H).toBeLessThanOrEqual(box.y + box.height);
+    }
+    const rows = new Set(graph.nodes.filter((n) => n.id.startsWith("n")).map((n) => result.positions.get(n.id)!.y));
+    expect(rows.size).toBeGreaterThan(1);
+    expect(box.width).toBeLessThan(6 * NODE_W);
+  });
+  it("keeps the chain in dependency order", async () => {
+    const graph = large();
+    const result = await layout(graph.nodes, graph.edges, milestones);
+    const y = (id: string) => result.positions.get(id)!.y;
+    expect(y("s1") + NODE_H).toBeLessThanOrEqual(y("s2"));
+    expect(y("s2") + NODE_H).toBeLessThanOrEqual(y("s3"));
+    expect(result.routes.has("s1>s2")).toBe(true);
+    expect(result.routes.has("s2>s3")).toBe(true);
+  });
+  it("puts canceled and duplicate nodes below the live nodes of the phase, with no edge", async () => {
+    const graph = large();
+    const result = await layout(graph.nodes, graph.edges, milestones);
+    const live = graph.nodes.filter((n) => n.status !== "Canceled").map((n) => result.positions.get(n.id)!.y + NODE_H);
+    for (const id of ["c1", "c2"]) expect(result.positions.get(id)!.y).toBeGreaterThanOrEqual(Math.max(...live));
+    expect(result.routes.has("c1>s3")).toBe(false);
+  });
+});
+
+describe("boxTally", () => {
+  it("counts the done nodes of each box and leaves canceled nodes out of the total", async () => {
+    const graph = large(2);
+    graph.nodes.find((n) => n.id === "s1")!.status = "Done";
+    const result = await layout(graph.nodes, graph.edges, milestones);
+    expect(boxTally(graph.nodes, result).get("phase:p1")).toEqual({ done: 1, total: 5 });
   });
 });
 

@@ -177,8 +177,8 @@ export function createShares(sql: Sql, crypto: CredentialCrypto, notify: (tenant
     },
 
     /**
-     * The invitation of a live link. `joined`: the account already owns the project or is a member, with the address
-     * of the project on its page (`membership` null for the owner).
+     * The invitation of a live link. `joined`: the account already owns the project or is a member with the role of
+     * the link or a higher one, with the address of the project on its page (`membership` null for the owner).
      */
     async preview(token: string, account: string) {
       const [row] = await sql.query<{
@@ -197,7 +197,8 @@ export function createShares(sql: Sql, crypto: CredentialCrypto, notify: (tenant
       const preview = { project: row.project, owner: row.owner, role: roleFor(row.kind) };
       const place = { connection: row.connection, projectId: row.projectId };
       if (row.isOwner) return { ...preview, joined: { ...place, role: "owner" as const, membership: null } };
-      if (row.membership && row.memberRole) {
+      // A viewer who opens a collaborator link gets the invitation: the join changes their role to collaborator.
+      if (row.membership && row.memberRole && (row.memberRole === "collaborator" || row.memberRole === roleFor(row.kind))) {
         return { ...preview, joined: { ...place, role: row.memberRole, membership: row.membership } };
       }
       return { ...preview, joined: null };

@@ -208,7 +208,13 @@ databaseSuites((open) => {
       expect((await member.request(share)).status).toBe(404);
       expect((await member.request(share + "/view/rotate", "POST")).status).toBe(404);
       expect((await member.request(share + "/collab", "DELETE")).status).toBe(404);
-      expect(await (await join(collab)).json()).toMatchObject({ role: "collaborator" });
+      // A viewer who opens a collaborator link gets the invitation, and the join changes the role to collaborator.
+      expect(await (await joinAs(again, collab)).json()).toEqual({ project: "Example", owner: "Ada", role: "collaborator" });
+      expect(await (await join(collab)).json()).toMatchObject({ role: "collaborator", workspace: shared.id, projectId: "project" });
+      // A collaborator opens either link as a member: a view link does not lower the role.
+      const collaborator = { role: "collaborator", workspace: shared.id, projectId: "project" };
+      expect(await (await joinAs(again, collab)).json()).toMatchObject({ member: collaborator });
+      expect(await (await joinAs(again, view)).json()).toMatchObject({ role: "viewer", member: collaborator });
       const comments = "/api/issues/inside/comments";
       calls.length = 0;
       expect((await member.request(comments, "GET", undefined, headers)).status).toBe(200);

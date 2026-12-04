@@ -140,3 +140,47 @@ test("the join opens the project, and a member opens it again without a second j
   await expect(page).toHaveURL(serviceUrl() + "/?workspace=shared%3Am1&project=atlas");
   expect(confirms).toEqual([true]);
 });
+
+test("an invitee without a team opens the shared project after the join, and sets up a team later", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop-1440x900");
+  const invitation = "/join/" + "d".repeat(43);
+  const shared = { id: "shared:m2", name: "Atlas", owner: "Bea", role: "collaborator", projectId: "atlas" };
+  await page.route("**/api/account", async (route) => {
+    const response = await route.fetch();
+    const account = await response.json();
+    await route.fulfill({ response, json: { ...account, onboarding: {
+      name: true, workspaces: true, teams: false, token: false, connected: false, skipped: false,
+    } } });
+  });
+  await page.route("**/api/join", (route) => route.fulfill({ json: route.request().postDataJSON().confirm === true
+    ? { project: "Atlas", role: "collaborator", workspace: shared.id, projectId: "atlas" }
+    : { project: "Atlas", owner: "Bea", role: "collaborator" } }));
+  await page.goto(serviceUrl() + "/auth/login?as=ada&next=" + encodeURIComponent(invitation));
+  await page.getByRole("button", { name: "Join" }).click();
+
+  // The shared project needs no team of the invitee's own: the page opens it in place of the setup guide.
+  await expect(page).toHaveURL(serviceUrl() + "/?workspace=shared%3Am2&project=atlas");
+  await expect(page.getByRole("navigation", { name: "Setup steps" })).toHaveCount(0);
+  await expect(page.locator(".bar").first()).toBeVisible();
+  // The overview needs the invitee's own team, so the setup guide shows there.
+  await page.goto(serviceUrl() + "/");
+  await expect(page.getByRole("navigation", { name: "Setup steps" })).toBeVisible();
+});
+
+test("the owner opens a shared project after its workspace changed to another team", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop-1440x900");
+  // The list of the workspace has only the projects of its team: the shared project left the list with the team change.
+  for (const path of ["**/api/projects", "**/api/overview*"]) {
+    await page.route(path, async (route) => {
+      const response = await route.fetch();
+      const list = await response.json();
+      await route.fulfill({ response, json: { ...list, projects: list.projects.filter(({ id }: { id: string }) => id !== "project") } });
+    });
+  }
+  await page.goto(`${serviceUrl()}/auth/login?as=ada&next=${encodeURIComponent("/?workspace=example&project=project")}`);
+  await expect(page.locator(".service-app .bar").getByRole("button", { name: /Example project/ })).toBeVisible();
+  await expect(page.getByText(/No project/)).toHaveCount(0);
+  // A project that the server does not find is still missing.
+  await page.goto(serviceUrl() + "/?workspace=example&project=gone");
+  await expect(page.getByText('No project "gone"', { exact: false }).first()).toBeVisible();
+});

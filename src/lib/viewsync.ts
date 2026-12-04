@@ -55,6 +55,26 @@ export function refusedView({ viewAs }: { viewAs?: string | null }) {
   else load("same");
 }
 
+const SHOWN = "wg-view-shown";
+/**
+ * Keep the address of a page only for the view that showed it. Each load of a tab notes its view, and a load that gets
+ * another view than the last load of the tab opens the overview in place of the address: the project of the old view
+ * may not be one of the new view. Called with the config of each load, before the page renders. This check does not
+ * depend on the order of a refusal, a reload, the config, and the notice of the tab that changed the view: a reload at
+ * the old address that gets the new view still opens the overview. The join screen (`keep`) notes the view and keeps
+ * its address, which `reloadAt` starts again.
+ */
+export function checkViewAddress({ keep = false } = {}) {
+  const shown = site.viewAs?.account ?? "";
+  let before: string | null = null;
+  try {
+    before = sessionStorage.getItem(SHOWN);
+    sessionStorage.setItem(SHOWN, shown);
+  } catch { /* No session storage: the notice and the refusals of requests still open the overview. */ }
+  if (keep || before === null || before === shown) return;
+  if (location.pathname !== "/" || location.search || location.hash) history.replaceState(null, "", "/");
+}
+
 /** Tell the other tabs that the view is now `state`. */
 export function announceView(state: string) {
   try {

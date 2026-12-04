@@ -974,7 +974,9 @@ admin's signed-in session, so it changes in all open tabs. Each tab then opens t
 its address belongs to the account that it showed before. Sign-out ends it. A start, a change, or a return applies
 only when the page that asks shows the current view; of two tabs that act at once, one opens the overview. A tab
 whose request names an earlier view also opens the overview, even when the notice of the tab that changed it is late.
-A new sign-in of the same account in another tab does not change the view, so the other tabs keep their address. Only an admin
+A new sign-in of the same account in another tab does not change the view, so the other tabs keep their address.
+Each load of a tab also compares its view with the view of the tab's last load. If the view changed, the tab opens
+the overview, whatever the order of the reload and the change in another tab. Only an admin
 can list, start, change, or return from a view; sign-out ends the view of its own session without that check.
 
 The signed-in admin stays the account of each request. The view is a grant in the database for that session. On each

@@ -97,6 +97,14 @@ async function adminTabs(page: Page, context: BrowserContext) {
   await expect(openedProject(other)).toBeVisible();
   return other;
 }
+/**
+ * The same account signs in again: a new session for each tab of the browser. It goes past the pages, so that no page
+ * of the old session can cut it short with a load of its own.
+ */
+async function signInAgain(context: BrowserContext) {
+  const response = await context.request.get(adminUrl() + "/auth/login?as=ada", { maxRedirects: 0 });
+  expect(response.status()).toBe(302);
+}
 /** The body of the first refusal of an old page state in the page. The page leaves at the refusal: the route keeps it. */
 async function firstRefusal(page: Page): Promise<() => Promise<unknown>> {
   let refused!: (body: unknown) => void;
@@ -114,54 +122,111 @@ async function firstRefusal(page: Page): Promise<() => Promise<unknown>> {
   };
 }
 
+/**
+ * Pick Grace in the page, and hold the answer of the server: the server starts the view, and the page sends no notice
+ * until `answer`. The hold starts after the picker has its accounts. The other requests of the page wait until
+ * `releasePolls`, so a poll of its own cannot take it to the overview before its answer sends the notice.
+ */
+async function holdViewChange(page: Page) {
+  const at = (path: string) => adminUrl() + path;
+  await page.getByRole("button", { name: "View as" }).click();
+  await expect(page.getByRole("option", { name: "Grace" })).toBeVisible();
+  let committed!: () => void;
+  const started = new Promise<void>((resolve) => { committed = resolve; });
+  let answer!: () => void;
+  const answered = new Promise<void>((resolve) => { answer = resolve; });
+  let releasePolls!: () => void;
+  const polls = new Promise<void>((resolve) => { releasePolls = resolve; });
+  let fulfilled = false;
+  let delivered!: () => void;
+  let failed!: (error: unknown) => void;
+  const done = new Promise<void>((resolve, reject) => { delivered = resolve; failed = reject; });
+  await page.route(at("/api/**"), async (route) => {
+    if (route.request().url() !== at("/api/admin/view-as") || route.request().method() !== "POST") {
+      await polls;
+      return route.fallback().catch(() => undefined);
+    }
+    const response = await route.fetch();
+    committed();
+    await answered;
+    await route.fulfill({ response }).then(() => { fulfilled = true; delivered(); }, failed);
+  });
+  await page.getByRole("option", { name: "Grace" }).click();
+  await started;
+  return { answer: async () => { answer(); await done; }, releasePolls, fulfilled: () => fulfilled };
+}
+/** Note each notice of a view change that the page gets. */
+const recordNotices = (page: Page) => page.evaluate(() => {
+  const notices: unknown[] = (window as unknown as { notices: unknown[] }).notices = [];
+  new BroadcastChannel("wg-view-as").onmessage = (event) => notices.push(event.data);
+});
+const notices = (page: Page) => page.evaluate(() => (window as unknown as { notices: unknown[] }).notices.length);
+
 test("a tab whose request the server refuses opens the overview before the tab that changed the view answers", async ({ page, context }, info) => {
   test.skip(info.project.name !== "desktop-1440x900");
   // Grace is in another workspace, so her view has no project at the address of Ada's project.
   const at = (path: string) => adminUrl() + path;
   const other = await adminTabs(page, context);
-
-  // The server starts the view, but its answer to the first tab waits: that tab sends no notice yet. Its other
-  // requests wait too, so a poll of its own cannot take it to the overview before the answer.
-  let committed!: () => void;
-  const started = new Promise<void>((resolve) => { committed = resolve; });
-  let answer!: () => void;
-  const answered = new Promise<void>((resolve) => { answer = resolve; });
-  let fulfilled = false;
-  let delivered!: Promise<void>;
-  const held = new Promise<void>((resolve) => { delivered = new Promise((done, fail) => {
-    void page.route(at("/api/**"), async (route) => {
-      if (route.request().url() !== at("/api/admin/view-as") || route.request().method() !== "POST") {
-        await answered;
-        return route.fallback().catch(() => undefined);
-      }
-      const response = await route.fetch();
-      committed();
-      await answered;
-      await route.fulfill({ response }).then(() => { fulfilled = true; done(); }, fail);
-    }).then(resolve);
-  }); });
-  await held;
-  await pick(page, "View as", "Grace");
-  await started;
+  const change = await holdViewChange(page);
 
   // The other tab reads its project again: the server refuses its page state, for Grace's view.
   expect(await (await firstRefusal(other))()).toMatchObject({ code: "view_changed", viewAs: expect.any(String) });
   await expect(banner(other)).toContainText("Viewing as Grace");
   await expect(other).toHaveURL(at("/"));
-  await other.evaluate(() => {
-    const notices: unknown[] = (window as unknown as { notices: unknown[] }).notices = [];
-    new BroadcastChannel("wg-view-as").onmessage = (event) => notices.push(event.data);
-  });
+  await recordNotices(other);
   // The first tab has not had its answer: it is still on the project, and has sent no notice.
-  expect(fulfilled).toBe(false);
+  expect(change.fulfilled()).toBe(false);
   await expect(page).toHaveURL(at(projectAddress));
 
   // The notice comes now, and names the view that the other tab already shows: it stays on the overview.
-  answer();
-  await delivered;
+  await change.answer();
+  await expect.poll(() => notices(other)).toBe(1);
+  change.releasePolls();
   await expect(banner(page)).toContainText("Viewing as Grace");
   await expect(page).toHaveURL(at("/"));
-  await expect.poll(() => other.evaluate(() => (window as unknown as { notices: unknown[] }).notices.length)).toBe(1);
+  await expect(other).toHaveURL(at("/"));
+  await expect(other.getByText(/No project "/)).toHaveCount(0);
+});
+
+test("a tab that loads again for a new sign-in opens the overview when the load gets another view", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop-1440x900");
+  const at = (path: string) => adminUrl() + path;
+  const other = await adminTabs(page, context);
+  const refusal = await firstRefusal(other);
+  // The config of the other tab's next load waits until the first tab has started the view.
+  let asked!: () => void;
+  const configAsked = new Promise<void>((resolve) => { asked = resolve; });
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  await other.route(at("/api/config"), async (route) => {
+    asked();
+    await released;
+    await route.fallback().catch(() => undefined);
+  });
+
+  // A new sign-in of the same account: the refusal of the other tab is for the view that it shows, so it loads again
+  // at its project.
+  const firstTabRefusal = await firstRefusal(page);
+  await signInAgain(context);
+  expect(await refusal()).toMatchObject({ code: "view_changed", viewAs: null });
+  await configAsked;
+  // The first tab loads again in the new session too, and keeps its project.
+  const loaded = page.waitForEvent("load");
+  expect(await firstTabRefusal()).toMatchObject({ code: "view_changed", viewAs: null });
+  await loaded;
+  await expect(openedProject(page)).toBeVisible();
+
+  // Before that load gets its config, the first tab starts Grace's view, and its notice waits.
+  const change = await holdViewChange(page);
+  release();
+  await expect(banner(other)).toContainText("Viewing as Grace");
+  await expect(other).toHaveURL(at("/"));
+  await recordNotices(other);
+
+  await change.answer();
+  await expect.poll(() => notices(other)).toBe(1);
+  change.releasePolls();
+  await expect(page).toHaveURL(at("/"));
   await expect(other).toHaveURL(at("/"));
   await expect(other.getByText(/No project "/)).toHaveCount(0);
 });
@@ -172,8 +237,7 @@ test("a tab keeps its project when the same account signs in again in another ta
   const refusal = await firstRefusal(other);
   const reloaded = other.waitForEvent("load");
   // A new sign-in replaces the session of both tabs. Nobody changed the view.
-  await page.goto(adminUrl() + `/auth/login?as=ada&next=${encodeURIComponent(projectAddress)}`);
-  await expect(openedProject(page)).toBeVisible();
+  await signInAgain(context);
 
   expect(await refusal()).toMatchObject({ code: "view_changed", viewAs: null });
   await reloaded;

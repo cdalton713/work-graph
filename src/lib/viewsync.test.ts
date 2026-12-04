@@ -164,3 +164,49 @@ it("starts the join again at its invitation when the view changes during the pre
   expect(replace).toHaveBeenCalledWith("/join/invitation");
   expect(reload).not.toHaveBeenCalled();
 });
+
+/** The loads of one tab: each a fresh page with the view `viewAs` (undefined: the account itself) at `address`. */
+function tabLoads() {
+  const stored = new Map<string, string>();
+  const replaced: string[] = [];
+  return {
+    replaced,
+    async load(address: string, viewAs?: string) {
+      vi.resetModules();
+      const url = new URL(address, "https://example.com");
+      vi.stubGlobal("location", { pathname: url.pathname, search: url.search, hash: url.hash });
+      vi.stubGlobal("sessionStorage", { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => stored.set(key, value) });
+      vi.stubGlobal("history", { replaceState: (_state: unknown, _title: string, path: string) => replaced.push(path) });
+      const sync = await import("./viewsync");
+      const { site: fresh } = await import("./site");
+      fresh.viewAs = viewAs ? { account: viewAs, name: viewAs, email: `${viewAs}@example.com` } : undefined;
+      return sync;
+    },
+  };
+}
+
+it("opens the overview at a load that gets another view than the last load of the tab", async () => {
+  // A refusal for the view that the page shows (a new sign-in) reloads the tab at its project. Before its config
+  // comes, another tab starts a view: the reload gets that view, and its notice comes later or never.
+  const tab = tabLoads();
+  (await tab.load("/?workspace=example&project=project")).checkViewAddress();
+  expect(tab.replaced).toEqual([]);
+  (await tab.load("/?workspace=example&project=project", "grace")).checkViewAddress();
+  expect(tab.replaced).toEqual(["/"]);
+  // The next load has the same view: the address stays.
+  (await tab.load("/?workspace=extra&project=other", "grace")).checkViewAddress();
+  expect(tab.replaced).toEqual(["/"]);
+  // Return to the account itself: the project of Grace's view is not one of the admin's.
+  (await tab.load("/?workspace=extra&project=other")).checkViewAddress();
+  expect(tab.replaced).toEqual(["/", "/"]);
+});
+
+it("keeps the address at the first load of a tab, and on the join screen", async () => {
+  const tab = tabLoads();
+  (await tab.load("/?workspace=example&project=project", "grace")).checkViewAddress();
+  (await tab.load("/?join")).checkViewAddress({ keep: true });
+  expect(tab.replaced).toEqual([]);
+  // The join screen noted the view that it got.
+  (await tab.load("/?workspace=example&project=project")).checkViewAddress();
+  expect(tab.replaced).toEqual([]);
+});

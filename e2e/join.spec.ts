@@ -90,8 +90,6 @@ test("Return to yourself on the join screen keeps the invitation and waits for a
     return route.fulfill({ json: { project: "Atlas", owner: "Bea", role: "collaborator" } });
   });
 
-  // No BroadcastChannel: the tab's own view notice cannot reload it, so only the banner's navigation counts.
-  await page.addInitScript(() => { Reflect.deleteProperty(window, "BroadcastChannel"); });
   // An admin in a view opens an invitation: the view is read-only, so the page asks them to return.
   await page.goto(serviceUrl() + invitation);
   await expect(page.getByText(/View as is read-only/)).toBeVisible();

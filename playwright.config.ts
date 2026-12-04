@@ -25,5 +25,9 @@ export default defineConfig({
     { command: "node server/testing/service-dev.ts --port 0",
       wait: { stdout: /Service preview at (?<wg_e2e_service_url>http:\/\/127\.0\.0\.1:\d+)\// },
       gracefulShutdown: { signal: "SIGTERM", timeout: 5000 } },
+    // A second service preview, where Ada is an admin: its views do not change the pages of the other tests.
+    { command: "node server/testing/service-dev.ts --port 0 --admin",
+      wait: { stdout: /Service preview at (?<wg_e2e_admin_url>http:\/\/127\.0\.0\.1:\d+)\// },
+      gracefulShutdown: { signal: "SIGTERM", timeout: 5000 } },
   ],
 });

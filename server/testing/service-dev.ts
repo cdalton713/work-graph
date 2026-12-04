@@ -20,7 +20,9 @@ if (productionSetting) {
   process.exit(1);
 }
 
-const { values } = parseArgs({ options: { port: { type: "string", default: "4748" }, "refuse-access": { type: "boolean" } } });
+const { values } = parseArgs({ options: {
+  port: { type: "string", default: "4748" }, "refuse-access": { type: "boolean" }, admin: { type: "boolean" },
+} });
 const port = Number(values.port);
 const host = "example.com";
 const origin = `https://${host}`;
@@ -30,9 +32,17 @@ const extraKey = "lin_api_example00000000000000000000";
 const sql = await pgliteSql();
 await migrate(sql);
 const tenants = dbTenants(sql, credentialCrypto({ WG_DATA_KEY: randomBytes(32).toString("base64") }), { linearAuth: auth });
+// With `--admin`, Ada is an admin and both workspaces have usage data: she can view Pat and Grace (README "View as
+// another account"). The usage data goes nowhere: no request can leave the preview. The settings are complete and
+// come from no shell: an inherited `DD_SITE` that is not valid, for example, would turn usage data off and hide Grace.
+const adminEnv = {
+  ADMINS: "ada@example.com", DD_API_KEY: "preview", DD_SITE: "datadoghq.com",
+  WG_SESSION_SECRET: auth.secret, WG_TELEMETRY_WORKSPACES: "example,extra",
+};
 const app = createApp({ port, tailnet: null, hosted: { host } }, {
   team: "", dist: fileURLToPath(new URL("../../dist/", import.meta.url)),
   stateDir: undefined, linearAuth: auth, tenants, watchMs: 0, readOnly: false, workspaces: [],
+  ...(values.admin && { telemetryEnv: adminEnv }),
 });
 const workspace = { id: "home", name: "Example", urlKey: "example" };
 const extra = { id: "extra", name: "Extra", urlKey: "extra" };
@@ -290,7 +300,10 @@ const server = serve({ port, hostname: "127.0.0.1", async fetch(request) {
   return response;
 } }, ({ port }) => console.log(`Service preview at http://127.0.0.1:${port}/`));
 
-server.on("upgrade", (request) => {
+server.on("upgrade", (request, socket) => {
+  // A page that leaves resets its socket. Before the link takes the socket (or when it refuses the upgrade), nothing
+  // else handles that error, and it would stop the preview.
+  socket.on("error", () => socket.destroy());
   const address = server.address();
   if (!address || typeof address === "string") return;
   const localHost = `127.0.0.1:${address.port}`;

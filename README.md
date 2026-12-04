@@ -970,9 +970,15 @@ what a change shows them.
 
 An admin sees **View as** in the page header. It lists the accounts by workspace. When the admin selects an account,
 a banner above each page shows whom they view, and **Return to yourself** ends the view. The view belongs to the
-admin's signed-in session, so it changes in all open tabs. Sign-out ends it. A start, a change, or a return applies
-only when the page that asks shows the current view; of two tabs that act at once, one loads again. Only an admin
-can list, start, change, or return from a view; sign-out ends the view of its own session without that check.
+admin's signed-in session, so it changes in all open tabs. Each tab then opens the overview, because the project in
+its address belongs to the account that it showed before. Sign-out ends it. A start, a change, or a return applies
+only when the page that asks shows the current view; of two tabs that act at once, one opens the overview. A tab
+whose request names an earlier view also opens the overview, even when the notice of the tab that changed it is late.
+A new sign-in of the same account in another tab does not change the view, so the other tabs load again at their
+address. That load names the view that it expects. If it gets another view, because another tab changed the view before the
+load got its config, it opens the overview. A load that you start, such as a link or a share link, keeps its address.
+Only an admin can list, start, change, or return from a view; sign-out ends the view of its own session without that
+check.
 
 The signed-in admin stays the account of each request. The view is a grant in the database for that session. On each
 request, the server checks that the session is active, that the admin's account exists, that its current email is in

@@ -319,8 +319,14 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   // sign-out) act on the signed-in session.
   const pageState = linearAuth ? pageStates(linearAuth.secret) : null;
   const stateOf = (session: Session, view: Pick<View, "grant"> | null) => pageState!.make(session.id, view?.grant.id ?? SELF_VIEW);
-  const staleState = (c: Context, error = "This page shows another view. Load it again.") =>
-    c.json({ error, code: "view_changed" }, 409);
+  /**
+   * The refusal of a page state that is out of date. It names the account that the session views now (`viewAs`, null
+   * for the account itself): the page opens the overview only when that view is not its own. A new sign-in of the same
+   * account also changes the page state, but not the view, and that page keeps its address.
+   */
+  const staleState = (c: Context, view: Pick<View, "target"> | null,
+    error = "This page shows another view. Load it again.") =>
+    c.json({ error, code: "view_changed", viewAs: view?.target.account ?? null }, 409);
   if (pageState) app.use("/api/*", async (c, next) => {
     const sent = c.req.header(VIEW_STATE_HEADER);
     // The sign-in mode, chosen once before a route reads the session or a token: an Authorization header selects the
@@ -339,7 +345,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (sent === undefined && read) return next();
     const view = await viewOf(c, session);
     if (!pageState.matches(sent, session.id, view?.grant.id ?? SELF_VIEW)) {
-      return staleState(c, sent === undefined ? "This page has no page state. Load it again." : undefined);
+      return staleState(c, view, sent === undefined ? "This page has no page state. Load it again." : undefined);
     }
     if (view && !read) return c.json({ error: "View as is read-only. Return to your own account to make changes." }, 403);
     return next();
@@ -390,7 +396,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       // A new grant revokes the session's earlier one.
       const grant = await changeView(c, admin.accounts, admin.session,
         { admin: admin.account, target: found.target.account, expiresAt: new Date(admin.session.expiresAt) });
-      if (!grant || grant === "changed") return staleState(c);
+      if (!grant || grant === "changed") return staleState(c, await admin.views.live(admin.session));
       return c.json(viewAnswer(admin.session, { grant, target: found.target }));
     });
     // Return has the admin check of list and start. Sign-out ends the grant of its own session without it.
@@ -398,7 +404,9 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       c.header("Cache-Control", "no-store");
       const admin = await viewAdmin(c);
       if ("refused" in admin) return admin.refused;
-      if (await changeView(c, admin.accounts, admin.session, null) === "changed") return staleState(c);
+      if (await changeView(c, admin.accounts, admin.session, null) === "changed") {
+        return staleState(c, await admin.views.live(admin.session));
+      }
       return c.json(viewAnswer(admin.session, null));
     });
   }

@@ -79,6 +79,10 @@ export function projectFromQuery(directory: ProjectList | null, query: URLSearch
   return { project, missing };
 }
 
+/** The address names a project that another account shared with this one (`workspace=shared:<membership>`). */
+export const opensSharedProject = (query: URLSearchParams) =>
+  !!query.get("project") && !!query.get("workspace")?.startsWith("shared:");
+
 export function ServiceApp({ createProjects }: { createProjects?: boolean } = {}) {
   useNoticeStartup();
   const installed = isStandalone();
@@ -107,7 +111,9 @@ export function ServiceApp({ createProjects }: { createProjects?: boolean } = {}
   // Each workspace needs its own team first: without one, work-graph has no team to load projects from.
   // The account of a view has no settings (ViewAccount).
   const full = account && !("view" in account) ? account : null;
-  const showGuide = !!full && !site.viewAs && (page === "setup" || (page !== "settings" && !full.onboarding.teams) || (!full.onboarding.skipped && (guide || !!firstStep(full.onboarding))));
+  // A shared project needs no team of the member's own: a join link opens it before the setup guide.
+  const showGuide = !!full && !site.viewAs && (page === "setup" || !opensSharedProject(query) &&
+    ((page !== "settings" && !full.onboarding.teams) || (!full.onboarding.skipped && (guide || !!firstStep(full.onboarding)))));
   useEffect(() => {
     if (full && !site.viewAs && firstStep(full.onboarding)) setGuide(true);
   }, [full]);
@@ -208,26 +214,27 @@ export function App({ createProjects, openSettings, overviewWorkspace = site.def
   const starter = useMemo(() => keyForSetup && selectedProjectId ? readStarter(keyForSetup, selectedWorkspace, selectedProjectId) : null,
     [keyForSetup, selectedProjectId, selectedWorkspace, newProject]);
 
-  // A saved handoff can locate a new project before the directory catches up.
-  // Only the server can confirm that an unlisted project still exists for this owner.
-  const [confirmed, setConfirmed] = useState<DirectoryProject | null>(null);
+  // A saved handoff can locate a new project before the directory catches up. The list of an owned workspace also has
+  // only the projects of its team: a project of the owner's in another team (the team changed after a share link
+  // was made) opens by its id. Only the server can confirm that an unlisted project still exists for this owner.
+  const unlistedId = !selection.project && ownedWorkspace ? starter?.project.id ?? (selection.missing ? query.get("project") : null) : null;
+  const unlisted = unlistedId ? `${selectedWorkspace}\n${unlistedId}` : null;
+  const ownedName = ownedWorkspace?.name;
+  const [confirmed, setConfirmed] = useState<{ key: string; project: DirectoryProject | null } | null>(null);
   useEffect(() => {
-    if (!starter || selection.project || !ownedWorkspace) {
-      setConfirmed(null);
-      return;
-    }
+    if (!unlisted || !unlistedId || ownedName === undefined) return;
     let live = true;
-    api.graph(starter.project.id, undefined, starter.workspace).then(graph => {
-      if (!live) return;
-      const matches = graph && !graph.stale && graph.workspace === starter.workspace && graph.project.id === starter.project.id;
-      setConfirmed(matches ? { ...graph.project, workspace: starter.workspace, workspaceName: ownedWorkspace.name,
-        status: "", statusType: "planned" } : null);
-    }).catch(() => { if (live) setConfirmed(null); });
+    const settle = (project: DirectoryProject | null) => { if (live) setConfirmed({ key: unlisted, project }); };
+    api.graph(unlistedId, undefined, selectedWorkspace).then(graph => {
+      const matches = graph && !graph.stale && graph.workspace === selectedWorkspace && graph.project.id === unlistedId;
+      settle(matches ? { ...graph.project, workspace: selectedWorkspace, workspaceName: ownedName,
+        status: "", statusType: starter ? "planned" : "" } : null);
+    }).catch(() => settle(null));
     return () => { live = false; };
-  }, [starter, selection.project, ownedWorkspace]);
-  const project = selection.project ?? (starter && confirmed?.workspace === starter.workspace &&
-    confirmed.id === starter.project.id ? confirmed : null);
-  const missing = project ? null : selection.missing;
+  }, [unlisted, unlistedId, selectedWorkspace, ownedName, starter]);
+  const project = selection.project ?? (unlisted && confirmed?.key === unlisted ? confirmed.project : null);
+  // The page says that a project is missing only after the server's answer.
+  const missing = project || (unlisted && confirmed?.key !== unlisted) ? null : selection.missing;
 
   const viewingProject = !!query.get("project");
 

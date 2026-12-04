@@ -114,6 +114,25 @@ it("waits for service migrations and starts without the config installation", as
     const account = await app.request("/api/account", { headers: { ...headers, cookie: cookie.split(";")[0] } });
     expect(account.status).toBe(200);
     expect(await account.json()).toMatchObject({ human: "Ada", connections: [{ workspace_id: "work", kind: "oauth" }] });
+    // A member of a shared project sees it on the Vercel page too: the function's directory gives the shared workspaces.
+    const member = await directory.signIn({
+      linearUserId: "grace", linearOrgId: "work", name: "Grace", email: "grace@example.com",
+    }, {
+      workspaceId: "work", linearOrgId: "work", name: "Work", team: "WG", teamLabels: false,
+      credential: { kind: "oauth", key: "grace-access", refreshToken: "grace-refresh", expiresAt: new Date(Date.now() + 3600_000) },
+    });
+    const owned = (await directory.accounts.readTenant(accountId))!;
+    const { created } = (await directory.accounts.shares.make([accountId, owned.connections[0].id, "project"], "Example"))!;
+    await directory.accounts.shares.join(member, created.view!);
+    const memberValue = Buffer.from(JSON.stringify({
+      accountId: member, id: randomUUID(), email: "grace@example.com", exp: Math.floor(Date.now() / 1000) + 600,
+    })).toString("base64url");
+    const memberCookie = await serializeSigned("__Host-wg_session", memberValue, env.WG_SESSION_SECRET, { secure: true, path: "/" });
+    const status = await app.request("/api/status", { headers: { ...headers, cookie: memberCookie.split(";")[0] } });
+    expect(status.status).toBe(200);
+    expect((await status.json()).workspaces).toContainEqual(expect.objectContaining({
+      id: expect.stringMatching(/^shared:/), name: "Example", owner: "Ada", role: "viewer", projectId: "project",
+    }));
     expect(open).toHaveBeenCalledTimes(1);
   } finally {
     if ("link" in app) app.link.stop();

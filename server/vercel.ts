@@ -130,6 +130,7 @@ function createVercelService(env: NodeJS.ProcessEnv) {
     byId: async (id) => (await directory()).byId(id),
     signIn: async (...args) => (await directory()).signIn(...args),
     accountStore: async () => (await directory()).accountStore(),
+    sharedWorkspaces: async (account) => (await directory()).sharedWorkspaces(account),
     onChange(listener) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };

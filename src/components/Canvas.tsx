@@ -106,7 +106,7 @@ function BoxView({ data }: NodeProps<BoxNode>) {
 function PlateView({ data }: NodeProps<PlateNode>) {
   return (
     <div className={`plate plate-${data.kind}${data.total > 0 && data.done === data.total ? " is-complete" : ""}`}>
-      <span className="plate-label">{data.label}</span>
+      <span className="plate-label" title={data.label}>{data.label}</span>
       {data.total > 0 && <span className="plate-count">{data.done}/{data.total}</span>}
       {data.note && <span className="plate-note">{data.note}</span>}
     </div>

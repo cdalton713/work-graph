@@ -119,9 +119,12 @@ export interface Graph {
   blockers: Map<string, string[]>; dependents: Map<string, string[]>;
 }
 
-export const isClosed = (n: GNode) => n.status === "Done" || n.status === "Canceled";
-/** A canceled or duplicate node is out of the flow: the canvas draws no edge of it, and a phase does not count it. */
-export const isCanceled = (n: GNode) => n.status === "Canceled";
+/**
+ * A canceled or duplicate node is out of the flow: the canvas draws no edge of it, and a phase does not
+ * count it. This reads the Linear state type, because a wait label can give the node another status name.
+ */
+export const isCanceled = (n: GNode) => n.issue.state.type === "canceled" || n.issue.state.type === "duplicate";
+export const isClosed = (n: GNode) => n.status === "Done" || isCanceled(n);
 
 /** `from` blocks `to`: the edge points the way the work flows. */
 export function buildGraph(data: GraphData, opts: { openOnly?: boolean; include?: (node: GNode) => boolean; site?: Site } = {}): Graph {
@@ -187,7 +190,13 @@ export function trace(graph: Graph, edges: GEdge[], at: { edge?: string | null; 
   const edge = at.edge ? edges.find((e) => e.id === at.edge) : undefined;
   if (edge) return { nodes: new Set([edge.from, edge.to]), edges: new Set([edge.id]), dim: true };
   if (at.hover && graph.byId.has(at.hover)) {
-    const up = reach(at.hover, graph.blockers).add(at.hover), down = reach(at.hover, graph.dependents).add(at.hover);
+    // Only the edges on the canvas: an edge that the canvas leaves out (one of a canceled node) lights nothing.
+    const blockers = new Map<string, string[]>(), dependents = new Map<string, string[]>();
+    for (const e of edges) {
+      blockers.set(e.to, [...(blockers.get(e.to) ?? []), e.from]);
+      dependents.set(e.from, [...(dependents.get(e.from) ?? []), e.to]);
+    }
+    const up = reach(at.hover, blockers).add(at.hover), down = reach(at.hover, dependents).add(at.hover);
     const lit = edges.filter((e) => (up.has(e.from) && up.has(e.to)) || (down.has(e.from) && down.has(e.to)));
     return { nodes: new Set([...up, ...down]), edges: new Set(lit.map((e) => e.id)), dim: true };
   }

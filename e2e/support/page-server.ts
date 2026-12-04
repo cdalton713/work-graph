@@ -72,6 +72,42 @@ for (let order = 1; order < canvasIssues.length; order++) {
   };
 }
 
+// A large phase: a chain, many nodes with no edge, a wide lane, and
+// canceled nodes (one with a wait label). The first phase is narrow, with a long name.
+const largeProject = { ...project, id: "large", name: "Large phase example", url: "https://example.com/large" };
+projects.push(largeProject);
+const largePhases = [
+  { id: "narrow", name: "Phase 1: credentials and cleanup (after thaw)", description: "target mp/p1 · ship to prod", sortOrder: 0 },
+  { id: "wide", name: "Phase 2: enforce", description: "target mp/p2 · ship to prod · soak 7d", sortOrder: 1 },
+];
+const stateNamed = (name: string) => states.find((s) => s.name === name)!;
+const largeIssue = (order: number, phase: number, stateName: string, data: object = {}, labels: { id: string; name: string; color: string }[] = []) => {
+  const id = order + 101;
+  return {
+    ...issues[0], id: `issue-${id}`, identifier: `WG-${id}`, title: `Large issue ${id}`, url: `https://example.com/issue/${id}`,
+    project: largeProject, sortOrder: order, state: stateNamed(stateName), projectMilestone: largePhases[phase],
+    labels: { nodes: labels, pageInfo },
+    comments: { nodes: [{ id: `card-${id}`, createdAt: updatedAt, user: null,
+      body: `**work-graph node card**\n\n\`\`\`json\n${JSON.stringify({ wg: 1, key: `large-${id}`, kind: "task", ...data })}\n\`\`\`` }], pageInfo },
+  };
+};
+const largeIssues = [
+  largeIssue(0, 0, "In Progress"), largeIssue(1, 0, "Canceled"),
+  largeIssue(2, 1, "Todo", { kind: "merge-point" }), largeIssue(3, 1, "Todo", { kind: "ship-point" }),
+  ...Array.from({ length: 12 }, (_, i) => largeIssue(4 + i, 1, "Todo")),
+  ...Array.from({ length: 8 }, (_, i) => largeIssue(16 + i, 1, "Todo", { lane: "Docs" })),
+  ...Array.from({ length: 6 }, (_, i) => largeIssue(24 + i, 1, "Canceled")),
+  largeIssue(30, 1, "Canceled", {}, [{ id: "needs", name: "needs-ada", color: "#4466aa" }]),
+];
+const blockedBy = (to: number, ...from: number[]) => {
+  largeIssues[to] = { ...largeIssues[to], inverseRelations: { nodes: from.map((i) => {
+    const { id, identifier, title, url, state } = largeIssues[i];
+    return { type: "blocks", issue: { id, identifier, title, url, team, state, project: largeProject } };
+  }), pageInfo } };
+};
+blockedBy(2, 0, 30); // the merge point waits on the live issue of phase 1 and on a canceled issue
+blockedBy(3, 2);
+
 // Starter writes go to this in-memory Linear fixture. The directory deliberately lags the graph.
 const starterProjects = new Map<string, typeof project>();
 const starterIssues = new Map<string, typeof issues[number]>();
@@ -138,6 +174,11 @@ setTransport({
       return data({ issue: { project, comments: empty } });
     }
     if (query.includes("project(id:")) {
+      if (variables.id === largeProject.id) {
+        return data({ viewer: { id: "ada" }, project: { ...largeProject,
+          projectMilestones: { nodes: largePhases }, documents: empty, issues: { nodes: largeIssues, pageInfo },
+        } });
+      }
       if (variables.id === canvasProject.id) {
         return data({ viewer: { id: "ada" }, project: { ...canvasProject,
           projectMilestones: { nodes: canvasPhases }, documents: empty,

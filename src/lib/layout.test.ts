@@ -82,19 +82,24 @@ function large(loose = 14) {
   return graphOf(issues, [["s1", "s2"], ["s2", "s3"], ["c1", "s3"]]);
 }
 
+const inside = (result: Awaited<ReturnType<typeof layout>>, id: string, boxId: string) => {
+  const p = result.positions.get(id)!, b = result.boxes.find((x) => x.id === boxId)!;
+  return p.x >= b.x && p.y >= b.y && p.x + NODE_W <= b.x + b.width && p.y + NODE_H <= b.y + b.height;
+};
+const noOverlap = (result: Awaited<ReturnType<typeof layout>>) => {
+  const placed = [...result.positions.values()];
+  return placed.every((a, i) => placed.slice(i + 1).every((b) => !overlaps(a, b)));
+};
+const liveIds = (graph: ReturnType<typeof large>) => graph.nodes.filter((n) => !["c1", "c2"].includes(n.id)).map((n) => n.id);
+
 describe("layout of a large phase", () => {
   it("wraps the nodes with no edge into rows that fit the phase box", async () => {
     const graph = large();
     const result = await layout(graph.nodes, graph.edges, milestones);
     const box = result.boxes.find((b) => b.id === "phase:p1")!;
-    const placed = [...result.positions];
-    expect(placed).toHaveLength(graph.nodes.length);
-    for (const [i, [, a]] of placed.entries()) for (const [, b] of placed.slice(i + 1)) expect(overlaps(a, b)).toBe(false);
-    for (const [, p] of placed) {
-      expect(p.x).toBeGreaterThanOrEqual(box.x);
-      expect(p.x + NODE_W).toBeLessThanOrEqual(box.x + box.width);
-      expect(p.y + NODE_H).toBeLessThanOrEqual(box.y + box.height);
-    }
+    expect([...result.positions]).toHaveLength(graph.nodes.length);
+    expect(noOverlap(result)).toBe(true);
+    for (const id of liveIds(graph)) expect(inside(result, id, "phase:p1")).toBe(true);
     const rows = new Set(graph.nodes.filter((n) => n.id.startsWith("n")).map((n) => result.positions.get(n.id)!.y));
     expect(rows.size).toBeGreaterThan(1);
     expect(box.width).toBeLessThan(6 * NODE_W);
@@ -108,12 +113,57 @@ describe("layout of a large phase", () => {
     expect(result.routes.has("s1>s2")).toBe(true);
     expect(result.routes.has("s2>s3")).toBe(true);
   });
-  it("puts canceled and duplicate nodes below the live nodes of the phase, with no edge", async () => {
+  it("puts canceled and duplicate nodes in their own box right of the graph, with no edge", async () => {
     const graph = large();
     const result = await layout(graph.nodes, graph.edges, milestones);
-    const live = graph.nodes.filter((n) => n.status !== "Canceled").map((n) => result.positions.get(n.id)!.y + NODE_H);
-    for (const id of ["c1", "c2"]) expect(result.positions.get(id)!.y).toBeGreaterThanOrEqual(Math.max(...live));
+    const phase = result.boxes.find((b) => b.id === "phase:p1")!;
+    expect(inside(result, "c1", "canceled") && inside(result, "c2", "canceled")).toBe(true);
+    expect(result.boxes.find((b) => b.id === "canceled")!.x).toBeGreaterThanOrEqual(phase.x + phase.width);
     expect(result.routes.has("c1>s3")).toBe(false);
+  });
+  it("places the live nodes the same with or without canceled nodes", async () => {
+    const graph = large();
+    const live = graph.nodes.filter((n) => liveIds(graph).includes(n.id));
+    const [all, only] = await Promise.all([layout(graph.nodes, graph.edges, milestones), layout(live, graph.edges, milestones)]);
+    for (const n of live) expect(all.positions.get(n.id)).toEqual(only.positions.get(n.id));
+    expect(all.boxes.find((b) => b.id === "phase:p1")).toEqual(only.boxes.find((b) => b.id === "phase:p1"));
+  });
+  it("lays out a canceled node in a phase between linked phases", async () => {
+    const phases: Milestone[] = ["up", "mixed", "later", "ship"].map((id, i) => ({ id, name: id, sortOrder: i, description: null }));
+    const graph = graphOf([
+      issue("a", "up", 1), issue("b", "mixed", 2), issue("c", "mixed", 3), issue("x", "mixed", 4, undefined, CANCELED),
+      issue("d", "later", 5), issue("e", "ship", 6),
+    ], [["a", "e"], ["b", "d"], ["c", "e"]]);
+    const result = await layout(graph.nodes, graph.edges, phases);
+    expect(result.positions.size).toBe(6);
+    expect(noOverlap(result)).toBe(true);
+    expect(inside(result, "x", "canceled")).toBe(true);
+  });
+});
+
+describe("layout of a lane", () => {
+  it("wraps the nodes of a lane that have no edge, and keeps the lane box", async () => {
+    const graph = graphOf(Array.from({ length: 20 }, (_, i) => issue(`l${i}`, "p1", i, "wide")), []);
+    const result = await layout(graph.nodes, graph.edges, milestones);
+    const lane = result.boxes.find((b) => b.id === "lane:p1:wide")!;
+    expect(lane.label).toBe("wide");
+    expect(lane.width).toBeLessThan(6 * NODE_W);
+    expect(noOverlap(result)).toBe(true);
+    for (const n of graph.nodes) expect(inside(result, n.id, "lane:p1:wide")).toBe(true);
+    expect(result.boxed.size).toBe(20);
+    expect(boxTally(graph.nodes, result).get("lane:p1:wide")).toEqual({ done: 0, total: 20 });
+  });
+  it("keeps a chain in order beside the nodes with no edge in the same lane", async () => {
+    const graph = graphOf([
+      issue("k1", "p1", 1, "mix"), issue("k2", "p1", 2, "mix"),
+      ...Array.from({ length: 9 }, (_, i) => issue(`m${i}`, "p1", 10 + i, "mix")),
+    ], [["k1", "k2"]]);
+    const result = await layout(graph.nodes, graph.edges, milestones);
+    expect(result.positions.get("k1")!.y + NODE_H).toBeLessThanOrEqual(result.positions.get("k2")!.y);
+    expect(result.routes.has("k1>k2")).toBe(true);
+    expect(noOverlap(result)).toBe(true);
+    for (const n of graph.nodes) expect(inside(result, n.id, "lane:p1:mix")).toBe(true);
+    expect(new Set(Array.from({ length: 9 }, (_, i) => result.positions.get(`m${i}`)!.y)).size).toBeGreaterThan(1);
   });
 });
 

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { CARD_PREFIX, agentStep, ageText, boardGroups, boardOrder, startNode, buildGraph, cardText, flowEdges, isClaim, moveWarnings, parseCard, parseStatus, projectGroups, reach, reduceEdges, reviewMark, reviewOf, runTime, satisfied, shapeKey, soakLeft, statusName, statusTiming, toggleReviewed, trace, yourMove } from "./graph";
+import { CARD_PREFIX, agentStep, ageText, boardGroups, boardOrder, startNode, buildGraph, cardText, flowEdges, isCanceled, isClaim, isClosed, moveWarnings, parseCard, parseStatus, projectGroups, reach, reduceEdges, reviewMark, reviewOf, runTime, satisfied, shapeKey, soakLeft, statusName, statusTiming, toggleReviewed, trace, yourMove } from "./graph";
 import type { GraphData, Issue, IssueRef, State } from "./types";
 import { DEFAULT_HUMAN, configureSite, createSite, site } from "./site";
 
@@ -98,6 +98,21 @@ describe("reach", () => {
   });
 });
 
+describe("isCanceled", () => {
+  const needs = { id: "1", name: "needs-human", color: "", group: null };
+  it("reads the Linear state type, also when a wait label changes the status name", () => {
+    const g = buildGraph(data([
+      issue("a"), issue("x", { state: state("Canceled", "canceled"), labels: [needs] }),
+      issue("y", { state: state("Duplicate", "duplicate"), labels: [needs] }), issue("b"),
+    ], [["a", "x"], ["x", "b"], ["a", "y"]]));
+    const [x, y] = [g.byId.get("x")!, g.byId.get("y")!];
+    expect(x.status).toBe("Needs Human");
+    expect(isCanceled(x) && isCanceled(y) && isClosed(x) && isClosed(y)).toBe(true);
+    expect(flowEdges(g)).toEqual([]);
+    expect(buildGraph(data([issue("a"), issue("x", { state: state("Canceled", "canceled"), labels: [needs] })], []), { openOnly: true }).nodes.map((n) => n.id)).toEqual(["a"]);
+  });
+});
+
 describe("trace", () => {
   // a > b > c > d, and x > c.
   const g = buildGraph(data([issue("a"), issue("b"), issue("c"), issue("d"), issue("x")], [["a", "b"], ["b", "c"], ["c", "d"], ["x", "c"]]));
@@ -123,6 +138,13 @@ describe("trace", () => {
     const shown = g.edges.filter((e) => e.id !== "x>c");
     expect(sorted(trace(g, shown, { selected: "c" })!.edges)).toEqual(["b>c", "c>d"]);
     expect(sorted(trace(g, shown, { hover: "c" })!.edges)).toEqual(["a>b", "b>c", "c>d"]);
+  });
+  it("follows only the edges on the canvas when the pointer is on a node", () => {
+    // a > x > b, and x is canceled: the canvas draws no edge.
+    const c = buildGraph(data([issue("a"), issue("x", { state: state("Canceled", "canceled") }), issue("b")], [["a", "x"], ["x", "b"]]));
+    expect(sorted(trace(c, flowEdges(c), { hover: "a" })!.nodes)).toEqual(["a"]);
+    expect(sorted(trace(c, flowEdges(c), { hover: "x" })!.nodes)).toEqual(["x"]);
+    expect(sorted(trace(c, c.edges, { hover: "a" })!.nodes)).toEqual(["a", "b", "x"]);
   });
   it("gives nothing when no node or edge is in the graph", () => {
     expect(trace(g, g.edges, {})).toBeNull();

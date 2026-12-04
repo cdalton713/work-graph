@@ -50,11 +50,13 @@
 .plate { position: absolute; left: 8px; top: 9px; max-width: calc(100% - 16px); display: flex; align-items: baseline; gap: 10px; padding: 1px 8px; border-radius: var(--r-1); background: var(--cab-1); white-space: nowrap; overflow: hidden; }
 .plate-lane { left: 6px; top: 6px; padding: 0 6px; background: var(--cab-2); }
 .plate > * { flex: none; }
+/* The count keeps its room. A long name shrinks to an ellipsis, and the pointer on it shows the whole name. */
+.plate > .plate-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; pointer-events: auto; }
 .plate-label { font: 600 11px/18px var(--mono); letter-spacing: 0.1em; text-transform: uppercase; color: var(--ink-2); }
 .plate-lane .plate-label { font-weight: 500; color: var(--ink-3); }
 .plate-count { font: 11px var(--mono); color: var(--ink-3); }
 .plate.is-complete .plate-count { color: var(--lamp-done); }
-.plate > .plate-note { flex: 0 1 auto; min-width: 0; font: 11px var(--mono); color: var(--ink-4); overflow: hidden; text-overflow: ellipsis; }
+.plate > .plate-note { flex: 0 100 auto; min-width: 0; font: 11px var(--mono); color: var(--ink-4); overflow: hidden; text-overflow: ellipsis; }
 
 /* Station: the outer layer is the border colour, the face sits 1px inside it, so a clipped shape keeps its edge.
    --sig is the lamp colour of the status: it colours the status label, and for a status that is live, the border. */
@@ -107,7 +109,6 @@
 .is-far .station .lamp { width: min(calc(8px * var(--inv)), 24px); height: min(calc(8px * var(--inv)), 24px); }
 .is-far .station:not(.is-selected) { --face: color-mix(in srgb, var(--sig) 12%, var(--cab-2)); }
 .is-far .plate-label, .is-far .plate-count { font-size: min(calc(11px * var(--inv)), 30px); line-height: 1.2; }
-.is-far .plate > .plate-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 /* A narrow canvas (a board and a panel beside it): the small map goes, and the key is one short row. */
 .react-flow { container-type: inline-size; }

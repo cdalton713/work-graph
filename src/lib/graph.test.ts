@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { CARD_PREFIX, agentStep, ageText, boardGroups, boardOrder, startNode, buildGraph, cardText, isClaim, moveWarnings, parseCard, parseStatus, projectGroups, reach, reduceEdges, reviewMark, reviewOf, runTime, satisfied, shapeKey, soakLeft, statusName, statusTiming, toggleReviewed, trace, yourMove } from "./graph";
+import { CARD_PREFIX, agentStep, ageText, boardGroups, boardOrder, startNode, buildGraph, cardText, flowEdges, isCanceled, isClaim, isClosed, moveWarnings, parseCard, parseStatus, projectGroups, reach, reduceEdges, reviewMark, reviewOf, runTime, satisfied, shapeKey, soakLeft, statusName, statusTiming, toggleReviewed, trace, yourMove } from "./graph";
 import type { GraphData, Issue, IssueRef, State } from "./types";
 import { DEFAULT_HUMAN, configureSite, createSite, site } from "./site";
 
@@ -98,6 +98,37 @@ describe("reach", () => {
   });
 });
 
+describe("isCanceled", () => {
+  const needs = { id: "1", name: "needs-human", color: "", group: null };
+  it("reads the Linear state type, also when a wait label changes the status name", () => {
+    const g = buildGraph(data([
+      issue("a"), issue("x", { state: state("Canceled", "canceled"), labels: [needs] }),
+      issue("y", { state: state("Duplicate", "duplicate"), labels: [needs] }), issue("b"),
+    ], [["a", "x"], ["x", "b"], ["a", "y"]]));
+    const [x, y] = [g.byId.get("x")!, g.byId.get("y")!];
+    expect(x.status).toBe("Canceled");
+    expect(y.status).toBe("Canceled");
+    expect(isCanceled(x) && isCanceled(y) && isClosed(x) && isClosed(y)).toBe(true);
+    expect(flowEdges(g)).toEqual([]);
+    expect(buildGraph(data([issue("a"), issue("x", { state: state("Canceled", "canceled"), labels: [needs] })], []), { openOnly: true }).nodes.map((n) => n.id)).toEqual(["a"]);
+  });
+});
+
+describe("a canceled or duplicate blocker with a wait label", () => {
+  const needs = { id: "1", name: "needs-human", color: "", group: null };
+  for (const type of ["canceled", "duplicate"] as const) {
+    it(`holds nothing back when it is ${type}`, () => {
+      const x = issue("x", { state: state("Canceled", type), labels: [needs] });
+      const g = buildGraph(data([issue("a", { state: DONE }), x, issue("b"), issue("mp", { card: card({ kind: "merge-point" }) })], [["a", "b"], ["a", "x"], ["x", "b"], ["x", "mp"]]));
+      const [xn, b, mp] = ["x", "b", "mp"].map((id) => g.byId.get(id)!);
+      expect(xn).toMatchObject({ status: "Canceled", signal: "off" });
+      expect(satisfied(xn, b) && satisfied(xn, mp)).toBe(true);
+      const groups = Object.fromEntries(boardGroups(g).map((group) => [group.id, group.nodes.map((n) => n.id)]));
+      expect(groups).toMatchObject({ you: [], waiting: [], next: ["b", "mp"], closed: ["a", "x"] });
+    });
+  }
+});
+
 describe("trace", () => {
   // a > b > c > d, and x > c.
   const g = buildGraph(data([issue("a"), issue("b"), issue("c"), issue("d"), issue("x")], [["a", "b"], ["b", "c"], ["c", "d"], ["x", "c"]]));
@@ -124,6 +155,13 @@ describe("trace", () => {
     expect(sorted(trace(g, shown, { selected: "c" })!.edges)).toEqual(["b>c", "c>d"]);
     expect(sorted(trace(g, shown, { hover: "c" })!.edges)).toEqual(["a>b", "b>c", "c>d"]);
   });
+  it("follows only the edges on the canvas when the pointer is on a node", () => {
+    // a > x > b, and x is canceled: the canvas draws no edge.
+    const c = buildGraph(data([issue("a"), issue("x", { state: state("Canceled", "canceled") }), issue("b")], [["a", "x"], ["x", "b"]]));
+    expect(sorted(trace(c, flowEdges(c), { hover: "a" })!.nodes)).toEqual(["a"]);
+    expect(sorted(trace(c, flowEdges(c), { hover: "x" })!.nodes)).toEqual(["x"]);
+    expect(sorted(trace(c, c.edges, { hover: "a" })!.nodes)).toEqual(["a", "b", "x"]);
+  });
   it("gives nothing when no node or edge is in the graph", () => {
     expect(trace(g, g.edges, {})).toBeNull();
     expect(trace(g, g.edges, { edge: "gone", hover: "gone", selected: "gone" })).toBeNull();
@@ -141,6 +179,12 @@ describe("reduceEdges", () => {
   it("keeps both edges of a diamond and every edge of separate lanes", () => {
     const g = buildGraph(data([issue("a"), issue("b"), issue("c"), issue("d")], [["a", "b"], ["a", "c"], ["b", "d"], ["c", "d"]]));
     expect(ids(g)).toEqual(["a>b", "a>c", "b>d", "c>d"]);
+  });
+  it("keeps an edge whose only longer path goes through a canceled node", () => {
+    const g = buildGraph(data([issue("a"), issue("b"), issue("c", { state: state("Canceled", "canceled") })], [["a", "c"], ["c", "b"], ["a", "b"]]));
+    expect(flowEdges(g).map((e) => e.id)).toEqual(["a>b"]);
+    expect(reduceEdges(g, flowEdges(g)).map((e) => e.id)).toEqual(["a>b"]);
+    expect(ids(g)).toEqual(["a>c", "c>b"]);
   });
 });
 
@@ -352,6 +396,11 @@ describe("statusName and shapeKey", () => {
     const after = shapeKey(buildGraph(data([issue("a", { state: DONE }), issue("b")], [["a", "b"]])));
     expect(after).toBe(before);
     expect(shapeKey(buildGraph(data([issue("a"), issue("b")], [])))).not.toBe(before);
+  });
+  it("changes the shape key when a node is canceled, because a canceled node leaves the flow", () => {
+    const before = shapeKey(buildGraph(data([issue("a"), issue("b")], [["a", "b"]])));
+    const after = shapeKey(buildGraph(data([issue("a", { state: state("Canceled", "canceled") }), issue("b")], [["a", "b"]])));
+    expect(after).not.toBe(before);
   });
 });
 

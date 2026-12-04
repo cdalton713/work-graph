@@ -54,12 +54,13 @@ export function kindOf(issue: Issue, card: Card | null): Kind {
 /** One name for each status across teams, the same table as wg.py `norm`. */
 const ALIAS: Record<string, string> = { "Ready for Deploy": "Merged", "External QA": "In Review", "In Dev": "In Progress", "Ready for Eng": "Todo" };
 export function statusName(state: State, labels: Label[] = [], settings = currentSite()): string {
+  // A canceled or duplicate issue is closed for good: a wait label left on it asks for nothing.
+  if (state.type === "canceled" || state.type === "duplicate") return "Canceled";
   const waits = waitStatuses(settings);
   const explicit = settings.waitNames && waits.find(({ status }) => status === state.name);
   const wait = explicit || waits.find(({ label }) => labels.some((l) => l.name === label));
   if (wait) return wait.status;
   if (state.type === "completed") return "Done";
-  if (state.type === "canceled" || state.type === "duplicate") return "Canceled";
   const name = ALIAS[state.name] ?? state.name;
   // An ENG workflow has no Ready to Merge status: wg marks it with a label on an In Review ticket.
   return name === "In Review" && labels.some((l) => l.name === "ready-to-merge") ? "Ready to Merge" : name;
@@ -119,7 +120,9 @@ export interface Graph {
   blockers: Map<string, string[]>; dependents: Map<string, string[]>;
 }
 
-export const isClosed = (n: GNode) => n.status === "Done" || n.status === "Canceled";
+/** A canceled or duplicate node is out of the flow: the canvas draws no edge of it, and a phase does not count it. */
+export const isCanceled = (n: GNode) => n.status === "Canceled";
+export const isClosed = (n: GNode) => n.status === "Done" || isCanceled(n);
 
 /** `from` blocks `to`: the edge points the way the work flows. */
 export function buildGraph(data: GraphData, opts: { openOnly?: boolean; include?: (node: GNode) => boolean; site?: Site } = {}): Graph {
@@ -185,7 +188,13 @@ export function trace(graph: Graph, edges: GEdge[], at: { edge?: string | null; 
   const edge = at.edge ? edges.find((e) => e.id === at.edge) : undefined;
   if (edge) return { nodes: new Set([edge.from, edge.to]), edges: new Set([edge.id]), dim: true };
   if (at.hover && graph.byId.has(at.hover)) {
-    const up = reach(at.hover, graph.blockers).add(at.hover), down = reach(at.hover, graph.dependents).add(at.hover);
+    // Only the edges on the canvas: an edge that the canvas leaves out (one of a canceled node) lights nothing.
+    const blockers = new Map<string, string[]>(), dependents = new Map<string, string[]>();
+    for (const e of edges) {
+      blockers.set(e.to, [...(blockers.get(e.to) ?? []), e.from]);
+      dependents.set(e.from, [...(dependents.get(e.from) ?? []), e.to]);
+    }
+    const up = reach(at.hover, blockers).add(at.hover), down = reach(at.hover, dependents).add(at.hover);
     const lit = edges.filter((e) => (up.has(e.from) && up.has(e.to)) || (down.has(e.from) && down.has(e.to)));
     return { nodes: new Set([...up, ...down]), edges: new Set(lit.map((e) => e.id)), dim: true };
   }
@@ -196,18 +205,25 @@ export function trace(graph: Graph, edges: GEdge[], at: { edge?: string | null; 
   return null;
 }
 
+/** The edges of the flow: each edge with no canceled node at either end. */
+export function flowEdges(graph: Graph): GEdge[] {
+  return graph.edges.filter((e) => !isCanceled(graph.byId.get(e.from)!) && !isCanceled(graph.byId.get(e.to)!));
+}
+
 /**
  * The edges to draw: an edge is left out when a longer path joins the same two nodes, because
  * that path already shows the order. A merge point that depends on each task of a lane chain then
- * has one edge, from the last task, and not one from each task.
+ * has one edge, from the last task, and not one from each task. Only paths through `edges` count.
  */
-export function reduceEdges(graph: Graph): GEdge[] {
-  return graph.edges.filter((e) => {
-    const stack = (graph.dependents.get(e.from) ?? []).filter((next) => next !== e.to);
+export function reduceEdges(graph: Graph, edges: GEdge[] = graph.edges): GEdge[] {
+  const dependents = new Map<string, string[]>();
+  for (const e of edges) dependents.set(e.from, [...(dependents.get(e.from) ?? []), e.to]);
+  return edges.filter((e) => {
+    const stack = (dependents.get(e.from) ?? []).filter((next) => next !== e.to);
     const seen = new Set(stack);
     while (stack.length) {
       const at = stack.pop()!;
-      for (const next of graph.dependents.get(at) ?? []) {
+      for (const next of dependents.get(at) ?? []) {
         if (next === e.to) return false;
         if (!seen.has(next)) {
           seen.add(next);
@@ -297,9 +313,12 @@ export function sortStates(states: State[]): State[] {
   return [...states].sort((a, b) => TYPE_ORDER.indexOf(a.type) - TYPE_ORDER.indexOf(b.type) || (a.position ?? 0) - (b.position ?? 0));
 }
 
-/** Changes only when nodes, edges, or grouping change, so a status poll does not move the canvas. */
+/**
+ * Changes only when nodes, edges, or grouping change, so a status poll does not move the canvas. A
+ * move to or from Canceled is a change of grouping: the layout puts a canceled node out of the flow.
+ */
 export function shapeKey(graph: Graph, edges: GEdge[] = graph.edges): string {
-  return graph.nodes.map((n) => `${n.id}:${n.phaseId ?? ""}:${n.lane ?? ""}`).sort().join("|") + "#" + edges.map((e) => e.id).sort().join("|");
+  return graph.nodes.map((n) => `${n.id}:${n.phaseId ?? ""}:${n.lane ?? ""}${isCanceled(n) ? ":off" : ""}`).sort().join("|") + "#" + edges.map((e) => e.id).sort().join("|");
 }
 
 /** The record of the effort that `wg next` writes in a document of the project (contract.json `status_doc`). */

@@ -1,7 +1,7 @@
 // The overview of all projects: one summary for each open project, made from its graph by the
 // same rules as the Board. The server makes the summaries, so the page does not load each graph.
 import { summaryWords } from "./words.ts";
-import { type MoveRank, type Signal, boardGroups, buildGraph, isClosed, moveImpact, parseStatus, projectGroups, statusName, statusTiming, yourMove } from "./graph.ts";
+import { type MoveRank, type Signal, boardGroups, buildGraph, isCanceled, isClosed, moveImpact, parseStatus, projectGroups, statusName, statusTiming, yourMove } from "./graph.ts";
 import { type AgentRow, type Agents, type Ask, type Presence, agentName, agentNeeds, agentsWaiting } from "./link.ts";
 import type { GraphData, Project, ProjectList, PullRequest } from "./types.ts";
 
@@ -83,7 +83,7 @@ export function summarize(data: GraphData, workspace: string, now = Date.now(), 
   const updated = data.issues.map((i) => i.updatedAt).sort().at(-1) ?? null;
   return {
     workspace, id: data.project.id,
-    planned: graph.nodes.filter((n) => n.status !== "Canceled").length,
+    planned: graph.nodes.filter((n) => !isCanceled(n)).length,
     done: graph.nodes.filter((n) => n.status === "Done").length,
     counts,
     moveImpacts,

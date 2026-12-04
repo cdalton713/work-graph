@@ -19,7 +19,7 @@ import { MemberAccess, Share } from "./components/Share";
 import { ViewSwitch, type ProjectView } from "./components/ViewSwitch";
 import { PullRefresh } from "./components/PullRefresh";
 import { CopyButton, Hint, Lamp, LazyBoundary, LoadError, Picker, Sheet } from "./components/ui";
-import { REVIEWED, boardOrder, buildGraph, parseStatus, projectGroups, reduceEdges, shapeKey, statusTiming, type GNode, type Signal, toggleReviewed } from "./lib/graph";
+import { REVIEWED, boardOrder, buildGraph, flowEdges, isCanceled, parseStatus, projectGroups, reduceEdges, shapeKey, statusTiming, type GNode, type Signal, toggleReviewed } from "./lib/graph";
 import { AUTONOMY_DEFAULT, AUTONOMY_HINTS, AUTONOMY_LEVELS, type AutonomyLevel } from "./lib/autonomy";
 import { REVIEW_DEFAULT, REVIEW_HINTS, REVIEW_LEVELS, type ReviewEffort } from "./lib/review";
 import { type HeldGraph, budgetWarnings, mergeDirectory, pollGraph, staleBanner, versionText } from "./lib/health";
@@ -647,7 +647,10 @@ export function App({ createProjects, openSettings, overviewWorkspace = site.def
     matchesClaim(card?.key ? marks.get(card.key) : undefined, claimFilter), [marks, claimFilter]);
   const graph = useMemo(() => (data ? buildGraph(data, { openOnly, include: includeClaim }) : null), [data, openOnly, includeClaim]);
   const full = useMemo(() => (data ? buildGraph(data) : null), [data]);
-  const edges = useMemo(() => (graph ? (allEdges ? graph.edges : reduceEdges(graph)) : []), [graph, allEdges]);
+  const edges = useMemo(() => {
+    const flow = graph ? flowEdges(graph) : [];
+    return graph && !allEdges ? reduceEdges(graph, flow) : flow;
+  }, [graph, allEdges]);
   const key = graph ? shapeKey(graph, edges) : "";
   useEffect(() => {
     if (!graph || !data) return;
@@ -837,7 +840,7 @@ export function App({ createProjects, openSettings, overviewWorkspace = site.def
   const total = full?.nodes.length ?? 0;
   const done = full?.nodes.filter((n) => n.status === "Done").length ?? 0;
   // A canceled issue is not work that is left, so it is not in the total that "done" counts to.
-  const planned = total - (full?.nodes.filter((n) => n.status === "Canceled").length ?? 0);
+  const planned = total - (full?.nodes.filter(isCanceled).length ?? 0);
 
   const nativeBarTitles = hover && !compactBar;
   const overviewHelp = `All projects: which ones wait ${words.onOwner}, and how far each one is.`;

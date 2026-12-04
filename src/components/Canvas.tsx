@@ -1,7 +1,7 @@
 import { BaseEdge, Controls, type Edge, type EdgeProps, getViewportForBounds, Handle, MiniMap, type Node, type NodeProps, Panel as Corner, Position, ReactFlow, ReactFlowProvider, useReactFlow, useViewportStore } from "@xyflow/react";
 import { type CSSProperties, type MouseEvent, memo, useEffect, useMemo, useRef, useState } from "react";
-import { type GEdge, type GNode, type Graph, reviewMark, runTime, satisfied, soakLeft, startNode, trace } from "../lib/graph";
-import { EDGE_TAP_REACH, type Layout, NODE_H, NODE_W, type Point, arrow, roundedPath, routeAt } from "../lib/layout";
+import { type GEdge, type GNode, type Graph, isCanceled, reviewMark, runTime, satisfied, soakLeft, startNode, trace } from "../lib/graph";
+import { CANCELED_BOX, EDGE_TAP_REACH, type Layout, NODE_H, NODE_W, type Point, arrow, boxTally, roundedPath, routeAt } from "../lib/layout";
 import { PHONE_MAX_WIDTH, TABLET_OR_WIDER } from "../lib/screen";
 import { Lamp, Sheet } from "./ui";
 
@@ -106,7 +106,7 @@ function BoxView({ data }: NodeProps<BoxNode>) {
 function PlateView({ data }: NodeProps<PlateNode>) {
   return (
     <div className={`plate plate-${data.kind}${data.total > 0 && data.done === data.total ? " is-complete" : ""}`}>
-      <span className="plate-label">{data.label}</span>
+      <span className="plate-label" title={data.label}>{data.label}</span>
       {data.total > 0 && <span className="plate-count">{data.done}/{data.total}</span>}
       {data.note && <span className="plate-note">{data.note}</span>}
     </div>
@@ -181,17 +181,8 @@ function Flow({ graph, marks, now, edges: shown, layout, selectedId, hoverId, st
   const lit = useMemo(() => trace(graph, shown, { edge: pointed?.id, hover: hoverId, selected: selectedId }), [graph, shown, pointed?.id, hoverId, selectedId]);
   const dimmed = useMemo(() => new Set(graph.nodes.filter((n) => (lit?.dim ? !lit.nodes.has(n.id) : statusFilter.size > 0 && !statusFilter.has(n.status))).map((n) => n.id)), [graph, lit, statusFilter]);
 
+  const tally = useMemo(() => boxTally(graph.nodes, layout), [graph, layout]);
   const nodes = useMemo(() => {
-    const tally = new Map<string, { done: number; total: number }>();
-    const count = (boxId: string, n: GNode) => {
-      const t = tally.get(boxId) ?? { done: 0, total: 0 };
-      tally.set(boxId, { done: t.done + (n.status === "Done" ? 1 : 0), total: t.total + 1 });
-    };
-    for (const n of graph.nodes) {
-      if (!layout.positions.has(n.id)) continue;
-      if (n.phaseId) count(`phase:${n.phaseId}`, n);
-      if (layout.boxed.has(n.id)) count(`lane:${n.phaseId}:${n.lane}`, n);
-    }
     const fixed = { selectable: false, draggable: false, focusable: false, className: "box-node" };
     const boxes: BoxNode[] = layout.boxes.map((b) => ({
       ...fixed, id: b.id, type: "box", position: { x: b.x, y: b.y }, data: { kind: b.kind },
@@ -207,7 +198,7 @@ function Flow({ graph, marks, now, edges: shown, layout, selectedId, hoverId, st
       data: { node: n, now, claim: n.card?.key ? marks.get(n.card.key) : undefined, selected: n.id === selectedId, showLane: !layout.boxed.has(n.id), dim: dimmed.has(n.id) },
     }));
     return [...boxes, ...plates, ...stations];
-  }, [graph, marks, now, layout, selectedId, dimmed]);
+  }, [graph, marks, now, layout, tally, selectedId, dimmed]);
 
   // Colour is the state of the blocker. A lit edge is brighter and thicker and keeps that colour.
   const edges = useMemo<RouteEdge[]>(() => shown.filter((e) => layout.routes.has(e.id)).map((e) => {
@@ -232,26 +223,27 @@ function Flow({ graph, marks, now, edges: shown, layout, selectedId, hoverId, st
   // The fit control still shows all of the graph.
   useEffect(() => {
     const frame = requestAnimationFrame(() => {
-      const points = [...layout.positions.values()];
+      // The first view is of the live work: the canceled box comes into it only when nothing else is
+      // on the canvas. Fit View and a deep link still reach every node.
+      const live = graph.nodes.filter((node) => !isCanceled(node) && layout.positions.has(node.id));
+      const points = (live.length ? live.map((node) => layout.positions.get(node.id)!) : [...layout.positions.values()]);
+      const liveBoxes = live.length ? layout.boxes.filter((b) => b.id !== CANCELED_BOX) : layout.boxes;
       const area = pane.current?.getBoundingClientRect();
       if (!points.length || !area) return;
       const chosen = selectedId ? layout.positions.get(selectedId) : undefined; // a deep link to an issue
       if (coarsePointer() && !chosen) {
-        const wave = graph.nodes.flatMap((node) => {
-          const point = layout.positions.get(node.id);
-          return node.card?.wave === "yes" && point ? [point] : [];
-        });
+        const wave = live.flatMap((node) => (node.card?.wave === "yes" ? [layout.positions.get(node.id)!] : []));
         if (wave.length) {
           void flow.setViewport(getViewportForBounds(boundsOf(wave), area.width, area.height, 0.08, 1, 0.25));
           return;
         }
       }
-      const { x: left, y: top, width, height } = boundsOf(points, layout.boxes);
+      const { x: left, y: top, width, height } = boundsOf(points, liveBoxes);
       // A narrow pane shows one node at full size, and the user moves the canvas with a finger.
       const edge = area.width < NARROW ? 16 : 32, least = area.width < NARROW ? 1 : 0.75;
       const zoom = Math.min(1, Math.max(least, Math.min((area.width - edge * 2) / width, (area.height - edge * 2) / height)));
       // A graph wider than the pane starts on its first phase, because the run order starts there.
-      const first = layout.boxes.filter((b) => b.kind === "phase" && b.id !== "loose").sort((a, b) => a.y - b.y)[0];
+      const first = liveBoxes.filter((b) => b.kind === "phase" && b.id !== "loose").sort((a, b) => a.y - b.y)[0];
       const start = first && first.width * zoom <= area.width - edge * 2 ? area.width / 2 - (first.x + first.width / 2) * zoom : edge - (first?.x ?? left) * zoom;
       const x = width * zoom < area.width ? (area.width - width * zoom) / 2 - left * zoom : start;
       const y = height * zoom < area.height ? (area.height - height * zoom) / 2 - top * zoom : edge - top * zoom;

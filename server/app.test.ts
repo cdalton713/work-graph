@@ -870,9 +870,82 @@ describe("graph cache of the server", () => {
     const limited = await confirm();
     expect(limited.status).toBe(429);
     expect(checks).toBe(1);
-    // In the cooldown, the next check does not ask Linear.
+    // In the cooldown, the next check does not ask Linear, also not with HEAD (Hono runs the GET route for it).
     expect((await confirm()).status).toBe(429);
+    expect((await server.request("/api/projects/p9/confirm", { method: "HEAD", headers: local })).status).toBe(429);
     expect(checks).toBe(1);
+  });
+
+  it.skipIf(!localRedis)("shares the limit and the Linear cooldown of project checks between instances through Redis", async () => {
+    graphLinear();
+    const respond = vi.mocked(fetch).getMockImplementation()!;
+    let limited = false, checks = 0;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      const { query } = JSON.parse(init!.body as string);
+      if (!query.includes("project(id:$id){ id name url }")) return respond(url, init);
+      checks++;
+      return limited
+        ? new Response(JSON.stringify({ errors: [{ message: "Rate limit exceeded", extensions: { code: "RATELIMITED" } }] }),
+          { status: 429, headers: { "retry-after": "30" } })
+        : Response.json({ data: { project: { id: "p1", name: "One", url: "u" } } });
+    });
+    const redis = await startLocalRedis();
+    const options = { team: TEAM, dist, workspaces: [{ ...workspace(), key: "shared-limit-key" }], watchMs: 0, redisUrl: redis.url, now: () => clock.at };
+    const first = createApp(rules, options);
+    const second = createApp(rules, options);
+    try {
+      const confirm = (page: typeof first) => page.request("/api/projects/p1/confirm", { headers: local });
+      for (const page of [first, second]) {
+        await vi.waitFor(async () => expect((await (await page.request("/api/status", { headers: local })).json()).redisReady).toBe(true));
+      }
+      for (let i = 0; i < CONFIRM_LIMIT; i++) expect((await confirm(i % 2 ? first : second)).status).toBe(200);
+      expect((await confirm(first)).status).toBe(429);
+      expect((await confirm(second)).status).toBe(429);
+      expect(checks).toBe(CONFIRM_LIMIT);
+      // After the window, one instance gets a rate limit from Linear: the other one does not ask Linear in the cooldown.
+      await redis.close();
+      const fresh = await startLocalRedis();
+      const a = createApp(rules, { ...options, redisUrl: fresh.url }), b = createApp(rules, { ...options, redisUrl: fresh.url });
+      try {
+        for (const page of [a, b]) {
+          await vi.waitFor(async () => expect((await (await page.request("/api/status", { headers: local })).json()).redisReady).toBe(true));
+        }
+        limited = true;
+        checks = 0;
+        expect((await confirm(a)).status).toBe(429);
+        expect(checks).toBe(1);
+        const held = await confirm(b);
+        expect(held.status).toBe(429);
+        expect(Number(held.headers.get("retry-after"))).toBeGreaterThan(0);
+        expect(checks).toBe(1);
+      } finally {
+        a.link.stop();
+        b.link.stop();
+        await fresh.close();
+      }
+    } finally {
+      first.link.stop();
+      second.link.stop();
+      await redis.close();
+    }
+  });
+
+  it("keeps a limit of project checks for each signed-in person of a shared tenant", async () => {
+    graphLinear();
+    const page = createApp(hostedRoles, {
+      team: TEAM, dist, workspaces: [workspace()], readOnly: false, auth: rolesAuth, linkToken: rolesToken, watchMs: 0, now: () => clock.at,
+    });
+    try {
+      // In the hosted mode with no account store, the owner and each viewer share the config tenant.
+      const viewer = await rolesHeaders("grace@example.com");
+      const owner = await rolesHeaders("ada@example.com");
+      const confirm = (headers: Record<string, string>, id: string) => page.request(`/api/projects/${id}/confirm`, { headers });
+      for (let i = 0; i < CONFIRM_LIMIT; i++) expect((await confirm(viewer, `nope-${i}`)).status).not.toBe(429);
+      expect((await confirm(viewer, "nope")).status).toBe(429);
+      expect((await confirm(owner, "p1")).status).toBe(200);
+    } finally {
+      page.link.stop();
+    }
   });
 
   it("limits the project checks of each caller", async () => {

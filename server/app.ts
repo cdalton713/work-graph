@@ -954,8 +954,9 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     app.post("/api/projects/:id/members/:member/access", missing);
   }
   const creationEnabled = process.env.WG_CREATE_PROJECTS === "1";
-  const api = new Hono<{ Variables: { viewer: boolean; creationActor?: string } }>();
-  api.use((c, next) => boardRead.run(c.req.method === "GET" && /^\/api\/(?:projects|overview|projects\/[^/]+\/(?:graph|confirm)|issues\/[^/]+\/comments)$/.test(c.req.path), next));
+  const api = new Hono<{ Variables: { viewer: boolean; creationActor?: string; caller?: string } }>();
+  // HEAD runs the GET route, so it is a board read too: it honors the Linear cooldown of the credential.
+  api.use((c, next) => boardRead.run((c.req.method === "GET" || c.req.method === "HEAD") && /^\/api\/(?:projects|overview|projects\/[^/]+\/(?:graph|confirm)|issues\/[^/]+\/comments)$/.test(c.req.path), next));
   // The API can change Linear with the user's key. Accept only this page as the caller.
   api.use(async (c, next) => {
     const shared = sharedScope.getStore();
@@ -980,6 +981,9 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (tenants && membership) checkLinkTenant(membership.tenant.id);
     const role = membership?.role ?? null;
     const viewer = readOnly || role === "viewer";
+    // The signed-in person, for the limits of each caller: in the hosted mode with no account store, all of them share
+    // one tenant.
+    if (session) c.set("caller", session.accountId ?? session.email);
     if (creationEnabled && !viewer && membership?.role === "owner" && session && !view) {
       c.set("creationActor", JSON.stringify([membership.tenant.id, session.accountId ?? session.email]));
     }
@@ -1274,8 +1278,9 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
    * When Linear does not give the list, the answer is 503 and no older list counts: the server gives a project only
    * while it knows that the project is shared. Each server process has its own list.
    */
-  /** The times of the recent project checks (`/confirm`) of each caller: its tenant and workspace. */
-  const confirmCalls = new Map<string, number[]>();
+  /** The project checks (`/confirm`) of each caller (tenant, workspace, and signed-in person), shared through Redis. */
+  const confirmLimit = attemptLimit({ redis: redis ?? undefined, prefix: linkPrefix ?? LINK_PREFIX, now: clock },
+    "project-checks:", CONFIRM_WINDOW_MS, CONFIRM_LIMIT);
   const sharedProject = async (id: string | undefined, workspace = linearWorkspace.getStore()!.id): Promise<string> => {
     const { state } = scope();
     const { sharedNames } = state;
@@ -1307,18 +1312,35 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   api.get("/projects/:id/confirm", async (c) => {
     c.header("Cache-Control", "no-store");
     const id = c.req.param("id");
-    const caller = `${scope().tenant.id}\n${linearWorkspace.getStore()!.id}`;
-    const at = clock();
-    for (const [key, times] of confirmCalls) if (times.at(-1)! <= at - CONFIRM_WINDOW_MS) confirmCalls.delete(key);
-    const recent = (confirmCalls.get(caller) ?? []).filter((time) => time > at - CONFIRM_WINDOW_MS);
-    if (recent.length >= CONFIRM_LIMIT) {
+    const workspaceKey = createHash("sha256").update(JSON.stringify([scope().tenant.id, linearWorkspace.getStore()!.id])).digest("hex");
+    const callerKey = createHash("sha256").update(JSON.stringify([scope().tenant.id, linearWorkspace.getStore()!.id, c.var.caller ?? null])).digest("hex");
+    const wait = await confirmLimit(callerKey);
+    if (wait > 0) {
       const error = new LinearError("Too many project checks. Try again soon.", 429);
-      error.retryAfter = String(Math.max(1, Math.ceil((recent[0] + CONFIRM_WINDOW_MS - at) / 1000)));
+      error.retryAfter = String(Math.max(1, Math.ceil(wait / 1000)));
       throw error;
     }
-    confirmCalls.set(caller, [...recent, at]);
+    // The cooldown of the credential after a rate limit, for all instances: each one also keeps its own (`boardRead`).
+    const cooldownKey = (linkPrefix ?? LINK_PREFIX) + "project-check-cooldown:" + workspaceKey;
+    if (redis) {
+      const left = Number(await redis.write((client) => client.pttl(cooldownKey), false));
+      if (left > 0) {
+        const error = new LinearError("Linear rate limit", 429);
+        error.retryAfter = String(Math.ceil(left / 1000));
+        throw error;
+      }
+    }
     if (c.var.viewer) await sharedProject(id);
-    const project = await readProject(id);
+    let project;
+    try {
+      project = await readProject(id);
+    } catch (error) {
+      if (redis && error instanceof LinearReadLimited) {
+        const left = Math.max(1, Number(error.remaining())) * 1000;
+        await redis.write((client) => client.set(cooldownKey, "1", "PX", left), false).catch(() => {});
+      }
+      throw error;
+    }
     if (project.id !== id) throw new LinearError("project not found", 404);
     return c.json({ ...project, workspace: linearWorkspace.getStore()!.id });
   });

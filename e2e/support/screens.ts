@@ -1,10 +1,10 @@
 import { expect, test as playwright, type Page } from "@playwright/test";
-import { pageUrl, serviceUrl } from "./ports.ts";
+import { adminUrl, pageUrl, serviceUrl } from "./ports.ts";
 
 export const test = playwright.extend({
   baseURL: async ({}, use) => use(pageUrl()),
   context: async ({ context }, use) => {
-    const fixtureOrigins = [pageUrl(), serviceUrl()];
+    const fixtureOrigins = [pageUrl(), serviceUrl(), adminUrl()];
     await context.route("**/*", (route) => {
       const origin = new URL(route.request().url()).origin;
       return fixtureOrigins.includes(origin) ? route.continue() : route.abort();

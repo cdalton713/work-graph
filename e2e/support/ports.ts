@@ -6,3 +6,5 @@ function fixtureUrl(name: string): string {
 
 export const pageUrl = () => fixtureUrl("WG_E2E_PAGE_URL");
 export const serviceUrl = () => fixtureUrl("WG_E2E_SERVICE_URL");
+/** The service preview where Ada is an admin (`--admin`). */
+export const adminUrl = () => fixtureUrl("WG_E2E_ADMIN_URL");

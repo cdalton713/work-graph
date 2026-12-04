@@ -2,7 +2,7 @@
 // account itself or an admin's view (components/ViewAs.tsx). A view belongs to the session, so it changes in each open
 // tab at once. A tab that changes it tells the others, and each tab opens the overview: the address of a page names a
 // project of the old view, which the new view may not have. The server also refuses a request whose page state is out
-// of date (`x-wg-view`), so a tab that missed the notice loads again at its next request.
+// of date (`x-wg-view`), so a tab that missed the notice, or got it late, opens the overview at its next request.
 import { site } from "./site.ts";
 
 const CHANNEL = "wg-view-as";
@@ -23,30 +23,24 @@ let reloadPath: string | null = null;
  */
 export function reloadAt(path: string) { reloadPath = path; }
 
-/** The load that this page started: at its own address ("same"), or at the page of a changed view ("view"). */
-let leaving: "same" | "view" | undefined;
-/** Start a load once. The page of a changed view also replaces a reload at the old address, and never the reverse. */
-function load(next: "same" | "view") {
-  if (leaving === "view" || leaving === next) return;
-  leaving = next;
-  if (reloadPath) location.replace(reloadPath);
-  else if (next === "view") location.assign("/");
-  else location.reload();
-}
-
-/**
- * Load the page again at its address: a request found that the page state is out of date. The cause can be another
- * session of the same account, so the address stays.
- */
-export const reloadForView = () => load("same");
+let leaving = false;
 
 /**
  * Open the page of a view that started, changed, or ended, in this tab or in another one: the overview, without the
  * project and the workspace of the old address. On the join screen: its invitation, so a join starts again with fresh
- * config and preview. The tab that changes the view also gets its own notice (`announceView`) and can get a refusal
- * of an old request: neither may put the old address back.
+ * config and preview. Once for each page: the tab that changes the view also gets its own notice (`announceView`) and
+ * can get a refusal of an old request.
+ *
+ * A refused request (`view_changed`) opens it too, and never loads the old address again. The server can commit the
+ * change of another tab before that tab sends its notice: a reload at the old address would show the project of the
+ * old view in the new one, and the notice that comes after it names the view that the page already shows.
  */
-export const openChangedView = () => load("view");
+export function openChangedView() {
+  if (leaving) return;
+  leaving = true;
+  if (reloadPath) location.replace(reloadPath);
+  else location.assign("/");
+}
 
 /** Tell the other tabs that the view is now `state`. */
 export function announceView(state: string) {
@@ -64,7 +58,7 @@ let listening: BroadcastChannel | undefined;
 export function watchView() {
   if (!site.viewState || listening) return;
   // Browser Back can show this page again as it was when it left: it must be able to load again.
-  addEventListener("pageshow", (event) => { if (event.persisted) leaving = undefined; });
+  addEventListener("pageshow", (event) => { if (event.persisted) leaving = false; });
   try {
     listening = new BroadcastChannel(CHANNEL);
     listening.onmessage = (event) => {

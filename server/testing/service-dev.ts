@@ -20,7 +20,9 @@ if (productionSetting) {
   process.exit(1);
 }
 
-const { values } = parseArgs({ options: { port: { type: "string", default: "4748" }, "refuse-access": { type: "boolean" } } });
+const { values } = parseArgs({ options: {
+  port: { type: "string", default: "4748" }, "refuse-access": { type: "boolean" }, admin: { type: "boolean" },
+} });
 const port = Number(values.port);
 const host = "example.com";
 const origin = `https://${host}`;
@@ -30,9 +32,13 @@ const extraKey = "lin_api_example00000000000000000000";
 const sql = await pgliteSql();
 await migrate(sql);
 const tenants = dbTenants(sql, credentialCrypto({ WG_DATA_KEY: randomBytes(32).toString("base64") }), { linearAuth: auth });
+// With `--admin`, Ada is an admin and both workspaces have usage data: she can view Pat and Grace (README "View as
+// another account"). The usage data goes nowhere: no request can leave the preview.
+const adminEnv = { ADMINS: "ada@example.com", DD_API_KEY: "preview", WG_SESSION_SECRET: auth.secret, WG_TELEMETRY_WORKSPACES: "example,extra" };
 const app = createApp({ port, tailnet: null, hosted: { host } }, {
   team: "", dist: fileURLToPath(new URL("../../dist/", import.meta.url)),
   stateDir: undefined, linearAuth: auth, tenants, watchMs: 0, readOnly: false, workspaces: [],
+  ...(values.admin && { telemetryEnv: { ...process.env, ...adminEnv } }),
 });
 const workspace = { id: "home", name: "Example", urlKey: "example" };
 const extra = { id: "extra", name: "Extra", urlKey: "extra" };

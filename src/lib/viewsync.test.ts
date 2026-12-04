@@ -30,6 +30,12 @@ async function watchingPage() {
   return { sync, location, show: (persisted: boolean) => shown!({ persisted }) };
 }
 const delivered = () => new Promise((resolve) => setTimeout(resolve, 20));
+/** A request of the page that the server refuses: its page state is out of date. */
+async function refusedRequest() {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "This page shows another view. Load it again.", code: "view_changed" }), { status: 409 })));
+  const { viewAsApi } = await import("../api");
+  await expect(viewAsApi.list()).rejects.toThrow(/another view/);
+}
 
 it("names the page state in each request of a page that has one, and nothing before it", () => {
   expect(viewHeaders()).toEqual({});
@@ -56,38 +62,44 @@ it("opens the overview once in the tab that changes the view, and does not load 
   sync.openChangedView();
   // Its own notice comes back, and the server refuses a request that it sent before the change.
   await delivered();
-  sync.reloadForView();
+  await refusedRequest();
   expect(location.assign.mock.calls).toEqual([["/"]]);
   expect(location.reload).not.toHaveBeenCalled();
 });
 
-it("opens the overview after a refused request already started a reload at the old address", async () => {
+it("opens the overview at a refused request, before the tab that changed the view sends its notice", async () => {
+  // The server committed the change of another tab, and this tab's next request names the old page state. Its address
+  // names a project of the old view: the page does not load it again.
   const { sync, location } = await watchingPage();
-  sync.reloadForView();
+  await refusedRequest();
+  expect(location.assign.mock.calls).toEqual([["/"]]);
+  // The notice of the other tab comes late, and the page is already on its way to the overview.
   sync.announceView("grant");
-  await vi.waitFor(() => expect(location.assign.mock.calls).toEqual([["/"]]));
-  expect(location.reload).toHaveBeenCalledTimes(1);
+  await delivered();
+  expect(location.assign.mock.calls).toEqual([["/"]]);
+  expect(location.reload).not.toHaveBeenCalled();
 });
 
 it("loads again a page that browser Back shows as it was when it left", async () => {
   const { sync, location, show } = await watchingPage();
   sync.openChangedView();
   show(false);
-  sync.reloadForView();
-  expect(location.reload).not.toHaveBeenCalled();
-  // The browser shows the kept page: its page state is old, so the refusal of its next request loads it again.
+  await refusedRequest();
+  expect(location.assign).toHaveBeenCalledTimes(1);
+  // The browser shows the kept page: its page state is old, so the refusal of its next request opens the overview.
   show(true);
-  sync.reloadForView();
-  expect(location.reload).toHaveBeenCalledTimes(1);
+  await refusedRequest();
+  expect(location.assign.mock.calls).toEqual([["/"], ["/"]]);
+  expect(location.reload).not.toHaveBeenCalled();
 });
 
-it("sends the join only with the page state of the config, and loads again when the state changed", async () => {
+it("sends the join only with the page state of the config, and opens the overview when the state changed", async () => {
   vi.resetModules();
   const sync = await import("./viewsync");
   const { site: freshSite } = await import("./site");
   const { joinProject } = await import("../api");
-  const reload = vi.fn();
-  vi.stubGlobal("location", { reload });
+  const assign = vi.fn();
+  vi.stubGlobal("location", { assign });
   const sent: (string | undefined)[] = [];
   vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
     sent.push((init.headers as Record<string, string>)["x-wg-view"]);
@@ -103,7 +115,7 @@ it("sends the join only with the page state of the config, and loads again when 
   loaded();
   await expect(join).rejects.toThrow(/another view/);
   expect(sent).toEqual(["state"]);
-  expect(reload).toHaveBeenCalledTimes(1);
+  expect(assign.mock.calls).toEqual([["/"]]);
 });
 
 it("starts the join again at its invitation when the view changes during the preview, and sends no stale confirm", async () => {

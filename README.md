@@ -972,7 +972,8 @@ An admin sees **View as** in the page header. It lists the accounts by workspace
 a banner above each page shows whom they view, and **Return to yourself** ends the view. The view belongs to the
 admin's signed-in session, so it changes in all open tabs. Each tab then opens the overview, because the project in
 its address belongs to the account that it showed before. Sign-out ends it. A start, a change, or a return applies
-only when the page that asks shows the current view; of two tabs that act at once, one loads again. Only an admin
+only when the page that asks shows the current view; of two tabs that act at once, one opens the overview. A tab
+whose request names an earlier view also opens the overview, even when the notice of the tab that changed it is late. Only an admin
 can list, start, change, or return from a view; sign-out ends the view of its own session without that check.
 
 The signed-in admin stays the account of each request. The view is a grant in the database for that session. On each

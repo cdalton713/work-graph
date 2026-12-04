@@ -259,7 +259,8 @@ interface GraphQLError {
   extensions?: { code?: string; type?: string; userPresentableMessage?: string };
 }
 
-interface GqlOptions { manageAccess?: true; teamSetup?: true }
+/** `notFound`: a read whose answer "not found" or "forbidden" is final gives HTTP 404, not 502. */
+interface GqlOptions { manageAccess?: true; teamSetup?: true; notFound?: true }
 
 /** An attached workspace lost its Linear OAuth grant. The owner connects it again in Settings. */
 export class LinearReconnectRequired extends LinearError {
@@ -441,6 +442,11 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
       if (shared && !mutation && (response.status === 404 || body?.errors?.some((error) =>
         /not.?found/i.test(error.extensions?.code ?? "") || /not found/i.test(error.message)))) {
         throw new LinearError("Resource not found in the shared project", 404);
+      }
+      if (options?.notFound && !mutation && !rated && response.status < 500 && (response.status === 403 || response.status === 404 ||
+          body?.errors?.some((error) => /not.?found|forbidden|permission/i.test(error.extensions?.code ?? "") ||
+            /not found|forbidden|permission|not authorized/i.test(error.message)))) {
+        throw new LinearError("project not found", 404);
       }
       const denied = options?.manageAccess && body?.errors?.find(({ message, extensions }) => {
         const code = extensions?.code ?? "";
@@ -948,6 +954,18 @@ async function projectIssues(projectId: string, fields: string, includeExternal:
 
 /** The states, members, and labels of the teams change seldom: one load serves ten minutes. */
 const META_MS = 10 * 60_000;
+
+/**
+ * Reads the project from Linear now, with the credential of this request: no cache. A project that this credential
+ * cannot read (removed, or the account lost access) gives HTTP 404. Another failure (network, rate limit) stays
+ * an error of its own, so the caller can try again.
+ */
+export async function readProject(projectId: string): Promise<Pick<Project, "id" | "name" | "url">> {
+  const data = await gql(`query($id:String!){ project(id:$id){ id name url } }`, { id: projectId }, { notFound: true });
+  if (!data.project) throw new LinearError(`project ${projectId} not found`, 404);
+  const { id, name, url } = data.project as { id: string; name: string; url: string };
+  return { id, name, url };
+}
 
 export async function loadGraph(projectId: string): Promise<GraphData> {
   const head = await gql(

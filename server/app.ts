@@ -40,7 +40,7 @@ import { isAutonomy } from "../src/lib/autonomy.ts";
 import { validateAgents } from "../src/lib/agents.ts";
 import { HOLD_EVERY_DEFAULT } from "../src/lib/hold.ts";
 import { isReviewEffort } from "../src/lib/review.ts";
-import { boardRead, NeedsLinearAccess, sharedLinear, LinearReadLimited, LinearError, LinearKeyRequired, LinearReconnectRequired, addComment, gql, linearBudget, linearCache, createLinearCache, changedProjects, changedSince, closeProject, listComments, listProjects, waitingIssues, loadGraph, markAnswered, readLinearTeams, setAutonomy, setHold, setPaused, setReviewEffort, setShared, updateIssue } from "./linear.ts";
+import { boardRead, NeedsLinearAccess, sharedLinear, LinearReadLimited, LinearError, LinearKeyRequired, LinearReconnectRequired, addComment, gql, linearBudget, linearCache, createLinearCache, changedProjects, changedSince, closeProject, listComments, listProjects, waitingIssues, loadGraph, markAnswered, readProject, readLinearTeams, setAutonomy, setHold, setPaused, setReviewEffort, setShared, updateIssue } from "./linear.ts";
 import { type Connection, type LinkMember, LinkHub, LinkRoomFull, QUEUE_MAX, RECONNECT_GRACE_MS, RESTART_CODE, realTimers as realLinkTimers, reportLinkError, type Timers } from "./link.ts";
 import type { LinkBus } from "./linkbus.ts";
 import { redisLinkBus } from "./linkbus-redis.ts";
@@ -1286,6 +1286,20 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (!id || !find()) throw new LinearError("no shared project with this id", 404);
     return id;
   };
+  /**
+   * The page opens a project of an owned workspace that is not in the workspace's list (another team, or a new
+   * project that the list does not have yet): is it still a project that this account can read? Linear answers now,
+   * with the account's own credential. The graph cache cannot answer this: it can give a graph that loaded before the
+   * account lost access. 404: Linear says that this account cannot read the project. Another error: try again.
+   */
+  api.get("/projects/:id/confirm", async (c) => {
+    c.header("Cache-Control", "no-store");
+    const id = c.req.param("id");
+    if (c.var.viewer) await sharedProject(id);
+    const project = await readProject(id);
+    if (project.id !== id) throw new LinearError("project not found", 404);
+    return c.json({ ...project, workspace: linearWorkspace.getStore()!.id });
+  });
   // `?have=<version>`: the page has this version already. Then the answer has no body, except while the graph is stale.
   api.get("/projects/:id/graph", async (c) => {
     const viewer = c.var.viewer;

@@ -852,6 +852,38 @@ describe("graph cache of the server", () => {
     }
   });
 
+  it("confirms an unlisted project with Linear now, not from a warm graph, after the account lost access", async () => {
+    const { state } = graphLinear();
+    let lost = false;
+    const respond = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      const { query, variables } = JSON.parse(init!.body as string);
+      if (!state.down && query.includes("project(id:$id){ id name url }")) {
+        return { ok: true, status: 200, json: async () => lost
+          ? { data: null, errors: [{ message: "Entity not found: Project", extensions: { code: "INPUT_ERROR" } }] }
+          : { data: { project: { id: variables.id, name: "Nine", url: "u" } } } } as Response;
+      }
+      return respond(url, init);
+    });
+    const server = cached();
+    const confirm = () => server.request("/api/projects/p9/confirm", { headers: local });
+    expect(await (await confirm()).json()).toEqual({ id: "p9", name: "Nine", url: "u", workspace: "work" });
+    expect((await graph(server, "p9")).status).toBe(200);
+    // The account loses access to the project in Linear. A check for changes sees no change, so the warm graph
+    // still serves the page with no `stale`: it cannot prove access.
+    lost = true;
+    clock.at += 1;
+    const warm = await graph(server, "p9");
+    expect(warm.status).toBe(200);
+    expect(await warm.json()).not.toHaveProperty("stale");
+    const refused = await confirm();
+    expect(refused.status).toBe(404);
+    expect(refused.headers.get("cache-control")).toBe("no-store");
+    // A failure that is not an answer of Linear about the project is not "not found": the page tries again.
+    state.down = true;
+    expect((await confirm()).status).toBe(502);
+  });
+
   it("forgets only the graph of the project of the written issue, not the project that the request names", async () => {
     const { asked, state } = graphLinear();
     const server = cached();

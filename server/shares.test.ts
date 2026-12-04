@@ -156,10 +156,23 @@ databaseSuites((open) => {
       }
       expect(await (await joinAs(member, view)).json()).toEqual({ project: "Example", owner: "Ada", role: "viewer" });
       expect((await (await owner.request(share)).json()).members).toEqual([]);
-      expect(await (await join(view)).json()).toMatchObject({ project: "Example", role: "viewer" });
+      const joined = await (await join(view)).json();
+      expect(joined).toMatchObject({ project: "Example", role: "viewer", projectId: "project" });
       const memberStatus = await (await member.request("/api/status")).json();
       const shared = memberStatus.workspaces.find(({ id }: { id: string }) => id.startsWith("shared:"));
       expect(shared).toMatchObject({ name: "Example", owner: "Ada", role: "viewer", projectId: "project" });
+      // The join answer opens the project on the member's page, and a member opens it again in place of a second join.
+      expect(joined.workspace).toBe(shared.id);
+      // A second session of the member: the join attempts of each session have a limit.
+      const again = await account("Grace");
+      expect(again.accountId).toBe(member.accountId);
+      expect(await (await joinAs(again, view)).json()).toEqual({ project: "Example", owner: "Ada", role: "viewer",
+        member: { role: "viewer", workspace: shared.id, projectId: "project" } });
+      expect(await (await joinAs(again, view, true)).json()).toEqual({ project: "Example", role: "viewer", workspace: shared.id, projectId: "project" });
+      expect(await (await joinAs(owner, view)).json()).toEqual({ project: "Example", owner: "Ada", role: "viewer",
+        member: { role: "owner", workspace: "work", projectId: "project" } });
+      expect(await (await joinAs(owner, view, true)).json()).toEqual({ project: "Example", role: "viewer", workspace: "work", projectId: "project" });
+      expect(await (await joinAs(other, view)).json()).toEqual({ project: "Example", owner: "Ada", role: "viewer" });
       const headers = { "x-workspace": shared.id };
       const summary = { id: shared.id, name: "Example", owner: "Ada", role: "viewer", projectId: "project" };
       const status = await (await member.request("/api/status", "GET", undefined, headers)).json();

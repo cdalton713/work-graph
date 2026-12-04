@@ -108,3 +108,35 @@ test("Return to yourself on the join screen keeps the invitation and waits for a
   await expect(page.getByText("You joined as a collaborator.")).toBeVisible();
   expect(confirms).toEqual(["self"]);
 });
+
+test("the join opens the project, and a member opens it again without a second join", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop-1440x900");
+  const invitation = "/join/" + "c".repeat(43);
+  let member = false;
+  const confirms: boolean[] = [];
+  await context.route(serviceUrl() + "/api/config", (route) => route.fulfill({ json: {
+    auth: true, signIn: "linear", user: { email: "ada@example.com" }, viewState: "self",
+  } }));
+  await context.route(serviceUrl() + "/api/join", (route) => {
+    const confirm = route.request().postDataJSON().confirm === true;
+    if (confirm) {
+      confirms.push(true);
+      member = true;
+      return route.fulfill({ json: { project: "Atlas", role: "viewer", workspace: "shared:m1", projectId: "atlas" } });
+    }
+    return route.fulfill({ json: { project: "Atlas", owner: "Bea", role: "viewer",
+      ...(member ? { member: { role: "viewer", workspace: "shared:m1", projectId: "atlas" } } : {}) } });
+  });
+
+  await page.goto(serviceUrl() + invitation);
+  await page.getByRole("button", { name: "Join" }).click();
+  await expect(page).toHaveURL(serviceUrl() + "/?workspace=shared%3Am1&project=atlas");
+  expect(confirms).toEqual([true]);
+
+  await page.goto(serviceUrl() + invitation);
+  await expect(page.getByText("You already joined this project as a viewer.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Join" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Open project" }).click();
+  await expect(page).toHaveURL(serviceUrl() + "/?workspace=shared%3Am1&project=atlas");
+  expect(confirms).toEqual([true]);
+});

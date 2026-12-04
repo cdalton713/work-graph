@@ -2,7 +2,16 @@ import { useEffect, useRef, useState } from "react";
 import { joinProject } from "../api";
 import { isStandalone } from "../lib/screen";
 import { BrowserSignInHelp, InstalledSignInHelp, isInAppBrowser } from "./SignIn";
-import type { ProjectJoin, ProjectJoinPreview } from "../lib/types";
+import type { ProjectAddress, ProjectJoin, ProjectJoinPreview } from "../lib/types";
+
+/** The page of a joined project. */
+export const projectPath = ({ workspace, projectId }: ProjectAddress) =>
+  "/?" + new URLSearchParams({ workspace, project: projectId });
+
+/** What an owner or a member reads in place of the invitation. */
+export function memberText(role: NonNullable<ProjectJoinPreview["member"]>["role"]) {
+  return role === "owner" ? "You own this project." : `You already joined this project as a ${role}.`;
+}
 
 export function Join({ path, returnedFromSignIn }: { path: string; returnedFromSignIn: boolean }) {
   const request = useRef<Promise<ProjectJoinPreview | null>>(null);
@@ -34,8 +43,10 @@ export function Join({ path, returnedFromSignIn }: { path: string; returnedFromS
     setBusy(true);
     try {
       const value = await joinProject(token, true);
-      if (value) setJoined(value);
-      else setSignInRequired(true);
+      if (!value) setSignInRequired(true);
+      // The link opens the project. Without its address (the owner's workspace is not on the page), it says so.
+      else if (value.workspace && value.projectId) location.replace(projectPath({ workspace: value.workspace, projectId: value.projectId }));
+      else setJoined(value);
     } catch (reason) {
       setError((reason as Error).message);
     } finally {
@@ -56,6 +67,12 @@ export function Join({ path, returnedFromSignIn }: { path: string; returnedFromS
         </> :
           error ? <p role="alert">{error}</p> :
           joined ? <p role="status">You joined as a {joined.role}.</p> :
+          preview?.member ? <>
+            <p role="status">{memberText(preview.member.role)}</p>
+            <div className="account-actions">
+              <button type="button" onClick={() => location.replace(projectPath(preview.member!))}>Open project</button>
+            </div>
+          </> :
           preview ? <>
             <p>{preview.owner} invited you to join as a {preview.role}.</p>
             <div className="account-actions">

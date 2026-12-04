@@ -176,11 +176,31 @@ export function createShares(sql: Sql, crypto: CredentialCrypto, notify: (tenant
       return (await changeMemberWithClaims(project, member, role)) !== null;
     },
 
-    async preview(token: string) {
-      const [row] = await sql.query<{ project: string; owner: string; kind: ShareKind }>(`
-        SELECT s.project_name AS project, t.human AS owner, s.kind FROM shares s
-        JOIN tenants t ON t.id = s.tenant_id WHERE s.token_hash = $1 AND s.revoked_at IS NULL`, [tokenHash(token)]);
-      return row ? { project: row.project, owner: row.owner, role: roleFor(row.kind) } : null;
+    /**
+     * The invitation of a live link. `joined`: the account already owns the project or is a member, with the address
+     * of the project on its page (`membership` null for the owner).
+     */
+    async preview(token: string, account: string) {
+      const [row] = await sql.query<{
+        project: string; owner: string; kind: ShareKind; connection: string; projectId: string;
+        isOwner: boolean; membership: string | null; memberRole: MemberRole | null;
+      }>(`
+        SELECT s.project_name AS project, t.human AS owner, s.kind, s.connection_id AS connection, s.project_id AS "projectId",
+          (t.owner_user_id = a.owner_user_id) AS "isOwner", m.id AS membership, m.role AS "memberRole"
+        FROM shares s
+        JOIN tenants t ON t.id = s.tenant_id
+        LEFT JOIN tenants a ON a.id = $2
+        LEFT JOIN project_members m ON m.tenant_id = s.tenant_id AND m.connection_id = s.connection_id
+          AND m.project_id = s.project_id AND m.user_id = a.owner_user_id
+        WHERE s.token_hash = $1 AND s.revoked_at IS NULL`, [tokenHash(token), account]);
+      if (!row) return null;
+      const preview = { project: row.project, owner: row.owner, role: roleFor(row.kind) };
+      const place = { connection: row.connection, projectId: row.projectId };
+      if (row.isOwner) return { ...preview, joined: { ...place, role: "owner" as const, membership: null } };
+      if (row.membership && row.memberRole) {
+        return { ...preview, joined: { ...place, role: row.memberRole, membership: row.membership } };
+      }
+      return { ...preview, joined: null };
     },
 
     async join(account: string, token: string) {
@@ -196,21 +216,21 @@ export function createShares(sql: Sql, crypto: CredentialCrypto, notify: (tenant
         if (!member) return null;
         const project = share.name;
         const role = roleFor(share.kind);
-        if (member.id === owner) return { share, project, role, changed: false } as const;
+        if (member.id === owner) return { share, project, role, membership: null, changed: false } as const;
         const params: ProjectScope = [share.tenant, share.connection, share.project];
-        const [prior] = await query<{ role: MemberRole }>(`SELECT role FROM project_members
+        const [prior] = await query<{ id: string; role: MemberRole }>(`SELECT id, role FROM project_members
           WHERE ${scope} AND user_id = $4`, [...params, member.id]);
         if (prior && (prior.role === "collaborator" || prior.role === role)) {
-          return { share, project, role: prior.role, changed: false } as const;
+          return { share, project, role: prior.role, membership: prior.id, changed: false } as const;
         }
         if (!prior) {
           const [count] = await query<{ count: number }>(`SELECT count(*)::int AS count FROM project_members WHERE ${scope}`, params);
           if (count.count >= MAX_PROJECT_MEMBERS) return "full" as const;
         }
-        await query(`INSERT INTO project_members (tenant_id, connection_id, project_id, user_id, role, share_id)
+        const [joined] = await query<{ id: string }>(`INSERT INTO project_members (tenant_id, connection_id, project_id, user_id, role, share_id)
           VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant_id, connection_id, project_id, user_id)
-          DO UPDATE SET role = EXCLUDED.role, share_id = EXCLUDED.share_id`, [...params, member.id, role, share.id]);
-        return { share, project, role, changed: true } as const;
+          DO UPDATE SET role = EXCLUDED.role, share_id = EXCLUDED.share_id RETURNING id`, [...params, member.id, role, share.id]);
+        return { share, project, role, membership: joined.id, changed: true } as const;
       });
       if (result && result !== "full" && result.changed) {
         await Promise.all([notify(result.share.tenant, true), notify(account, true)]);

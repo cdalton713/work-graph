@@ -345,17 +345,32 @@ databaseSuites((open) => {
       await viewing.request(VIEW_AS, "POST", { account: ada.accountId });
       const stale = await viewing.request("/api/account", "GET", undefined, { "x-wg-view": "self" });
       expect(stale.status).toBe(409);
-      expect((await stale.json()).code).toBe("view_changed");
+      // The refusal names the view of the session now, so the page can tell a change of the view from a new sign-in.
+      expect(await stale.json()).toMatchObject({ code: "view_changed", viewAs: ada.accountId });
 
       // The viewing tab shows Ada's Settings; another tab returns. Its delete then must not delete the admin.
       const gone = viewing.state!;
       await viewing.request(VIEW_AS, "DELETE", {});
       const late = await viewing.request("/api/account", "DELETE", { confirm: "delete" }, { "x-wg-view": gone });
       expect(late.status).toBe(409);
+      expect((await late.json()).viewAs).toBeNull();
       expect(await t.accounts.readTenant(adminAccount.accountId)).not.toBeNull();
       // A write that names an unknown view is refused.
       expect((await viewing.request("/api/account", "PATCH", { human: "Admin" }, { "x-wg-view": "" })).status).toBe(409);
       expect((await viewing.request("/api/account", "PATCH", { human: "Admin" })).status).toBe(200);
+    } finally { await t.close(); }
+  });
+
+  it("names the view of the session in a refusal after the same admin signs in again", async () => {
+    const t = await setup({ ...tracking, ADMINS: "admin@example.com" });
+    try {
+      const adminAccount = await t.account("Admin", "tracked");
+      const before = await adminAccount.session();
+      // Another tab signs in again: a new session with no view. The view of this page (the admin itself) did not change.
+      const again = await adminAccount.session();
+      const stale = await again.request("/api/account", "GET", undefined, { "x-wg-view": before.state! });
+      expect(stale.status).toBe(409);
+      expect(await stale.json()).toMatchObject({ code: "view_changed", viewAs: null });
     } finally { await t.close(); }
   });
 
@@ -422,9 +437,9 @@ databaseSuites((open) => {
       const [a, b] = await Promise.all([
         one.request(VIEW_AS, "POST", { account: ada.accountId }), two.request(VIEW_AS, "POST", { account: bea.accountId })]);
       expect([a.status, b.status].sort()).toEqual([200, 409]);
-      expect((await (a.status === 409 ? a : b).json()).code).toBe("view_changed");
-      const [winner, loser] = a.status === 200 ? [one, two] : [two, one];
       const first = (await t.accounts.viewGrants.live(one.id))!;
+      expect(await (a.status === 409 ? a : b).json()).toMatchObject({ code: "view_changed", viewAs: first.target });
+      const [winner, loser] = a.status === 200 ? [one, two] : [two, one];
       expect(first.target).toBe(a.status === 200 ? ada.accountId : bea.accountId);
 
       // The other tab still shows the admin's own account: its Change and its Return change nothing.

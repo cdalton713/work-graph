@@ -8,7 +8,7 @@ import type { HoldInput } from "./lib/hold";
 import { pageEvent, type PageEvent } from "./lib/telemetry";
 import { maxEncodedWorkspaceLength, maxOmittedWorkspaces, omitWorkspacesHeader, retryDeadline } from "./lib/retry-after";
 import { site } from "./lib/site";
-import { openChangedView, pageReady, viewHeaders } from "./lib/viewsync";
+import { pageReady, refusedView, viewHeaders } from "./lib/viewsync";
 import type { OverviewData } from "./lib/overview";
 import type { ViewAccount, ViewAsAccount, ViewAsChoices } from "./lib/types";
 import type { SetupTeam, SetupTeamInput, TeamSetupResult, TeamSetupState, StarterResult, Account, ListedTeam, Comment, GraphData, Project, Issue, IssuePatch, ProjectJoin, ProjectJoinPreview, ProjectList, ProjectShare, NewShareLink, ShareKind, ShareMember, LinearAccess, AccessGrant, ServerStatus } from "./lib/types";
@@ -171,7 +171,7 @@ async function call<T>(path: string, init?: RequestInit, workspace = site.defaul
     location.reload();
   }
   // Another tab started or ended an admin's view: this page shows the old one.
-  if (response.status === 409 && body.code === "view_changed") openChangedView();
+  if (response.status === 409 && body.code === "view_changed") refusedView(body);
   if (!response.ok) {
     if (response.status === 403 && body.code === "needs_linear_access" && method !== "GET" && method !== "HEAD") {
       window.dispatchEvent(new CustomEvent(linearAccessRequired, { detail: workspace }));
@@ -219,7 +219,7 @@ export async function joinProject(token: string, confirm?: true): Promise<Projec
   });
   const body = await response.json().catch(() => ({}));
   if (response.status === 401 && body.login) return null;
-  if (response.status === 409 && body.code === "view_changed") openChangedView();
+  if (response.status === 409 && body.code === "view_changed") refusedView(body);
   if (!response.ok) throw new Error(body.error || "Could not join the project");
   return body;
 }
@@ -230,7 +230,7 @@ async function viewAsCall<T>(method: string, data?: object, signal?: AbortSignal
   });
   const body = await response.json().catch(() => ({}));
   // Another tab changed the view first: this page shows an old one.
-  if (response.status === 409 && body.code === "view_changed") openChangedView();
+  if (response.status === 409 && body.code === "view_changed") refusedView(body);
   if (!response.ok) throw new ApiError(response.status, body);
   return body as T;
 }

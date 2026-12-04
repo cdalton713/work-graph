@@ -40,7 +40,7 @@ import { isAutonomy } from "../src/lib/autonomy.ts";
 import { validateAgents } from "../src/lib/agents.ts";
 import { HOLD_EVERY_DEFAULT } from "../src/lib/hold.ts";
 import { isReviewEffort } from "../src/lib/review.ts";
-import { boardRead, NeedsLinearAccess, sharedLinear, LinearReadLimited, LinearError, LinearKeyRequired, LinearReconnectRequired, addComment, gql, linearBudget, linearCache, createLinearCache, changedProjects, changedSince, closeProject, listComments, listProjects, waitingIssues, loadGraph, markAnswered, readLinearTeams, setAutonomy, setHold, setPaused, setReviewEffort, setShared, updateIssue } from "./linear.ts";
+import { boardRead, NeedsLinearAccess, sharedLinear, LinearReadLimited, LinearError, LinearKeyRequired, LinearReconnectRequired, addComment, gql, linearBudget, linearCache, createLinearCache, changedProjects, changedSince, closeProject, listComments, listProjects, waitingIssues, loadGraph, markAnswered, readProject, readLinearTeams, setAutonomy, setHold, setPaused, setReviewEffort, setShared, updateIssue } from "./linear.ts";
 import { type Connection, type LinkMember, LinkHub, LinkRoomFull, QUEUE_MAX, RECONNECT_GRACE_MS, RESTART_CODE, realTimers as realLinkTimers, reportLinkError, type Timers } from "./link.ts";
 import type { LinkBus } from "./linkbus.ts";
 import { redisLinkBus } from "./linkbus-redis.ts";
@@ -59,6 +59,9 @@ import { CONFIG_TENANT_ID, configTenants, TENANT_IDLE_MS, type SharedWorkspace, 
 /** How many project graphs the overview loads at the same time. */
 const OVERVIEW_LOADS = 4;
 /** An API request that takes longer than this writes a log line. */
+/** At most this many project checks (`/api/projects/:id/confirm`) for one caller in `CONFIRM_WINDOW_MS`. */
+export const CONFIRM_LIMIT = 10;
+export const CONFIRM_WINDOW_MS = 60_000;
 export const SLOW_MS = 5_000;
 
 /**
@@ -951,8 +954,9 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     app.post("/api/projects/:id/members/:member/access", missing);
   }
   const creationEnabled = process.env.WG_CREATE_PROJECTS === "1";
-  const api = new Hono<{ Variables: { viewer: boolean; creationActor?: string } }>();
-  api.use((c, next) => boardRead.run(c.req.method === "GET" && /^\/api\/(?:projects|overview|projects\/[^/]+\/graph|issues\/[^/]+\/comments)$/.test(c.req.path), next));
+  const api = new Hono<{ Variables: { viewer: boolean; creationActor?: string; caller?: string } }>();
+  // HEAD runs the GET route, so it is a board read too: it honors the Linear cooldown of the credential.
+  api.use((c, next) => boardRead.run((c.req.method === "GET" || c.req.method === "HEAD") && /^\/api\/(?:projects|overview|projects\/[^/]+\/(?:graph|confirm)|issues\/[^/]+\/comments)$/.test(c.req.path), next));
   // The API can change Linear with the user's key. Accept only this page as the caller.
   api.use(async (c, next) => {
     const shared = sharedScope.getStore();
@@ -977,6 +981,9 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (tenants && membership) checkLinkTenant(membership.tenant.id);
     const role = membership?.role ?? null;
     const viewer = readOnly || role === "viewer";
+    // The signed-in person, for the limits of each caller: in the hosted mode with no account store, all of them share
+    // one tenant.
+    if (session) c.set("caller", session.accountId ?? session.email);
     if (creationEnabled && !viewer && membership?.role === "owner" && session && !view) {
       c.set("creationActor", JSON.stringify([membership.tenant.id, session.accountId ?? session.email]));
     }
@@ -1271,6 +1278,9 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
    * When Linear does not give the list, the answer is 503 and no older list counts: the server gives a project only
    * while it knows that the project is shared. Each server process has its own list.
    */
+  /** The project checks (`/confirm`) of each caller (tenant, workspace, and signed-in person), shared through Redis. */
+  const confirmLimit = attemptLimit({ redis: redis ?? undefined, prefix: linkPrefix ?? LINK_PREFIX, now: clock },
+    "project-checks:", CONFIRM_WINDOW_MS, CONFIRM_LIMIT);
   const sharedProject = async (id: string | undefined, workspace = linearWorkspace.getStore()!.id): Promise<string> => {
     const { state } = scope();
     const { sharedNames } = state;
@@ -1286,6 +1296,54 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (!id || !find()) throw new LinearError("no shared project with this id", 404);
     return id;
   };
+  /**
+   * The page opens a project of an owned workspace that is not in the workspace's list (another team, or a new
+   * project that the list does not have yet): is it still a project that this account can read? Linear answers now,
+   * with the account's own credential. The graph cache cannot answer this: it can give a graph that loaded before the
+   * account lost access. 404: Linear says that this account cannot read the project. Another error: try again.
+   */
+  //
+  // Like the other Linear reads of the board, it honors the cooldown of the credential after a rate limit (`boardRead`),
+  // and it has its own limit for each caller (`CONFIRM_LIMIT` in `CONFIRM_WINDOW_MS`), since no cache stands before it.
+  //
+  // In the mode with no sign-in (no auth, see `configTenants`), each caller that reaches the server is the owner. This
+  // route then gives that caller no more than the graph route does already: the graph of any project id (with its name
+  // and URL) through the same credential. A read-only page checks the shared list first, as the graph route does.
+  api.get("/projects/:id/confirm", async (c) => {
+    c.header("Cache-Control", "no-store");
+    const id = c.req.param("id");
+    const workspaceKey = createHash("sha256").update(JSON.stringify([scope().tenant.id, linearWorkspace.getStore()!.id])).digest("hex");
+    const callerKey = createHash("sha256").update(JSON.stringify([scope().tenant.id, linearWorkspace.getStore()!.id, c.var.caller ?? null])).digest("hex");
+    const wait = await confirmLimit(callerKey);
+    if (wait > 0) {
+      const error = new LinearError("Too many project checks. Try again soon.", 429);
+      error.retryAfter = String(Math.max(1, Math.ceil(wait / 1000)));
+      throw error;
+    }
+    // The cooldown of the credential after a rate limit, for all instances: each one also keeps its own (`boardRead`).
+    const cooldownKey = (linkPrefix ?? LINK_PREFIX) + "project-check-cooldown:" + workspaceKey;
+    if (redis) {
+      const left = Number(await redis.write((client) => client.pttl(cooldownKey), false));
+      if (left > 0) {
+        const error = new LinearError("Linear rate limit", 429);
+        error.retryAfter = String(Math.ceil(left / 1000));
+        throw error;
+      }
+    }
+    if (c.var.viewer) await sharedProject(id);
+    let project;
+    try {
+      project = await readProject(id);
+    } catch (error) {
+      if (redis && error instanceof LinearReadLimited) {
+        const left = Math.max(1, Number(error.remaining())) * 1000;
+        await redis.write((client) => client.set(cooldownKey, "1", "PX", left), false).catch(() => {});
+      }
+      throw error;
+    }
+    if (project.id !== id) throw new LinearError("project not found", 404);
+    return c.json({ ...project, workspace: linearWorkspace.getStore()!.id });
+  });
   // `?have=<version>`: the page has this version already. Then the answer has no body, except while the graph is stale.
   api.get("/projects/:id/graph", async (c) => {
     const viewer = c.var.viewer;

@@ -22,7 +22,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { serializeSigned } from "hono/utils/cookie";
 import type { Rules } from "./access.ts";
-import { SLOW_MS, contractHash, createApp } from "./app.ts";
+import { CONFIRM_LIMIT, CONFIRM_WINDOW_MS, SLOW_MS, contractHash, createApp } from "./app.ts";
 import { setTransport } from "./linear.ts";
 import { DEAD_MS, linkSettings, PING_MS, RESTART_CODE, stopOnSignals, type Timers } from "./link.ts";
 import { memoryLinkBus } from "./linkbus.ts";
@@ -766,6 +766,7 @@ function graphLinear() {
       asked.one++;
       data = { issues: { nodes: state.changed.includes(variables.id) ? [{ id: "x" }] : [] }, comments: { nodes: [] }, project: { documents: { nodes: [] } } };
     }
+    else if (query.includes("project(id:$id){ id name url }")) data = { project: { id: variables.id, name: variables.id, url: "u" } };
     else if (query.includes("viewer{")) { asked.loads.push(variables.id); data = { viewer: { id: "me" }, project: { id: variables.id, name: variables.id, url: "u", projectMilestones: { nodes: [] }, documents: { nodes: [] } } }; }
     else if (query.includes("issues(first:25")) data = { project: { issues: { ...empty, nodes: state.issues[variables.id] ?? [] } } };
     else if (query.includes("commentCreate")) {
@@ -850,6 +851,145 @@ describe("graph cache of the server", () => {
       ada.link.stop();
       grace.link.stop();
     }
+  });
+
+  it("honors the Linear cooldown of the credential for a project check, with no retry", async () => {
+    graphLinear();
+    const respond = vi.mocked(fetch).getMockImplementation()!;
+    let checks = 0;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      const { query } = JSON.parse(init!.body as string);
+      if (!query.includes("project(id:$id){ id name url }")) return respond(url, init);
+      checks++;
+      return new Response(JSON.stringify({ errors: [{ message: "Rate limit exceeded", extensions: { code: "RATELIMITED" } }] }),
+        { status: 429, headers: { "retry-after": "30" } });
+    });
+    // A key of its own: the cooldown of the credential must not reach the other tests.
+    const server = createApp(rules, { team: TEAM, dist, workspaces: [{ ...workspace(), key: "cooldown-key" }], watchMs: 0, now: () => clock.at });
+    const confirm = () => server.request("/api/projects/p9/confirm", { headers: local });
+    const limited = await confirm();
+    expect(limited.status).toBe(429);
+    expect(checks).toBe(1);
+    // In the cooldown, the next check does not ask Linear, also not with HEAD (Hono runs the GET route for it).
+    expect((await confirm()).status).toBe(429);
+    expect((await server.request("/api/projects/p9/confirm", { method: "HEAD", headers: local })).status).toBe(429);
+    expect(checks).toBe(1);
+  });
+
+  it.skipIf(!localRedis)("shares the limit and the Linear cooldown of project checks between instances through Redis", async () => {
+    graphLinear();
+    const respond = vi.mocked(fetch).getMockImplementation()!;
+    let limited = false, checks = 0;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      const { query } = JSON.parse(init!.body as string);
+      if (!query.includes("project(id:$id){ id name url }")) return respond(url, init);
+      checks++;
+      return limited
+        ? new Response(JSON.stringify({ errors: [{ message: "Rate limit exceeded", extensions: { code: "RATELIMITED" } }] }),
+          { status: 429, headers: { "retry-after": "30" } })
+        : Response.json({ data: { project: { id: "p1", name: "One", url: "u" } } });
+    });
+    const redis = await startLocalRedis();
+    const options = { team: TEAM, dist, workspaces: [{ ...workspace(), key: "shared-limit-key" }], watchMs: 0, redisUrl: redis.url, now: () => clock.at };
+    const first = createApp(rules, options);
+    const second = createApp(rules, options);
+    try {
+      const confirm = (page: typeof first) => page.request("/api/projects/p1/confirm", { headers: local });
+      for (const page of [first, second]) {
+        await vi.waitFor(async () => expect((await (await page.request("/api/status", { headers: local })).json()).redisReady).toBe(true));
+      }
+      for (let i = 0; i < CONFIRM_LIMIT; i++) expect((await confirm(i % 2 ? first : second)).status).toBe(200);
+      expect((await confirm(first)).status).toBe(429);
+      expect((await confirm(second)).status).toBe(429);
+      expect(checks).toBe(CONFIRM_LIMIT);
+      // After the window, one instance gets a rate limit from Linear: the other one does not ask Linear in the cooldown.
+      await redis.close();
+      const fresh = await startLocalRedis();
+      const a = createApp(rules, { ...options, redisUrl: fresh.url }), b = createApp(rules, { ...options, redisUrl: fresh.url });
+      try {
+        for (const page of [a, b]) {
+          await vi.waitFor(async () => expect((await (await page.request("/api/status", { headers: local })).json()).redisReady).toBe(true));
+        }
+        limited = true;
+        checks = 0;
+        expect((await confirm(a)).status).toBe(429);
+        expect(checks).toBe(1);
+        const held = await confirm(b);
+        expect(held.status).toBe(429);
+        expect(Number(held.headers.get("retry-after"))).toBeGreaterThan(0);
+        expect(checks).toBe(1);
+      } finally {
+        a.link.stop();
+        b.link.stop();
+        await fresh.close();
+      }
+    } finally {
+      first.link.stop();
+      second.link.stop();
+      await redis.close();
+    }
+  });
+
+  it("keeps a limit of project checks for each signed-in person of a shared tenant", async () => {
+    graphLinear();
+    const page = createApp(hostedRoles, {
+      team: TEAM, dist, workspaces: [workspace()], readOnly: false, auth: rolesAuth, linkToken: rolesToken, watchMs: 0, now: () => clock.at,
+    });
+    try {
+      // In the hosted mode with no account store, the owner and each viewer share the config tenant.
+      const viewer = await rolesHeaders("grace@example.com");
+      const owner = await rolesHeaders("ada@example.com");
+      const confirm = (headers: Record<string, string>, id: string) => page.request(`/api/projects/${id}/confirm`, { headers });
+      for (let i = 0; i < CONFIRM_LIMIT; i++) expect((await confirm(viewer, `nope-${i}`)).status).not.toBe(429);
+      expect((await confirm(viewer, "nope")).status).toBe(429);
+      expect((await confirm(owner, "p1")).status).toBe(200);
+    } finally {
+      page.link.stop();
+    }
+  });
+
+  it("limits the project checks of each caller", async () => {
+    graphLinear();
+    const server = cached();
+    const confirm = () => server.request("/api/projects/p1/confirm", { headers: local });
+    for (let i = 0; i < CONFIRM_LIMIT; i++) expect((await confirm()).status).toBe(200);
+    const refused = await confirm();
+    expect(refused.status).toBe(429);
+    expect(Number(refused.headers.get("retry-after"))).toBeGreaterThan(0);
+    clock.at += CONFIRM_WINDOW_MS;
+    expect((await confirm()).status).toBe(200);
+  });
+
+  it("confirms an unlisted project with Linear now, not from a warm graph, after the account lost access", async () => {
+    const { state } = graphLinear();
+    let lost = false;
+    const respond = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      const { query, variables } = JSON.parse(init!.body as string);
+      if (!state.down && query.includes("project(id:$id){ id name url }")) {
+        return { ok: true, status: 200, json: async () => lost
+          ? { data: null, errors: [{ message: "Entity not found: Project", extensions: { code: "INPUT_ERROR" } }] }
+          : { data: { project: { id: variables.id, name: "Nine", url: "u" } } } } as Response;
+      }
+      return respond(url, init);
+    });
+    const server = cached();
+    const confirm = () => server.request("/api/projects/p9/confirm", { headers: local });
+    expect(await (await confirm()).json()).toEqual({ id: "p9", name: "Nine", url: "u", workspace: "work" });
+    expect((await graph(server, "p9")).status).toBe(200);
+    // The account loses access to the project in Linear. A check for changes sees no change, so the warm graph
+    // still serves the page with no `stale`: it cannot prove access.
+    lost = true;
+    clock.at += 1;
+    const warm = await graph(server, "p9");
+    expect(warm.status).toBe(200);
+    expect(await warm.json()).not.toHaveProperty("stale");
+    const refused = await confirm();
+    expect(refused.status).toBe(404);
+    expect(refused.headers.get("cache-control")).toBe("no-store");
+    // A failure that is not an answer of Linear about the project is not "not found": the page tries again.
+    state.down = true;
+    expect((await confirm()).status).toBe(502);
   });
 
   it("forgets only the graph of the project of the written issue, not the project that the request names", async () => {

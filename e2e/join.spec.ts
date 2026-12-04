@@ -167,6 +167,51 @@ test("an invitee without a team opens the shared project after the join, and set
   await expect(page.getByRole("navigation", { name: "Setup steps" })).toBeVisible();
 });
 
+/** Signs in as an invitee whose account setup is open, and joins the shared project Atlas. No reload after the join. */
+async function joinWithOpenSetup(page: import("@playwright/test").Page, token: string, teams: boolean) {
+  await page.route("**/api/account", async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    const response = await route.fetch();
+    const account = await response.json();
+    await route.fulfill({ response, json: { ...account, onboarding: {
+      name: true, workspaces: true, teams, token: false, connected: false, skipped: account.onboarding.skipped && teams,
+    } } });
+  });
+  await page.route("**/api/join", (route) => route.fulfill({ json: route.request().postDataJSON().confirm === true
+    ? { project: "Atlas", role: "collaborator", workspace: "shared:m3", projectId: "atlas" }
+    : { project: "Atlas", owner: "Bea", role: "collaborator" } }));
+  await page.goto(serviceUrl() + "/auth/login?as=ada&next=" + encodeURIComponent("/join/" + token.repeat(43)));
+  await page.getByRole("button", { name: "Join" }).click();
+  await expect(page).toHaveURL(serviceUrl() + "/?workspace=shared%3Am3&project=atlas");
+  await expect(page.getByRole("navigation", { name: "Setup steps" })).toHaveCount(0);
+}
+
+test("the setup guide that an invitee opens from Settings returns to the shared project", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop-1440x900");
+  await joinWithOpenSetup(page, "e", true);
+  await page.locator(".service-app .bar").getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: "Open setup guide" }).click();
+  await expect(page.getByRole("navigation", { name: "Setup steps" })).toBeVisible();
+  await page.getByRole("button", { name: "Skip for now" }).click();
+  // The end of the guide keeps the shared address and opens the project, not the overview.
+  await expect(page).toHaveURL(serviceUrl() + "/?workspace=shared%3Am3&project=atlas");
+  await expect(page.getByRole("navigation", { name: "Setup steps" })).toHaveCount(0);
+  await expect(page.locator(".service-app .bar")).toBeVisible();
+});
+
+test("the overview from a shared project shows the setup guide to an invitee without a team", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop-1440x900");
+  await joinWithOpenSetup(page, "f", false);
+  await page.locator(".service-app .bar").getByRole("button", { name: /Overview/ }).click();
+  // The project page changes the address; the account screens follow it, with no reload, and the overview needs a team.
+  await expect(page).toHaveURL(serviceUrl() + "/?");
+  await expect(page.getByRole("navigation", { name: "Setup steps" })).toBeVisible();
+  // Back in the browser history: the shared project opens again in place of the guide.
+  await page.goBack();
+  await expect(page).toHaveURL(serviceUrl() + "/?workspace=shared%3Am3&project=atlas");
+  await expect(page.getByRole("navigation", { name: "Setup steps" })).toHaveCount(0);
+});
+
 test("the owner opens a shared project after its workspace changed to another team", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop-1440x900");
   // The list of the workspace has only the projects of its team: the shared project left the list with the team change.
@@ -183,4 +228,60 @@ test("the owner opens a shared project after its workspace changed to another te
   // A project that the server does not find is still missing.
   await page.goto(serviceUrl() + "/?workspace=example&project=gone");
   await expect(page.getByText('No project "gone"', { exact: false }).first()).toBeVisible();
+});
+
+test("the owner's page asks again after a failed confirmation of an unlisted project", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop-1440x900");
+  for (const path of ["**/api/projects", "**/api/overview*"]) {
+    await page.route(path, async (route) => {
+      const response = await route.fetch();
+      const list = await response.json();
+      await route.fulfill({ response, json: { ...list, projects: list.projects.filter(({ id }: { id: string }) => id !== "project") } });
+    });
+  }
+  // A rate limit is no answer about the project: the page does not say "No project", and it asks again on focus.
+  let failures = 1;
+  const asked: number[] = [];
+  await page.route("**/api/projects/project/confirm", (route) => {
+    asked.push(failures);
+    return failures-- > 0 ? route.fulfill({ status: 429, json: { error: "Linear rate limit" } }) : route.fallback();
+  });
+  await page.goto(`${serviceUrl()}/auth/login?as=ada&next=${encodeURIComponent("/?workspace=example&project=project")}`);
+  await expect.poll(() => asked.length).toBe(1);
+  await expect(page.getByText(/No project "/)).toHaveCount(0);
+  await page.evaluate(() => dispatchEvent(new Event("focus")));
+  await expect(page.locator(".service-app .bar").getByRole("button", { name: /Example project/ })).toBeVisible();
+  expect(asked.length).toBe(2);
+  await expect(page.getByText(/No project "/)).toHaveCount(0);
+});
+
+test("browser Back to an unlisted project waits for a fresh confirmation, and shows no graph after access is gone", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop-1440x900");
+  for (const path of ["**/api/projects", "**/api/overview*"]) {
+    await page.route(path, async (route) => {
+      const response = await route.fetch();
+      const list = await response.json();
+      await route.fulfill({ response, json: { ...list, projects: list.projects.filter(({ id }: { id: string }) => id !== "project") } });
+    });
+  }
+  let revoked = false;
+  const graphs: boolean[] = [];
+  await page.route("**/api/projects/project/graph*", (route) => { graphs.push(revoked); return route.fallback(); });
+  await page.route("**/api/projects/project/confirm", async (route) => {
+    if (!revoked) return route.fallback();
+    // The answer comes late: the page must not load the graph in the meantime.
+    await new Promise(resolve => setTimeout(resolve, 500));
+    return route.fulfill({ status: 404, json: { error: "project not found" } });
+  });
+  await page.goto(`${serviceUrl()}/auth/login?as=ada&next=${encodeURIComponent("/?workspace=example&project=project")}`);
+  await expect(page.locator(".service-app .bar").getByRole("button", { name: /Example project/ })).toBeVisible();
+  await page.locator(".service-app .bar").getByRole("button", { name: /Overview/ }).click();
+  await expect(page).toHaveURL(serviceUrl() + "/?");
+  // The account loses access in Linear; the server still has a warm graph of the project.
+  revoked = true;
+  await page.goBack();
+  await expect(page).toHaveURL(serviceUrl() + "/?workspace=example&project=project");
+  await expect(page.getByText('No project "project"', { exact: false }).first()).toBeVisible();
+  await expect(page.locator(".service-app .bar").getByRole("button", { name: /Example project/ })).toHaveCount(0);
+  expect(graphs.filter(Boolean)).toEqual([]);
 });

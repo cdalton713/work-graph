@@ -11,7 +11,7 @@ import { site } from "./lib/site";
 import { pageReady, reloadForView, viewHeaders } from "./lib/viewsync";
 import type { OverviewData } from "./lib/overview";
 import type { ViewAccount, ViewAsAccount, ViewAsChoices } from "./lib/types";
-import type { SetupTeam, SetupTeamInput, TeamSetupResult, TeamSetupState, StarterResult, Account, ListedTeam, Comment, GraphData, Issue, IssuePatch, ProjectJoin, ProjectJoinPreview, ProjectList, ProjectShare, NewShareLink, ShareKind, ShareMember, LinearAccess, AccessGrant, ServerStatus } from "./lib/types";
+import type { SetupTeam, SetupTeamInput, TeamSetupResult, TeamSetupState, StarterResult, Account, ListedTeam, Comment, GraphData, Project, Issue, IssuePatch, ProjectJoin, ProjectJoinPreview, ProjectList, ProjectShare, NewShareLink, ShareKind, ShareMember, LinearAccess, AccessGrant, ServerStatus } from "./lib/types";
 
 /** The open project. A write names it (`x-project`), so the server can tell its coordinator at once. */
 let openProject: string | null = null;
@@ -286,6 +286,9 @@ export const api = {
   /** The projects, with a summary of each open one. */
   waiting: () => call<ProjectList & { summaries: Pick<OverviewData["summaries"][number], "id" | "workspace" | "you">[] }>("overview?view=waiting"),
   overview: () => call<OverviewData>("overview"),
+  /** Linear confirms now that this account can read a project that the list of its workspace does not have. */
+  confirmProject: (projectId: string, workspace: string) =>
+    call<Pick<Project, "id" | "name" | "url"> & { workspace: string }>(`${projectPath(projectId)}/confirm`, undefined, workspace),
   /** The graph with its version, or null when the page already has version `have`. */
   graph: (projectId: string, have?: string, workspace?: string) => call<(GraphData & { version: string }) | null>(`projects/${projectId}/graph${have ? `?have=${have}` : ""}`, undefined, workspace),
   claims: (id: string, workspace: string, signal: AbortSignal) =>

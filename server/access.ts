@@ -80,6 +80,7 @@ export const sharedRoutes: Readonly<Record<string, "list" | "project" | "issue" 
   "GET /api/projects/:id/plan/versions": "project",
   "GET /api/projects/:id/plan/versions/:version": "project",
   "GET /api/projects/:id/graph": "project",
+  "GET /api/projects/:id/confirm": "denied",
   "GET /api/projects/:id/presence": "project",
   "POST /api/projects/:id/commands": "project",
   "POST /api/projects/:id/asks/:ask/reply": "project",

@@ -25,7 +25,9 @@ function Command({ text, label }: { text: string; label: string }) {
   return <div className="account-command"><pre>{text}</pre><CopyButton text={text} label={label} /></div>;
 }
 
-export function Onboarding({ account, refresh, overview }: { account: Account; refresh: RefreshAccount; overview: () => void }) {
+export function Onboarding({ account, refresh, overview, finishLabel = "Go to overview" }: {
+  account: Account; refresh: RefreshAccount; overview: () => void; finishLabel?: string;
+}) {
   // After Linear returns from a workspace connection, show its result on the workspaces step.
   const [step, setStep] = useState<Step>(() => new URLSearchParams(location.search).has("connect") ? "workspaces"
     : firstStep({ ...account.onboarding, skipped: false }, false) ?? "name");
@@ -153,7 +155,7 @@ export function Onboarding({ account, refresh, overview }: { account: Account; r
               <p role="status">{account.onboarding.connected ? <><code>wg</code> is connected.</> :
                 <>Waiting for <code>wg</code> to connect. Run <code>wg login</code> and <code>wg doctor</code> on your machine.</>}</p>
               <AccountError error={connectError} />
-              {canOpenOverview && <div><button className="primary" onClick={finish}>Go to overview</button></div>}
+              {canOpenOverview && <div><button className="primary" onClick={finish}>{finishLabel}</button></div>}
             </>}
             {step === "teams" && !done.teams && <p>Create or select a team for each workspace to continue.</p>}
             {next && step !== "name" && <div><button disabled={step === "teams" && !done.teams} onClick={() => continueTo(next)}>Continue</button></div>}

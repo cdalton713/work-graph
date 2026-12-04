@@ -2,7 +2,7 @@ import { Notices, useNoticeStartup } from "./components/Notices";
 import { updateBadge } from "./lib/push";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { pageEvent } from "./lib/telemetry";
-import { accountApi, api, setOpenProject } from "./api";
+import { ApiError, accountApi, api, setOpenProject } from "./api";
 import { Onboarding } from "./components/Onboarding";
 import { AccountError, Settings, useAccountAction } from "./components/Settings";
 import { firstStep } from "./lib/onboarding";
@@ -42,13 +42,17 @@ const POLL_MS = 15_000;
 /** The overview loads a graph for each open project, so it polls less often than one graph. */
 const OVERVIEW_MS = 60_000;
 
+/** A change of the address by `useQuery`. Each user of the hook follows it, so the address is the one source of truth. */
+const QUERY_EVENT = "wg-query";
+
 function useQuery() {
   const read = () => new URLSearchParams(location.search);
   const [query, setQuery] = useState(read);
   useEffect(() => {
-    const sync = () => setQuery(read());
+    const sync = () => setQuery(old => old.toString() === location.search.slice(1) ? old : read());
     addEventListener("popstate", sync);
-    return () => removeEventListener("popstate", sync);
+    addEventListener(QUERY_EVENT, sync);
+    return () => { removeEventListener("popstate", sync); removeEventListener(QUERY_EVENT, sync); };
   }, []);
   const set = useCallback((changes: Record<string, string | readonly string[] | null>, push: boolean | "issue" = false) => {
     const next = read();
@@ -63,6 +67,8 @@ function useQuery() {
     const state = push === "issue" ? { issuePanel: true } : push ? null : history.state;
     history[push ? "pushState" : "replaceState"](state, "", `?${next}`);
     setQuery(next);
+    // The other users of the hook (the account screens around the project page) follow the new address.
+    dispatchEvent(new Event(QUERY_EVENT));
   }, []);
   return [query, set] as const;
 }
@@ -107,7 +113,9 @@ export function ServiceApp({ createProjects }: { createProjects?: boolean } = {}
   // An admin's view has no Settings or setup guide: they change the account.
   const page = site.viewAs ? null : query.get("page");
   const route = (page: string | null) => navigate({ page }, true);
-  const overview = () => { setGuide(false); navigate({ page: null, project: null, workspace: null }, true); };
+  // The end of the setup guide opens the shared project of the address, when there is one, and else the overview.
+  const sharedOpen = opensSharedProject(query);
+  const overview = () => { setGuide(false); navigate(sharedOpen ? { page: null } : { page: null, project: null, workspace: null }, true); };
   // Each workspace needs its own team first: without one, work-graph has no team to load projects from.
   // The account of a view has no settings (ViewAccount).
   const full = account && !("view" in account) ? account : null;
@@ -151,11 +159,26 @@ export function ServiceApp({ createProjects }: { createProjects?: boolean } = {}
         <p role="status">Loading your account…</p>}
     </div></main> : page === "settings" ?
       <Settings account={full} refresh={refreshFull} openGuide={() => route("setup")} /> :
-      <Onboarding account={full} refresh={refreshFull} overview={overview} />}
+      <Onboarding account={full} refresh={refreshFull} overview={overview} finishLabel={sharedOpen ? "Open shared project" : undefined} />}
   </div>;
 }
 
 type DirectoryProject = ProjectList["projects"][number];
+
+/**
+ * The server's answer for a project that the list of an owned workspace does not have: the project when Linear
+ * confirms now that this account can read it, null when the answer is final (not found, or no access). Another
+ * failure (network, rate limit, Linear down) is no answer: it throws, so the page asks again.
+ */
+export async function confirmUnlisted<T extends { id: string; workspace: string }>(read: () => Promise<T>, workspace: string, id: string): Promise<T | null> {
+  try {
+    const found = await read();
+    return found.workspace === workspace && found.id === id ? found : null;
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 403 || error.status === 404)) return null;
+    throw error;
+  }
+}
 
 function includePending<T extends ProjectList>(list: T | null, pending: DirectoryProject | null) {
   if (!list || !pending || list.projects.some(p => p.workspace === pending.workspace && p.id === pending.id)) return list;
@@ -218,20 +241,39 @@ export function App({ createProjects, openSettings, overviewWorkspace = site.def
   // only the projects of its team: a project of the owner's in another team (the team changed after a share link
   // was made) opens by its id. Only the server can confirm that an unlisted project still exists for this owner.
   const unlistedId = !selection.project && ownedWorkspace ? starter?.project.id ?? (selection.missing ? query.get("project") : null) : null;
-  const unlisted = unlistedId ? `${selectedWorkspace}\n${unlistedId}` : null;
+  // Each visit of an unlisted project needs its own confirmation: an answer of an earlier visit (before Overview and
+  // browser Back) does not open the project, since the account can have lost access since then. Until the answer of this
+  // visit, the project is not open, so the page loads no graph of it.
+  const unlistedProject = unlistedId ? `${selectedWorkspace}\n${unlistedId}` : null;
+  // A visit is the time that the address names the project; a poll of the list does not start a new one.
+  const address = `${selectedWorkspace}\n${query.get("project") ?? ""}`;
+  const [visit, setVisit] = useState({ address, count: 0 });
+  if (visit.address !== address) setVisit({ address, count: visit.count + 1 });
+  const unlisted = unlistedProject ? `${visit.count}\n${unlistedProject}` : null;
   const ownedName = ownedWorkspace?.name;
   const [confirmed, setConfirmed] = useState<{ key: string; project: DirectoryProject | null } | null>(null);
+  // A failed confirmation is no answer: it is not saved, and the page asks again at the next poll or on focus.
+  const [confirmAttempt, setConfirmAttempt] = useState(0);
   useEffect(() => {
     if (!unlisted || !unlistedId || ownedName === undefined) return;
-    let live = true;
-    const settle = (project: DirectoryProject | null) => { if (live) setConfirmed({ key: unlisted, project }); };
-    api.graph(unlistedId, undefined, selectedWorkspace).then(graph => {
-      const matches = graph && !graph.stale && graph.workspace === selectedWorkspace && graph.project.id === unlistedId;
-      settle(matches ? { ...graph.project, workspace: selectedWorkspace, workspaceName: ownedName,
-        status: "", statusType: starter ? "planned" : "" } : null);
-    }).catch(() => settle(null));
-    return () => { live = false; };
-  }, [unlisted, unlistedId, selectedWorkspace, ownedName, starter]);
+    let live = true, timer: number | undefined;
+    const retry = () => { if (live && !document.hidden) setConfirmAttempt(n => n + 1); };
+    const stopRetry = () => {
+      window.clearTimeout(timer);
+      removeEventListener("focus", retry);
+      document.removeEventListener("visibilitychange", retry);
+    };
+    confirmUnlisted(() => api.confirmProject(unlistedId, selectedWorkspace), selectedWorkspace, unlistedId).then(found => {
+      if (live) setConfirmed({ key: unlisted, project: found && { ...found, workspace: selectedWorkspace, workspaceName: ownedName,
+        status: "", statusType: starter ? "planned" : "" } });
+    }, () => {
+      if (!live) return;
+      timer = window.setTimeout(retry, OVERVIEW_MS);
+      addEventListener("focus", retry);
+      document.addEventListener("visibilitychange", retry);
+    });
+    return () => { live = false; stopRetry(); };
+  }, [unlisted, unlistedId, selectedWorkspace, ownedName, starter, confirmAttempt]);
   const project = selection.project ?? (unlisted && confirmed?.key === unlisted ? confirmed.project : null);
   // The page says that a project is missing only after the server's answer.
   const missing = project || (unlisted && confirmed?.key !== unlisted) ? null : selection.missing;

@@ -22,8 +22,8 @@ export const KIND_LABELS = new Set(["merge-point", "ship-point", "ops", "decisio
 export class LinearError extends Error {
   status: number;
   retryAfter?: string;
-  /** The code of Linear's first error, for example `INPUT_ERROR`: Linear refused the request and changed nothing. */
-  code?: string;
+  /** Linear's message for the first error of its answer, when it answered with one. A hosted server keeps it out of `message`. */
+  reason?: string;
   constructor(message: string, status = 502) {
     super(message);
     this.status = status;
@@ -467,7 +467,7 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
       const failure: Failure = rated ? "rate" : response.status >= 500 ? "server" : "final";
       const retryAfter = typeof response.headers?.get === "function" ? response.headers.get("retry-after") : null;
       const error = new LinearError(rated ? `Linear rate limit: ${detail}` : options?.manageAccess ? "Linear request failed" : `Linear: ${detail}`, rated ? 429 : 502);
-      error.code = body?.errors?.[0]?.extensions?.code;
+      error.reason = body?.errors?.[0]?.message;
       if (rated) {
         const now = transport.now();
         for (const [id, deadline] of readDeadlines) {
@@ -784,26 +784,35 @@ export async function markAnswered(issueId: string): Promise<void> {
   if (!data.issueUpdate?.success) throw new LinearError("Linear did not add the answered label");
 }
 
+/** Linear's message when a project status is not one of the statuses of the project's lead team. */
+const STATUS_NOT_IN_SCOPE = "status not in scope";
+
 /** Explicit project closeout. Do not follow blocking relations into other projects. */
-export async function closeProject(projectId: string, confirm: unknown, teamKey: string): Promise<{ completedIssues: number }> {
+export async function closeProject(projectId: string, confirm: unknown, teamKey: string): Promise<{ completedIssues: number; status: string }> {
   if (confirm !== true) throw new LinearError("confirm that every issue will be marked Done", 400);
   if (projectId === "all") throw new LinearError("select a project to close", 400);
   const info = await gql(`query CloseProjectInfo($id:String!){
     project(id:$id){id name status{createdAt} teams{nodes{key}}}
-    projectStatuses(first:250){nodes{id name type createdAt}}
   }`, { id: projectId });
   if (!info.project) throw new LinearError("project not found", 404);
   projectId = info.project.id;
   if (!info.project.teams.nodes.some((t: { key: string }) => t.key === teamKey)) {
     throw new LinearError(`this project is not in team ${teamKey}: it is read-only here`, 403);
   }
-  // Linear lists the project statuses of every team together: a private team has its own set, and the
-  // statuses of one set have the same createdAt. The set of the project's current status comes first.
+  // Linear lists the project statuses of every team together, and a team can have its own set. Linear
+  // does not tell the team of a status. The statuses of one set have the same createdAt, so the set of
+  // the project's current status comes first.
   type ProjectStatus = { id: string; name: string; type: string; createdAt: string };
   const set = info.project.status.createdAt as string;
   const rank = (s: ProjectStatus) => (s.createdAt === set ? 0 : 2) + (s.name === "Completed" ? 0 : 1);
-  const completed = (info.projectStatuses.nodes as ProjectStatus[])
-    .filter((s) => s.type === "completed").sort((a, b) => rank(a) - rank(b));
+  const completed = (await pages<ProjectStatus>(
+    `query CloseProjectStatuses($after:String){
+      projectStatuses(first:250,after:$after){
+        nodes{id name type createdAt}
+        pageInfo{hasNextPage endCursor}
+      }
+    }`, {}, (data) => data.projectStatuses,
+  )).filter((s) => s.type === "completed").sort((a, b) => rank(a) - rank(b));
   if (!completed.length) throw new LinearError("no completed project status is available", 400);
   type CloseIssue = { id: string; trashed: boolean | null; state: { id: string }; team: { key: string; states: { nodes: State[] } } };
   const issues = await pages<CloseIssue>(
@@ -832,20 +841,24 @@ export async function closeProject(projectId: string, confirm: unknown, teamKey:
   }
   // Linear refuses a status that the lead team of the project does not have, and changes nothing. A status
   // that a person added to a set later has another createdAt, so the next status is the one to try then.
+  // Only that refusal permits the next try: after each other failure, Linear's own error is the answer.
   for (const status of completed) {
     let result: Data;
     try {
       result = await gql(`mutation($id:String!,$statusId:String!){
-        projectUpdate(id:$id,input:{statusId:$statusId}){success}
+        projectUpdate(id:$id,input:{statusId:$statusId}){success project{status{name type}}}
       }`, { id: projectId, statusId: status.id });
     } catch (error) {
-      if (error instanceof LinearError && error.code === "INPUT_ERROR") continue;
+      if (error instanceof LinearError && error.reason === STATUS_NOT_IN_SCOPE) continue;
       throw error;
     }
-    if (!result.projectUpdate.success) throw new LinearError("issues are Done, but the project could not be closed. Retry to finish.");
-    return { completedIssues };
+    const reached = result.projectUpdate.project?.status as { name: string; type: string } | undefined;
+    if (!result.projectUpdate.success || reached?.type !== "completed") {
+      throw new LinearError("issues are Done, but the project could not be closed. Retry to finish.");
+    }
+    return { completedIssues, status: reached.name };
   }
-  throw new LinearError("issues are Done, but the project could not be closed: Linear refused each completed project status. Close it in Linear.");
+  throw new LinearError("issues are Done, but the project could not be closed: Linear refused each completed project status for this project. Close it in Linear.");
 }
 
 /**

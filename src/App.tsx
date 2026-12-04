@@ -623,10 +623,11 @@ export function App({ createProjects, openSettings, overviewWorkspace = site.def
     version.current = null;
     setError(null);
     try {
-      await api.closeProject(target.id, target.workspace);
+      // The server answers only after Linear shows the project in a completed status: `status` is its name.
+      const { status } = await api.closeProject(target.id, target.workspace);
       // Keep the current selection if the user changed projects during the request.
       setDirectory((list) => list && { ...list, projects: list.projects.map((p) => p.id === target.id && p.workspace === target.workspace
-        ? { ...p, status: "Completed", statusType: "completed" } : p) });
+        ? { ...p, status, statusType: "completed" } : p) });
       setOverview(null);
       setOverviewTick((tick) => tick + 1);
     } catch (e) {

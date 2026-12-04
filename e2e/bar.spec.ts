@@ -99,6 +99,21 @@ test("a close that the server refuses shows the error and keeps the project open
   await expect(close).toBeEnabled();
 });
 
+test("a completed close shows the project with the status that the server reports", async ({ page }, info) => {
+  test.skip(!info.project.name.startsWith("desktop-"), "The desktop bar shows Close project without the menu.");
+  await screens.project(page);
+  await page.route("**/api/projects/fixture/close", (route) => route.fulfill({ json: { completedIssues: 1, status: "Shipped" } }));
+  // The reads after the close stay open, so the page shows the answer of the close.
+  await page.route(/\/api\/(projects|overview)(\?.*)?$/, () => {});
+  await page.route("**/api/projects/fixture/graph*", () => {});
+  page.once("dialog", (dialog) => void dialog.accept());
+  const bar = page.locator(".bar");
+  await bar.getByRole("button", { name: "Close project" }).click();
+  await expect(bar.getByRole("button", { name: "Close project" })).toHaveCount(0);
+  await bar.getByRole("button", { name: /Example project/ }).click();
+  await expect(page.getByRole("option", { name: /Example project/ })).toContainText("Shipped");
+});
+
 test("the account bar keeps sign out available on touch screens", async ({ page }, info) => {
   const desktop = info.project.name.startsWith("desktop-");
   await screens.settings(page);

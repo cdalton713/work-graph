@@ -108,6 +108,19 @@ const blockedBy = (to: number, ...from: number[]) => {
 blockedBy(2, 0, 30); // the merge point waits on the live issue of phase 1 and on a canceled issue
 blockedBy(3, 2);
 
+// Finished work and a wide grid of canceled issues, one with a stale wave mark. The first view must
+// still open on the live phase.
+const finishedProject = { ...project, id: "finished", name: "Finished phase example", url: "https://example.com/finished" };
+projects.push(finishedProject);
+const finishedPhases = [{ id: "built", name: "Phase 1: built", description: "", sortOrder: 0 }];
+const finishedIssues = Array.from({ length: 32 }, (_, order) => {
+  const done = order < 12;
+  return {
+    ...largeIssue(order + 100, 0, done ? "Done" : "Canceled", order === 12 ? { wave: "yes" } : {}),
+    project: finishedProject, projectMilestone: finishedPhases[0],
+  };
+});
+
 // Starter writes go to this in-memory Linear fixture. The directory deliberately lags the graph.
 const starterProjects = new Map<string, typeof project>();
 const starterIssues = new Map<string, typeof issues[number]>();
@@ -174,6 +187,11 @@ setTransport({
       return data({ issue: { project, comments: empty } });
     }
     if (query.includes("project(id:")) {
+      if (variables.id === finishedProject.id) {
+        return data({ viewer: { id: "ada" }, project: { ...finishedProject,
+          projectMilestones: { nodes: finishedPhases }, documents: empty, issues: { nodes: finishedIssues, pageInfo },
+        } });
+      }
       if (variables.id === largeProject.id) {
         return data({ viewer: { id: "ada" }, project: { ...largeProject,
           projectMilestones: { nodes: largePhases }, documents: empty, issues: { nodes: largeIssues, pageInfo },

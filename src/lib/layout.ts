@@ -5,6 +5,8 @@ import type { Milestone } from "./types";
 export const NODE_W = 264;
 export const NODE_H = 72;
 export const EDGE_TAP_REACH = 12;
+/** The id of the box of canceled nodes, beside the graph. */
+export const CANCELED_BOX = "canceled";
 
 export type Point = { x: number; y: number };
 export interface Box { id: string; kind: "phase" | "lane"; label: string; note: string; x: number; y: number; width: number; height: number }
@@ -190,7 +192,7 @@ export async function layout(nodes: GNode[], allEdges: GEdge[], milestones: Mile
     boxes.push({ id, kind: "phase", label, note: "", x: left, y: 0, width, height });
   };
   side("loose", "No phase, no links", loose, (width) => (positions.size ? -width - 56 : 0));
-  side("canceled", "Canceled", canceled, () => positions.size
+  side(CANCELED_BOX, "Canceled", canceled, () => positions.size
     ? Math.max(...boxes.map((b) => b.x + b.width), ...[...positions.values()].map((p) => p.x + NODE_W)) + 56 : 0);
 
   // ELK gives the points of an edge relative to the edge's container.

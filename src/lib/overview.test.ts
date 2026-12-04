@@ -107,6 +107,15 @@ describe("summarize", () => {
     expect(summarize(graph([issue("1")], status), "work", now).freshness).toBeNull();
   });
 
+  it("treats a canceled or duplicate blocker with a wait label as closed", () => {
+    const needs = [{ id: "l", name: "needs-ada", color: "", group: null }];
+    const ref = (i: Issue) => ({ id: i.id, identifier: i.identifier, title: i.title, url: "", teamKey: "CD", state: i.state, inProject: true });
+    const blockers = [issue("1", { state: state("Canceled", "canceled"), labels: needs }), issue("2", { state: state("Duplicate", "duplicate"), labels: needs })];
+    const b = issue("3", { blockedBy: blockers.map(ref) });
+    const s = summarize(graph([...blockers, b]), "work", 0, createSite("Ada", "work"));
+    expect(s).toMatchObject({ planned: 1, ready: 1, you: [] });
+    expect(s.counts.map(({ status, n }) => [status, n])).toEqual([["Todo", 1], ["Canceled", 2]]);
+  });
   it("counts the Board groups, the progress, and what waits on Human", () => {
     const s = summarize(graph([
       issue("1", { state: state("Done", "completed") }),

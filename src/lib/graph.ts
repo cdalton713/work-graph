@@ -54,12 +54,13 @@ export function kindOf(issue: Issue, card: Card | null): Kind {
 /** One name for each status across teams, the same table as wg.py `norm`. */
 const ALIAS: Record<string, string> = { "Ready for Deploy": "Merged", "External QA": "In Review", "In Dev": "In Progress", "Ready for Eng": "Todo" };
 export function statusName(state: State, labels: Label[] = [], settings = currentSite()): string {
+  // A canceled or duplicate issue is closed for good: a wait label left on it asks for nothing.
+  if (state.type === "canceled" || state.type === "duplicate") return "Canceled";
   const waits = waitStatuses(settings);
   const explicit = settings.waitNames && waits.find(({ status }) => status === state.name);
   const wait = explicit || waits.find(({ label }) => labels.some((l) => l.name === label));
   if (wait) return wait.status;
   if (state.type === "completed") return "Done";
-  if (state.type === "canceled" || state.type === "duplicate") return "Canceled";
   const name = ALIAS[state.name] ?? state.name;
   // An ENG workflow has no Ready to Merge status: wg marks it with a label on an In Review ticket.
   return name === "In Review" && labels.some((l) => l.name === "ready-to-merge") ? "Ready to Merge" : name;
@@ -119,11 +120,8 @@ export interface Graph {
   blockers: Map<string, string[]>; dependents: Map<string, string[]>;
 }
 
-/**
- * A canceled or duplicate node is out of the flow: the canvas draws no edge of it, and a phase does not
- * count it. This reads the Linear state type, because a wait label can give the node another status name.
- */
-export const isCanceled = (n: GNode) => n.issue.state.type === "canceled" || n.issue.state.type === "duplicate";
+/** A canceled or duplicate node is out of the flow: the canvas draws no edge of it, and a phase does not count it. */
+export const isCanceled = (n: GNode) => n.status === "Canceled";
 export const isClosed = (n: GNode) => n.status === "Done" || isCanceled(n);
 
 /** `from` blocks `to`: the edge points the way the work flows. */

@@ -106,11 +106,27 @@ describe("isCanceled", () => {
       issue("y", { state: state("Duplicate", "duplicate"), labels: [needs] }), issue("b"),
     ], [["a", "x"], ["x", "b"], ["a", "y"]]));
     const [x, y] = [g.byId.get("x")!, g.byId.get("y")!];
-    expect(x.status).toBe("Needs Human");
+    expect(x.status).toBe("Canceled");
+    expect(y.status).toBe("Canceled");
     expect(isCanceled(x) && isCanceled(y) && isClosed(x) && isClosed(y)).toBe(true);
     expect(flowEdges(g)).toEqual([]);
     expect(buildGraph(data([issue("a"), issue("x", { state: state("Canceled", "canceled"), labels: [needs] })], []), { openOnly: true }).nodes.map((n) => n.id)).toEqual(["a"]);
   });
+});
+
+describe("a canceled or duplicate blocker with a wait label", () => {
+  const needs = { id: "1", name: "needs-human", color: "", group: null };
+  for (const type of ["canceled", "duplicate"] as const) {
+    it(`holds nothing back when it is ${type}`, () => {
+      const x = issue("x", { state: state("Canceled", type), labels: [needs] });
+      const g = buildGraph(data([issue("a", { state: DONE }), x, issue("b"), issue("mp", { card: card({ kind: "merge-point" }) })], [["a", "b"], ["a", "x"], ["x", "b"], ["x", "mp"]]));
+      const [xn, b, mp] = ["x", "b", "mp"].map((id) => g.byId.get(id)!);
+      expect(xn).toMatchObject({ status: "Canceled", signal: "off" });
+      expect(satisfied(xn, b) && satisfied(xn, mp)).toBe(true);
+      const groups = Object.fromEntries(boardGroups(g).map((group) => [group.id, group.nodes.map((n) => n.id)]));
+      expect(groups).toMatchObject({ you: [], waiting: [], next: ["b", "mp"], closed: ["a", "x"] });
+    });
+  }
 });
 
 describe("trace", () => {

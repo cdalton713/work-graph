@@ -117,8 +117,13 @@ export type ShareMember = {
 export type ProjectShare = Record<ShareKind, ShareLink> & { members: ShareMember[] };
 export type LinearAccess = { status: "ok" | "no_connection" | "no_team" | "not_member"; workspace: string; team: string; accessRequestedAt?: string | null };
 export type AccessGrant = { status: "added" | "invited" | "already_member" | "invite_pending"; team: string };
-export type ProjectJoin = { project: string; role: "viewer" | "collaborator" };
-export type ProjectJoinPreview = ProjectJoin & { owner: string };
+/** Where a joined project opens: `/?workspace=<workspace>&project=<projectId>`. */
+export type ProjectAddress = { workspace: string; projectId: string };
+/** A join answer. The address is missing when the owner's workspace of the link is not on the page. */
+export type ProjectJoin = { project: string; role: "viewer" | "collaborator" } & Partial<ProjectAddress>;
+/** `member`: the account already owns the project or is a member of it. */
+export type ProjectJoinPreview = { project: string; role: "viewer" | "collaborator"; owner: string;
+  member?: { role: "owner" | "viewer" | "collaborator" } & ProjectAddress };
 
 export interface StarterResult {
   workspace: string;

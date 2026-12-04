@@ -31,6 +31,15 @@ function shareKind(kind: string | undefined): ShareKind {
   throw unavailable();
 }
 
+/**
+ * Where the project opens on the page of the account: the workspace `shared:<membership>` of a member, or the owner's
+ * own workspace of the link. Null when the owner's workspace is not on the page.
+ */
+function address(tenant: Tenant, { connection, projectId, membership }: { connection: string; projectId: string; membership: string | null }) {
+  const workspace = membership ? "shared:" + membership : tenant.workspaces.find((entry) => entry.connectionId === connection)?.id;
+  return workspace ? { workspace, projectId } : null;
+}
+
 export function shareRoutes({ access, project, limit, pageUrl, telemetry, runLinear, notice }: Options) {
   const routes = new Hono();
   const url = (token: string) => ({ url: `${pageUrl}/join/${token}` });
@@ -169,20 +178,24 @@ export function shareRoutes({ access, project, limit, pageUrl, telemetry, runLin
     const input = await c.req.json<{ token?: unknown; confirm?: unknown }>().catch(() => null);
     if (typeof input?.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(input.token)) throw invalidLink();
     if (input.confirm !== true) {
-      const preview = await account.accounts.shares.preview(input.token);
+      const preview = await account.accounts.shares.preview(input.token, account.tenant.id);
       if (!preview) throw invalidLink();
-      return c.json(preview);
+      const { joined, ...invitation } = preview;
+      // An owner or a member gets the address of the project in place of a second join.
+      const place = joined && address(account.tenant, joined);
+      return c.json(place ? { ...invitation, member: { role: joined.role, ...place } } : invitation);
     }
     const result = await account.accounts.shares.join(account.tenant.id, input.token);
     if (!result) throw invalidLink();
     if (result === "full") return c.json({ error: "This project has reached its member limit" }, 409);
     const { share, project, role, changed } = result;
+    const place = address(account.tenant, { connection: share.connection, projectId: share.project, membership: result.membership });
     if (changed) telemetry?.emit("member_joined", { role }, async () => {
       const current = await account.accounts.readTenant(share.tenant);
       const connection = current?.connections.find(({ id }) => id === share.connection);
       return current && connection ? accountUsage(current, connection) : null;
     }, share.tenant);
-    return c.json({ project, role });
+    return c.json({ project, role, ...place });
   });
 
   return routes;

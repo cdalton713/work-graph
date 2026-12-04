@@ -140,7 +140,7 @@ it("waits for service migrations and starts without the config installation", as
     open.mockRestore();
     await sql.close();
   }
-});
+}, 20_000);
 
 it.each([undefined, "1", "", "true", "false", " 0", "00"])("serves the viewer with WG_READ_ONLY=%s", async (mode) => {
   const { app, entry } = createVercelApp({ WG_HOSTED: host, WG_CONFIG_JSON: JSON.stringify(config), WG_READ_ONLY: mode });

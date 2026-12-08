@@ -23,6 +23,14 @@ const TARGET: &str = env!("WG_BUILD_TARGET");
 const METADATA: u64 = 4 << 20;
 const ARCHIVE: u64 = 128 << 20;
 const LIMIT: u64 = 512 << 20;
+/// The folders of a managed installation, relative to HOME, parents first.
+const LAYOUT: [&str; 5] = [
+    ".local",
+    ".local/share",
+    ".local/share/work-graph",
+    ".local/share/work-graph/versions",
+    ".local/bin",
+];
 
 fn stable(version: &str) -> Option<Vec<(usize, &str)>> {
     let parts: Vec<_> = version.split('.').collect();
@@ -45,13 +53,7 @@ fn managed(version: &str) -> Result<PathBuf> {
     if !home.is_absolute() || stable(version).is_none() {
         return Err("not managed".into());
     }
-    for dir in [
-        ".local",
-        ".local/share",
-        ".local/share/work-graph",
-        ".local/share/work-graph/versions",
-        ".local/bin",
-    ] {
+    for dir in LAYOUT {
         if !home.join(dir).symlink_metadata()?.is_dir() {
             return Err("redirected installation".into());
         }
@@ -368,9 +370,6 @@ fn check(root: &Path, version: &str, repo: &str) -> Result<&'static str> {
     }
     let signer = option_env!("WG_RELEASE_PUBLIC_KEY").ok_or("missing key")?;
     let active = inspect(root, "current").map_err(|_| "active generation modified")?;
-    if active.1.public_key != signer {
-        return Err("active key mismatch".into());
-    }
     activate(
         root,
         &Verified {
@@ -396,10 +395,18 @@ struct Verified<'a> {
 
 /// Under the held root lock: stage the release, check its binary, keep or add
 /// its version directory, then point `previous` at `active` and `current` at it.
-/// The installer and the updater share this step.
+/// A switch needs a release signed with the active release's key. The
+/// installer and the updater share this step.
 fn activate(root: &Path, release: &Verified, active: Option<&(PathBuf, Manifest)>) -> Result<()> {
     let manifest = release.manifest;
     let version = &manifest.version;
+    let dest = generation(version);
+    if let Some((current, former)) = active
+        && *current != dest
+        && former.public_key != release.signer
+    {
+        return Err("active key mismatch".into());
+    }
     let scratch = scratch(root)?;
     let stage = scratch.path().join("release");
     fs::create_dir(&stage)?;
@@ -431,7 +438,6 @@ fn activate(root: &Path, release: &Verified, active: Option<&(PathBuf, Manifest)
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let dest = generation(version);
     let path = root.join(&dest);
     match path.symlink_metadata() {
         Ok(_) => {

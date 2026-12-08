@@ -1,7 +1,7 @@
 //! `wg install`: a release's own `wg` checks its signed files and installs
 //! itself into the managed layout that `wg` updates (README "Install from a release").
 use super::{
-    ARCHIVE, METADATA, Result, TARGET, Verified, activate, generation, generation_version,
+    ARCHIVE, LAYOUT, METADATA, Result, TARGET, Verified, activate, generation, generation_version,
     inspect_generation, read, stable, switch,
 };
 use crate::release;
@@ -114,13 +114,7 @@ fn install(request: &Request) -> Result<String> {
     let trusted = release::public_key(request.key)?;
     let root = home.join(".local/share/work-graph");
     let bin = home.join(".local/bin");
-    for dir in [
-        ".local",
-        ".local/share",
-        ".local/share/work-graph",
-        ".local/share/work-graph/versions",
-        ".local/bin",
-    ] {
+    for dir in LAYOUT {
         let dir = home.join(dir);
         match DirBuilder::new().mode(0o700).create(&dir) {
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
@@ -178,19 +172,11 @@ fn install(request: &Request) -> Result<String> {
                     root.display()
                 )
             })?;
-            if current != dest {
-                if stable(version) <= stable(&installed) {
-                    return Err(format!(
-                        "wg {installed} is installed, and {version} is not newer. Use wg update rollback to go back."
-                    )
-                    .into());
-                }
-                if manifest.public_key != request.key {
-                    return Err(format!(
-                        "the installed wg {installed} has a different release key. Install a release signed with its key first."
-                    )
-                    .into());
-                }
+            if current != dest && stable(version) <= stable(&installed) {
+                return Err(format!(
+                    "wg {installed} is installed, and {version} is not newer. Use wg update rollback to go back."
+                )
+                .into());
             }
             Some((current, manifest))
         }
@@ -228,7 +214,11 @@ fn install(request: &Request) -> Result<String> {
             archive: &archive,
         },
         active.as_ref(),
-    )?;
+    )
+    .map_err(|e| match e.to_string().as_str() {
+        "active key mismatch" => "the installed wg has a different release key. Install a release signed with its key first.".into(),
+        _ => e,
+    })?;
     if link_launcher {
         let scratch = tempfile::Builder::new()
             .prefix(".wg-install-")

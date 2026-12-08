@@ -1,10 +1,12 @@
 # Install a managed CLI
 
-Choose a stable release and the matching CPU and OS from the [release format](../releases/README.md). Obtain the bootstrap SHA-256 and the raw 32-byte Ed25519 release public key in lowercase hexadecimal through an authenticated channel independent of the download location. The bootstrap uses only the Go standard library. Run it as the account that will use the CLI.
+Most users install with curl and tar: see the [README](../../README.md#install-from-a-release). This page describes an alternative for scripted or offline installs: a Go installer that does the same steps and also checks the release against a key that you give it.
+
+Choose a stable release and the matching CPU and OS from the [release format](../releases/README.md). The installer needs the raw 32-byte Ed25519 release public key in lowercase hexadecimal. Use a key you trust, for example the output of `wg --release-key` from an existing installation, or the `public_key` field of the release manifest. The installer uses only the Go standard library. Run it as the account that will use the CLI.
 
 ## Fresh installation
 
-Use a private empty working directory. Set REPO to the release repository in owner/repository form, VERSION to the numeric release version, TARGET to the Rust target triple, BOOTSTRAP_SHA256 to the independently obtained digest of install.go, and RELEASE_KEY to the separately obtained public key. With the GitHub CLI, Go 1.20 or later, and shasum available, run:
+Use a private empty working directory. Set REPO to the release repository in owner/repository form, VERSION to the numeric release version, TARGET to the Rust target triple, and RELEASE_KEY to the public key. If you have a SHA-256 of install.go from a source you trust, set BOOTSTRAP_SHA256 to it; otherwise remove the shasum line. With the GitHub CLI, Go 1.20 or later, and shasum available, run:
 
 ```sh
 set -eu
@@ -19,6 +21,8 @@ GO111MODULE=off GOTOOLCHAIN=local go build -o wg-install install.go
 ./wg-install -assets ./assets -version "$VERSION" -key "$RELEASE_KEY"
 "$HOME/.local/bin/wg" --version
 ```
+
+If `go` on PATH is a version-manager shim, check that `go version` runs before you build. A failed build leaves no `wg-install`, and the next command fails.
 
 Use a tag that includes the bootstrap source. An administrator can also build the verified source for the target OS and CPU on a separate machine and distribute the bootstrap executable with its own separately authenticated digest. On an offline machine, verify that executable against its digest and run the same `./wg-install` command with the three local assets. The executable has no Go toolchain, Git checkout, Python, or uv dependency.
 

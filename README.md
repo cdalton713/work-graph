@@ -54,66 +54,35 @@ Only a config installation can use `WG_STATE_DIR`. Other tenants keep the queue 
   `brew install cesarferreira/tap/stax` (or `cargo binstall stax`), then run `st setup` once.
 - [Orca](https://github.com/stablyai/orca), for worker agents and worktrees.
 - An agent CLI: Claude Code or Codex.
-- `curl` and `tar`. To verify the download, also OpenSSL 3 and `xxd`.
+- `curl` and `tar`.
 
 ### Install from a release
 
 Each release has a signed archive with `wg`, the skill and the Orca plugin for macOS (arm64, x86_64) and
-Linux (arm64, x86_64). The Linux binaries need glibc 2.39 or later and OpenSSL 3. In bash or zsh, set
-`repo` to the GitHub repository that publishes the releases (`owner/name`), then download the latest release:
+Linux (arm64, x86_64). The Linux binaries need glibc 2.39 or later and OpenSSL 3.
+
+Open the repository's [latest release](../../releases/latest) and run the install command at the top of its notes. It has
+this form, with the repository's owner in the address:
 
 ```sh
-repo=OWNER/work-graph
-tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest")
-tag=${tag##*/}
-case "$(uname -sm)" in
-  "Darwin arm64")  target=aarch64-apple-darwin ;;
-  "Darwin x86_64") target=x86_64-apple-darwin ;;
-  "Linux aarch64") target=aarch64-unknown-linux-gnu ;;
-  "Linux x86_64")  target=x86_64-unknown-linux-gnu ;;
-esac
-asset="$tag-$target"
-cd "$(mktemp -d)"
-for ext in tar.gz json sig; do
-  curl -fsSLO "https://github.com/$repo/releases/download/$tag/$asset.$ext"
-done
+curl -fsSL https://github.com/<owner>/work-graph/releases/latest/download/install.sh | sh
 ```
 
-Verify the download (optional). The `.sig` file is an Ed25519 signature of the `.json` manifest, and the
-manifest holds the SHA-256 of the archive. The macOS `openssl` is LibreSSL and cannot check Ed25519: run
-`brew install openssl@3` and use the `openssl=` line in the comment.
+The script downloads the archive, manifest and signature for your OS and CPU into a temporary folder, extracts
+the archive and runs `./wg install`. To do the same steps by hand, download the `.tar.gz`, `.json` and `.sig`
+files for your OS and CPU from the release into an empty folder, then run in that folder:
 
 ```sh
-openssl=openssl  # macOS: openssl="$(brew --prefix openssl@3)/bin/openssl"
-key=$(sed -n 's/^  "public_key": "\([0-9a-f]*\)",$/\1/p' "$asset.json")
-printf '302a300506032b6570032100%s' "$key" | xxd -r -p > key.der
-"$openssl" pkeyutl -verify -pubin -keyform DER -inkey key.der -rawin -in "$asset.json" -sigfile "$asset.sig"
-sum=$(sed -n 's/^  "sha256": "\([0-9a-f]*\)",$/\1/p' "$asset.json")
-"$openssl" dgst -sha256 -r "$asset.tar.gz" | grep -q "^$sum " && echo "Archive OK"
+tar -xzf wg-v*.tar.gz
+./wg install
 ```
 
-Expect `Signature Verified Successfully` and `Archive OK`. This shows that the files are complete and match the
-key in the manifest. To also check the signer, compare `$key` with a key you trust, for example the output of
-`wg --release-key` from an earlier installation.
-
-Install into the managed folder:
-
-```sh
-root="$HOME/.local/share/work-graph"
-gen="versions/${tag#wg-v}-$target"
-mkdir -p "$root/versions" "$HOME/.local/bin"
-mkdir "$root/$gen"
-tar -xzf "$asset.tar.gz" -C "$root/$gen"
-cp "$asset.json" "$root/$gen/manifest.json"
-cp "$asset.sig" "$root/$gen/manifest.sig"
-printf %s "$("$root/$gen/wg" --release-key)" > "$root/$gen/signer"
-ln -sfn "$gen" "$root/current"
-ln -sfn "$root/current/wg" "$HOME/.local/bin/wg"
-```
-
-Keep this layout. `wg` updates itself only when `~/.local/bin/wg` links to `current/wg`, and it checks the
-manifest, signature and `signer` in the version folder. Do not add or edit files in a version folder.
-If `command -v wg` shows a different `wg`, remove it or put `~/.local/bin` first on PATH.
+`wg install` checks the manifest signature with the release key in that `wg`, the archive hash and each file,
+then installs `wg`, the skill and the plugin under `~/.local/share/work-graph` and links `~/.local/bin/wg`. A
+first install trusts the key in the downloaded `wg`; to check it, compare `wg --release-key` with the output of
+an earlier installation. Run `./wg install` again at any time: it checks the installed files and changes
+nothing when they are complete. It does not replace a different `wg` on PATH or edited files in the active
+version; it tells you what to move first.
 
 Put `~/.local/bin` on PATH in your shell profile. Link the skill into your agent's skills folder
 (Claude Code: `~/.claude/skills`; Codex: `~/.agents/skills`), then set up and check:
@@ -132,8 +101,9 @@ access, then run that command. The page has its own release cycle. Use `wg docto
 the CLI contract with the page's `/api/config` contract. If they differ, use a CLI and page with matching
 contracts before starting an effort.
 
-Later versions come from `wg` itself (see [Update and roll back](#update-and-roll-back)). For a scripted or
-offline install, [packaging/install](packaging/install/README.md) has a Go installer that does the same steps.
+Later versions come from `wg` itself (see [Update and roll back](#update-and-roll-back)). Do not add or edit
+files in a version folder under `~/.local/share/work-graph/versions`: `wg` checks them before each update.
+The [release format](packaging/releases/README.md) describes the files and the layout.
 
 ### Build from source
 
@@ -145,8 +115,8 @@ the checkout's `skills/work-graph` as the skill. A source build does not update 
 
 Keep the legacy checkout, its local edits, and its Python and uv environment for recovery. Record the targets of
 your launcher and each agent's skill link with `readlink`. Preserve any local plugin edits before running
-`wg agents --install`. Then follow [Install from a release](#install-from-a-release). Its last `ln -sfn`
-replaces the link at `~/.local/bin/wg` to a checkout's `skills/work-graph/scripts/wg.py`.
+`wg agents --install`. `wg install` does not replace a launcher that it did not make: remove the link at
+`~/.local/bin/wg` (`unlink ~/.local/bin/wg`), then follow [Install from a release](#install-from-a-release).
 For a different launcher, use its owner's instructions. Move each old skill registration to a private backup
 outside the agent's skills directory, including any edited files. Register the managed skill at the original
 location, then run `wg agents --install` and `wg doctor`. Keep the same config, credentials and plan directories.

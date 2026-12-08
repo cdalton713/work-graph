@@ -42,11 +42,6 @@ jobs:
           cargo +1.98.1 build --locked --release --target "$TARGET" --manifest-path cli/Cargo.toml --bin wg
           python3 -I packaging/releases/package.py build "$GITHUB_REF_NAME" "$TARGET" dist-release \
             --binary "cli/target/$TARGET/release/wg"
-      - name: Install Go for the managed installer trial
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: '1.27.1'
-          cache: false
       - name: Exercise managed upgrades with disposable signing keys
         run: tests/cli-upgrade/run.sh "$TARGET"
       - name: Check tagged resources and run the extracted executable
@@ -96,5 +91,11 @@ jobs:
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$(git rev-parse HEAD)"
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then flags+=(--prerelease --latest=false); fi
+          # The install script and the notes carry this repository and tag, so
+          # the docs need not name an owner.
+          sed -e "s|__WG_REPOSITORY__|$GITHUB_REPOSITORY|" -e "s|__WG_TAG__|$GITHUB_REF_NAME|" \
+            packaging/releases/install.sh > publish/install.sh
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/install.sh"
+          printf 'Install or reinstall `wg`, its skill and its Orca plugin:\n\n```sh\ncurl -fsSL %s | sh\n```\n' "$url" > notes.md
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
-            --generate-notes "${flags[@]}" publish/*
+            --notes-file notes.md --generate-notes "${flags[@]}" publish/*

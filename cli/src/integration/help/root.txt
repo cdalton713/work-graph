@@ -23,6 +23,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
 
-Managed updates:
+Managed install and updates:
+  ./wg install    (from an extracted release; see wg install --help)
   wg update status
   wg update rollback

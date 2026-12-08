@@ -29,12 +29,8 @@ flowchart LR
 The page server uses a tenant provider to find the human and Linear workspaces for a request.
 The config supplies one tenant. The server keeps Linear data in separate caches for each tenant.
 
-The skill expects these tools: [Linear](https://linear.app), the GitHub CLI (`gh`),
-[stax](https://github.com/cesarferreira/stax) (`st`) for stacked branches, [Orca](https://github.com/stablyai/orca)
-for worker agents and worktrees, and the native `wg` executable. The page needs Node 24 and pnpm.
-
-Each user who runs an effort needs access to Linear and these tools on their own machine,
-including an agent CLI (Claude Code or Codex). A hosted deployment serves only the page and its API.
+Each user who runs an effort needs the tools in [Install the skill](#install-the-skill)
+on their own machine. A hosted deployment serves only the page and its API. The page needs Node 24 and pnpm.
 
 `wg` keeps the files of an effort (`PLAN.md`, `plan.json`, `keymap.json`, the journal, the test
 evidence, and the worker specs) in a `.wg/` folder at the root of the coordinator worktree. Give
@@ -50,16 +46,80 @@ Only a config installation can use `WG_STATE_DIR`. Other tenants keep the queue 
 
 ## Install the skill
 
-### Fresh managed installation
+### Prerequisites
 
-The signed 0.1.1 Linux release passed CLI parity checks on Ubuntu 24.04 on x86_64 and arm64. Both binaries require glibc 2.39 and OpenSSL 3.
-Choose a stable release for your OS and CPU. Obtain its bootstrap digest and release public key through an
-independent authenticated channel. Follow the [bootstrap commands](packaging/install/README.md#fresh-installation)
-to verify and install the binary, skill and Orca plugin together. Put `~/.local/bin` first on PATH.
-Register `~/.local/share/work-graph/current/skills/work-graph` in your agent's skills directory.
-For example, for a new registration:
+- [Linear](https://linear.app) access, with an API key for each workspace.
+- The GitHub CLI, `gh`, signed in (`gh auth login`).
+- [stax](https://github.com/cesarferreira/stax), the `st` command for stacked branches:
+  `brew install cesarferreira/tap/stax` (or `cargo binstall stax`), then run `st setup` once.
+- [Orca](https://github.com/stablyai/orca), for worker agents and worktrees.
+- An agent CLI: Claude Code or Codex.
+- `curl` and `tar`. To verify the download, also OpenSSL 3 and `xxd`.
+
+### Install from a release
+
+Each release has a signed archive with `wg`, the skill and the Orca plugin for macOS (arm64, x86_64) and
+Linux (arm64, x86_64). The Linux binaries need glibc 2.39 or later and OpenSSL 3. In bash or zsh, set
+`repo` to the GitHub repository that publishes the releases (`owner/name`), then download the latest release:
 
 ```sh
+repo=OWNER/work-graph
+tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest")
+tag=${tag##*/}
+case "$(uname -sm)" in
+  "Darwin arm64")  target=aarch64-apple-darwin ;;
+  "Darwin x86_64") target=x86_64-apple-darwin ;;
+  "Linux aarch64") target=aarch64-unknown-linux-gnu ;;
+  "Linux x86_64")  target=x86_64-unknown-linux-gnu ;;
+esac
+asset="$tag-$target"
+cd "$(mktemp -d)"
+for ext in tar.gz json sig; do
+  curl -fsSLO "https://github.com/$repo/releases/download/$tag/$asset.$ext"
+done
+```
+
+Verify the download (optional). The `.sig` file is an Ed25519 signature of the `.json` manifest, and the
+manifest holds the SHA-256 of the archive. The macOS `openssl` is LibreSSL and cannot check Ed25519: run
+`brew install openssl@3` and use the `openssl=` line in the comment.
+
+```sh
+openssl=openssl  # macOS: openssl="$(brew --prefix openssl@3)/bin/openssl"
+key=$(sed -n 's/^  "public_key": "\([0-9a-f]*\)",$/\1/p' "$asset.json")
+printf '302a300506032b6570032100%s' "$key" | xxd -r -p > key.der
+"$openssl" pkeyutl -verify -pubin -keyform DER -inkey key.der -rawin -in "$asset.json" -sigfile "$asset.sig"
+sum=$(sed -n 's/^  "sha256": "\([0-9a-f]*\)",$/\1/p' "$asset.json")
+"$openssl" dgst -sha256 -r "$asset.tar.gz" | grep -q "^$sum " && echo "Archive OK"
+```
+
+Expect `Signature Verified Successfully` and `Archive OK`. This shows that the files are complete and match the
+key in the manifest. To also check the signer, compare `$key` with a key you trust, for example the output of
+`wg --release-key` from an earlier installation.
+
+Install into the managed folder:
+
+```sh
+root="$HOME/.local/share/work-graph"
+gen="versions/${tag#wg-v}-$target"
+mkdir -p "$root/versions" "$HOME/.local/bin"
+mkdir "$root/$gen"
+tar -xzf "$asset.tar.gz" -C "$root/$gen"
+cp "$asset.json" "$root/$gen/manifest.json"
+cp "$asset.sig" "$root/$gen/manifest.sig"
+printf %s "$("$root/$gen/wg" --release-key)" > "$root/$gen/signer"
+ln -sfn "$gen" "$root/current"
+ln -sfn "$root/current/wg" "$HOME/.local/bin/wg"
+```
+
+Keep this layout. `wg` updates itself only when `~/.local/bin/wg` links to `current/wg`, and it checks the
+manifest, signature and `signer` in the version folder. Do not add or edit files in a version folder.
+If `command -v wg` shows a different `wg`, remove it or put `~/.local/bin` first on PATH.
+
+Put `~/.local/bin` on PATH in your shell profile. Link the skill into your agent's skills folder
+(Claude Code: `~/.claude/skills`; Codex: `~/.agents/skills`), then set up and check:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
 mkdir -p "$HOME/.claude/skills"
 ln -s "$HOME/.local/share/work-graph/current/skills/work-graph" "$HOME/.claude/skills/work-graph"
 wg config
@@ -67,21 +127,26 @@ wg agents --install
 wg doctor
 ```
 
-Review the plugin access request in Orca. The page has its own release cycle. Use `wg doctor` to compare
+`wg agents --install` prints the access that the Orca plugin asks for and a command with `--approve`. Read the
+access, then run that command. The page has its own release cycle. Use `wg doctor` to compare
 the CLI contract with the page's `/api/config` contract. If they differ, use a CLI and page with matching
 contracts before starting an effort.
+
+Later versions come from `wg` itself (see [Update and roll back](#update-and-roll-back)). For a scripted or
+offline install, [packaging/install](packaging/install/README.md) has a Go installer that does the same steps.
+
+### Build from source
+
+For work on `wg` itself, build it from a checkout with
+`cargo build --release --locked --manifest-path cli/Cargo.toml`. The binary is `cli/target/release/wg`. Link
+the checkout's `skills/work-graph` as the skill. A source build does not update itself.
 
 ### Migrate a source installation
 
 Keep the legacy checkout, its local edits, and its Python and uv environment for recovery. Record the targets of
 your launcher and each agent's skill link with `readlink`. Preserve any local plugin edits before running
-`wg agents --install`. With the verified bootstrap and assets from the fresh installation procedure, run:
-
-```sh
-./wg-install -assets ./assets -version "$VERSION" -key "$RELEASE_KEY" -migrate-source
-```
-
-This flag replaces the recognized link at `~/.local/bin/wg` to a checkout's `skills/work-graph/scripts/wg.py`.
+`wg agents --install`. Then follow [Install from a release](#install-from-a-release). Its last `ln -sfn`
+replaces the link at `~/.local/bin/wg` to a checkout's `skills/work-graph/scripts/wg.py`.
 For a different launcher, use its owner's instructions. Move each old skill registration to a private backup
 outside the agent's skills directory, including any edited files. Register the managed skill at the original
 location, then run `wg agents --install` and `wg doctor`. Keep the same config, credentials and plan directories.
@@ -161,10 +226,10 @@ wg update status
 
 Repeat status until the background check finishes and the bridge is active. Then run
 `unset WG_UPDATE_PIN`, remove `"$root/update-check"`, run `wg config`, and check status again.
-If the signed bridge is unavailable, use a separately authenticated fresh installation as described below.
+If the signed bridge is unavailable, install the new release again as described below.
 
-**Suspected compromise.** Stop release publication. Revoke the signing secret and distribute a new key and
-bootstrap digest through a channel independent of the release host and the old key.
+**Suspected compromise.** Stop release publication. Revoke the signing secret and distribute the new public key
+through a channel independent of the release host and the old key.
 On each affected machine, stop agents, schedules and updater processes. Disable the registered plugin in Orca
 and export `WG_UPDATE=off`. Use a trusted shell and tools for recovery. Keep the config directory, any
 `WG_CONFIG` file, credentials and effort worktrees in place. Preserve the entire old installation for recovery
@@ -183,8 +248,8 @@ of local edits. For the documented managed paths, run:
 )
 ```
 
-In a new private directory, follow the fresh bootstrap commands with the **replacement** digest, key and
-recovery release. Verify the new CLI version, point skill registrations at the new managed skill, and inspect
+Follow [Install from a release](#install-from-a-release) and set `tag` to the recovery release. Run the verify step and check
+that `$key` is the **replacement** key. Verify the new CLI version, point skill registrations at the new managed skill, and inspect
 any saved edits as data before adapting them outside the signed tree. Compare and approve the verified plugin
 with `wg agents --install`. Run `wg doctor`, then clear `WG_UPDATE` and resume jobs. If the compromised
 software ran, review access to local credentials and replace exposed credentials before resuming.

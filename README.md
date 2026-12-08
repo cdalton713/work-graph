@@ -29,7 +29,7 @@ flowchart LR
 The page server uses a tenant provider to find the human and Linear workspaces for a request.
 The config supplies one tenant. The server keeps Linear data in separate caches for each tenant.
 
-Each user who runs an effort needs Linear access and the tools in [Install the skill](#install-the-skill)
+Each user who runs an effort needs the tools in [Install the skill](#install-the-skill)
 on their own machine. A hosted deployment serves only the page and its API. The page needs Node 24 and pnpm.
 
 `wg` keeps the files of an effort (`PLAN.md`, `plan.json`, `keymap.json`, the journal, the test

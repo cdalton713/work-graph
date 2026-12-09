@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import shutil
+import tarfile
 import subprocess
 import threading
 import sys
@@ -12,10 +13,6 @@ def trial(temp, server, repo, target, old, new, latest, initial_pin, recovery_pi
           discovery, wait_for, trial_timeout):
     home = temp / "native-home"
     home.mkdir()
-    installer = temp / "installer"
-    subprocess.run(["go", "build", "-o", installer, repo / "packaging/install/install.go"], check=True)
-    # These pins come from the key generator and the trusted bootstrap build.
-    installer_digest = hashlib.sha256(installer.read_bytes()).digest()
     root = home / ".local/share/work-graph"
     current = root / "current"
     launcher = home / ".local/bin/wg"
@@ -26,16 +23,46 @@ def trial(temp, server, repo, target, old, new, latest, initial_pin, recovery_pi
     env = dict(HOME=str(home), PATH=str(tools),
                ORCA_CLI_COMMAND=str(mock), NO_PROXY="127.0.0.1")
 
-    def bootstrap(version, pin, success=True):
+    def bootstrap(version, pin=None, success=True):
+        """Run ./wg install from the extracted release, as a new user does."""
         directory = temp / version
         for suffix, filename in [("json", "manifest.json"), ("sig", "manifest.sig"), ("tar.gz", "bundle.tar.gz")]:
             asset = directory / f"wg-v{version}-{target}.{suffix}"
             if not asset.exists():
                 os.link(directory / filename, asset)
-        assert hashlib.sha256(installer.read_bytes()).digest() == installer_digest
-        p = subprocess.run([installer, "-version", version, "-assets", directory, "-key", pin],
+        extracted = temp / f"extracted-{version}"
+        if not extracted.exists():
+            extracted.mkdir()
+            with tarfile.open(directory / "bundle.tar.gz") as bundle:
+                bundle.extractall(extracted, filter="data")
+        key = ["--key", pin] if pin else []
+        p = subprocess.run([extracted / "wg", "install", "--assets", directory, *key],
                            env=env, capture_output=True)
         assert (p.returncode == 0) == success, p.stderr
+        return p.stderr
+
+    def script_install(version):
+        """The one-line install: install.sh downloads the release and runs its ./wg install."""
+        prefix = f"/fixture/release/releases/download/wg-v{version}/wg-v{version}-{target}"
+        for suffix, filename in [("json", "manifest.json"), ("sig", "manifest.sig"), ("tar.gz", "bundle.tar.gz")]:
+            server.responses[f"{prefix}.{suffix}"] = (temp / version / filename).read_bytes()
+        # Only the tools that the script may use.
+        tools = temp / "script-bin"
+        tools.mkdir()
+        for tool in ["curl", "tar", "gzip", "uname", "mktemp", "rm"]:
+            (tools / tool).symlink_to(shutil.which(tool))
+        server.release_archive.set()
+        try:
+            p = subprocess.run([shutil.which("sh"), repo / "packaging/releases/install.sh"],
+                               env=dict(env, PATH=str(tools), WG_REPOSITORY="fixture/release",
+                                        WG_TAG=f"wg-v{version}",
+                                        WG_RELEASE_SITE=f"http://127.0.0.1:{server.server_port}"),
+                               capture_output=True, timeout=trial_timeout)
+        finally:
+            server.release_archive.clear()
+            server.archive_requested.clear()
+        assert p.returncode == 0, p.stderr
+        assert f"Installed wg {version}.".encode() in p.stdout, p.stdout
 
     def wg(*args, code=0, updates=False):
         p = subprocess.run([launcher, *args], env=env if updates else dict(env, WG_UPDATE="off"),
@@ -70,7 +97,9 @@ def trial(temp, server, repo, target, old, new, latest, initial_pin, recovery_pi
         assert b"installed and current" in wg("agents", "--install")
         return permissions()
 
-    bootstrap(old, initial_pin)
+    script_install(old)
+    # A second install of the same release checks it again and changes nothing.
+    bootstrap(old)
     approve(old)
     source = json.loads(registered.read_bytes())
     checkout = shutil.copytree(plugin, temp / "checkout-plugin")
@@ -138,7 +167,7 @@ def trial(temp, server, repo, target, old, new, latest, initial_pin, recovery_pi
     # the previous installation for inspection and retain the effort and consent.
     root.rename(home / "quarantine")
     launcher.unlink()
-    bootstrap(latest, initial_pin, success=False)
+    assert b"signature mismatch" in bootstrap(latest, initial_pin, success=False)
     assert not launcher.exists()
     bootstrap(latest, recovery_pin)
     check_generation(latest)

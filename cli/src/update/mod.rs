@@ -15,11 +15,22 @@ use std::{
 };
 use tempfile::{Builder, NamedTempFile};
 
+mod install;
+pub use install::command as install_command;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const TARGET: &str = env!("WG_BUILD_TARGET");
 const METADATA: u64 = 4 << 20;
 const ARCHIVE: u64 = 128 << 20;
 const LIMIT: u64 = 512 << 20;
+/// The folders of a managed installation, relative to HOME, parents first.
+const LAYOUT: [&str; 5] = [
+    ".local",
+    ".local/share",
+    ".local/share/work-graph",
+    ".local/share/work-graph/versions",
+    ".local/bin",
+];
 
 fn stable(version: &str) -> Option<Vec<(usize, &str)>> {
     let parts: Vec<_> = version.split('.').collect();
@@ -42,13 +53,7 @@ fn managed(version: &str) -> Result<PathBuf> {
     if !home.is_absolute() || stable(version).is_none() {
         return Err("not managed".into());
     }
-    for dir in [
-        ".local",
-        ".local/share",
-        ".local/share/work-graph",
-        ".local/share/work-graph/versions",
-        ".local/bin",
-    ] {
+    for dir in LAYOUT {
         if !home.join(dir).symlink_metadata()?.is_dir() {
             return Err("redirected installation".into());
         }
@@ -356,7 +361,6 @@ fn check(root: &Path, version: &str, repo: &str) -> Result<&'static str> {
         signature: sig,
         manifest,
     } = candidate;
-    let next = &manifest.version;
     let archive = fetch(&client, format!("{prefix}.tar.gz"), ARCHIVE)?;
     let lock = File::open(root)?;
     lock.try_lock()?;
@@ -364,12 +368,51 @@ fn check(root: &Path, version: &str, repo: &str) -> Result<&'static str> {
     if root.join("update-hold").try_exists()? {
         return Ok("Updates are on hold.");
     }
+    let signer = option_env!("WG_RELEASE_PUBLIC_KEY").ok_or("missing key")?;
+    let active = inspect(root, "current").map_err(|_| "active generation modified")?;
+    activate(
+        root,
+        &Verified {
+            raw: &raw,
+            signature: &sig,
+            signer,
+            manifest: &manifest,
+            archive: &archive,
+        },
+        Some(&active),
+    )?;
+    Ok("Installed verified release.")
+}
+
+/// A release whose manifest the caller authenticated with `signer`.
+struct Verified<'a> {
+    raw: &'a [u8],
+    signature: &'a [u8],
+    signer: &'a str,
+    manifest: &'a Manifest,
+    archive: &'a [u8],
+}
+
+/// Under the held root lock: stage the release, check its binary, keep or add
+/// its version directory, then point `previous` at `active` and `current` at it.
+/// A switch needs a release signed with the active release's key. The
+/// installer and the updater share this step.
+fn activate(root: &Path, release: &Verified, active: Option<&(PathBuf, Manifest)>) -> Result<()> {
+    let manifest = release.manifest;
+    let version = &manifest.version;
+    let dest = generation(version);
+    if let Some((current, former)) = active
+        && *current != dest
+        && former.public_key != release.signer
+    {
+        return Err("active key mismatch".into());
+    }
     let scratch = scratch(root)?;
     let stage = scratch.path().join("release");
     fs::create_dir(&stage)?;
-    extract(&stage, &archive, &manifest)?;
+    extract(&stage, release.archive, manifest)?;
     for (flag, expected) in [
-        ("--version", format!("wg {next} {TARGET}")),
+        ("--version", format!("wg {version} {TARGET}")),
         ("--release-key", manifest.public_key.clone()),
     ] {
         let out = Command::new(stage.join("wg"))
@@ -380,19 +423,14 @@ fn check(root: &Path, version: &str, repo: &str) -> Result<&'static str> {
             return Err("invalid release binary".into());
         }
     }
-    let signer = option_env!("WG_RELEASE_PUBLIC_KEY").ok_or("missing key")?;
     for (name, bytes) in [
-        ("manifest.json", raw.as_slice()),
-        ("manifest.sig", &sig),
-        ("signer", signer.as_bytes()),
+        ("manifest.json", release.raw),
+        ("manifest.sig", release.signature),
+        ("signer", release.signer.as_bytes()),
     ] {
         atomic(&stage, name, bytes)?;
     }
     File::open(&stage)?.sync_all()?;
-    let (current, m) = inspect(root, "current").map_err(|_| "active generation modified")?;
-    if m.public_key != signer {
-        return Err("active key mismatch".into());
-    }
     match root.join("previous").symlink_metadata() {
         Ok(_) => {
             generation_version(&fs::read_link(root.join("previous"))?)?;
@@ -400,14 +438,13 @@ fn check(root: &Path, version: &str, repo: &str) -> Result<&'static str> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let dest = generation(next);
     let path = root.join(&dest);
     match path.symlink_metadata() {
         Ok(_) => {
             inspect_generation(root, &dest).map_err(|_| "existing generation modified")?;
-            if read(&path, "manifest.json", METADATA)? != raw
-                || read(&path, "manifest.sig", 64)? != sig
-                || read(&path, "signer", 64)? != signer.as_bytes()
+            if read(&path, "manifest.json", METADATA)? != release.raw
+                || read(&path, "manifest.sig", 64)? != release.signature
+                || read(&path, "signer", 64)? != release.signer.as_bytes()
             {
                 return Err("preserve existing version".into());
             }
@@ -416,10 +453,16 @@ fn check(root: &Path, version: &str, repo: &str) -> Result<&'static str> {
         Err(e) => return Err(e.into()),
     }
     File::open(root.join("versions"))?.sync_all()?;
-    plugin_notice(root, &m, &manifest)?;
-    switch(root, scratch.path(), "previous", &current)?;
-    switch(root, scratch.path(), "current", &dest)?;
-    Ok("Installed verified release.")
+    match active {
+        Some((current, _)) if *current == dest => {}
+        Some((current, former)) => {
+            plugin_notice(root, former, manifest)?;
+            switch(root, scratch.path(), "previous", current)?;
+            switch(root, scratch.path(), "current", &dest)?;
+        }
+        None => switch(root, scratch.path(), "current", &dest)?,
+    }
+    Ok(())
 }
 
 fn same_plugin_files(former: &Manifest, next: &Manifest) -> bool {

@@ -14,7 +14,7 @@
 
 ## Run wg
 
-Use `wg` on PATH. For a managed installation, the launcher is `~/.local/bin/wg` and the registered skill points to `~/.local/share/work-graph/current/skills/work-graph`. Use `wg update status` to inspect the active version and plugin review notice. If the launcher is missing, check PATH, then install from a release.
+Use `wg` on PATH. For a managed installation, the launcher is `~/.local/bin/wg` and the registered skill points to `~/.local/share/work-graph/current/skills/work-graph`. Use `wg update status` to inspect the active version and plugin review notice. If the launcher is missing, check PATH, then install from a release: run the command from the release notes, or extract the release archive with its `.json` and `.sig` files and run `./wg install`.
 
 For the prerequisites (`gh`, stax `st`, Orca, an agent CLI), installation, migration from a preserved source checkout, and recovery, see the [installation guide](../../../README.md#install-the-skill) in the source repository.
 

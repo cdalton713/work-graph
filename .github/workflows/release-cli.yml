@@ -42,11 +42,6 @@ jobs:
           cargo +1.98.1 build --locked --release --target "$TARGET" --manifest-path cli/Cargo.toml --bin wg
           python3 -I packaging/releases/package.py build "$GITHUB_REF_NAME" "$TARGET" dist-release \
             --binary "cli/target/$TARGET/release/wg"
-      - name: Install Go for the managed installer trial
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: '1.27.1'
-          cache: false
       - name: Exercise managed upgrades with disposable signing keys
         run: tests/cli-upgrade/run.sh "$TARGET"
       - name: Check tagged resources and run the extracted executable
@@ -91,10 +86,39 @@ jobs:
       - name: Publish the checked tag
         env:
           GH_TOKEN: ${{ github.token }}
+          WG_CURRENT_PUBLIC_KEY: ${{ vars.WG_CURRENT_PUBLIC_KEY }}
+          WG_NEXT_PUBLIC_KEY: ${{ vars.WG_NEXT_PUBLIC_KEY }}
         shell: bash
         run: |
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$(git rev-parse HEAD)"
           flags=()
-          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then flags+=(--prerelease --latest=false); fi
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then
+            # wg install takes stable releases only: no install script or command.
+            flags+=(--prerelease --latest=false)
+          else
+            # The install script and the notes carry this repository and tag, so
+            # the docs need not name an owner. The command runs the script only
+            # after a complete download.
+            sed -e "s|__WG_REPOSITORY__|$GITHUB_REPOSITORY|" -e "s|__WG_TAG__|$GITHUB_REF_NAME|" \
+              packaging/releases/install.sh > publish/install.sh
+            url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/install.sh"
+            command='f=$(mktemp) && curl -fsSL -o "$f" %s && sh "$f"%s; s=$?; rm -f "$f"; (exit $s)'
+            if [ -n "$WG_NEXT_PUBLIC_KEY" ]; then
+              # A key transition: the earlier key signs it, and the wg in it
+              # has the next key, so a fresh install needs the earlier key.
+              {
+                printf 'This release changes the release key. An installed `wg` updates to it by itself. A fresh install needs the earlier release key, which signs this release. Check that it is the `wg --release-key` output of an earlier release you trust, then run:\n\n```sh\n'
+                printf "$command" "$url" " --key $WG_CURRENT_PUBLIC_KEY"
+                printf '\n```\n'
+              } > notes.md
+            else
+              {
+                printf 'Install or reinstall `wg`, its skill and its Orca plugin:\n\n```sh\n'
+                printf "$command" "$url" ""
+                printf '\n```\n'
+              } > notes.md
+            fi
+            flags+=(--notes-file notes.md)
+          fi
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
             --generate-notes "${flags[@]}" publish/*

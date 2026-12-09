@@ -37,6 +37,11 @@ fn dispatch(on_io_failure: &dyn Fn(std::io::ErrorKind)) -> ExitCode {
             _ => {}
         }
     }
+    if let Some(status) =
+        wg::update::install_command(&std::env::args_os().skip(1).collect::<Vec<_>>())
+    {
+        return status;
+    }
     if let Some(status) = help_command() {
         return status;
     }

@@ -1,8 +1,8 @@
 //! `wg install`: a release's own `wg` checks its signed files and installs
 //! itself into the managed layout that `wg` updates (README "Install from a release").
 use super::{
-    ARCHIVE, LAYOUT, METADATA, Result, TARGET, Verified, activate, generation, generation_version,
-    inspect_generation, read, stable, switch,
+    ARCHIVE, LAYOUT, METADATA, Result, TARGET, Verified, activate, finish_switch, generation,
+    generation_version, inspect_generation, read, stable,
 };
 use crate::release;
 use std::{
@@ -22,32 +22,62 @@ plugin under ~/.local/share/work-graph, with the launcher ~/.local/bin/wg.
 options:
   --assets DIR  folder with the release's .tar.gz, .json and .sig files
                 (default: the folder of this wg)
-  --key HEX     release key to check the signature with (default: the key in
-                this wg; give the earlier key for a key transition release)
+  --key HEX     release key to check the signature with (default: the key of
+                the installed release, or on a first install the key in this
+                wg; give the earlier key for a key transition release)
 ";
+
+enum Parsed {
+    Help,
+    Run {
+        assets: Option<PathBuf>,
+        key: Option<String>,
+    },
+}
+
+/// Read the options of `wg install`. Each option needs one value, and the key
+/// must be a valid release key.
+fn parse(args: &[OsString]) -> std::result::Result<Parsed, String> {
+    let (mut assets, mut key) = (None, None);
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.to_str() {
+            Some("-h" | "--help") => return Ok(Parsed::Help),
+            Some("--assets") if assets.is_none() => {
+                let dir = rest.next().filter(|d| !d.is_empty());
+                assets = Some(PathBuf::from(dir.ok_or("--assets needs a folder")?));
+            }
+            Some("--key") if key.is_none() => {
+                let value = rest
+                    .next()
+                    .and_then(|k| k.to_str())
+                    .ok_or("--key needs a key")?;
+                release::public_key(value).map_err(|e| format!("--key: {e}"))?;
+                key = Some(value.to_owned());
+            }
+            _ => return Err("unrecognized arguments".into()),
+        }
+    }
+    Ok(Parsed::Run { assets, key })
+}
 
 /// Runs `wg install` when it is the command.
 pub fn command(args: &[OsString]) -> Option<ExitCode> {
     if args.first()? != "install" {
         return None;
     }
-    let (mut assets, mut key) = (None, None);
-    let mut rest = args[1..].iter();
-    while let Some(arg) = rest.next() {
-        match arg.to_str() {
-            Some("-h" | "--help") => {
-                print!("{USAGE}");
-                return Some(ExitCode::SUCCESS);
-            }
-            Some("--assets") if assets.is_none() => assets = rest.next().map(PathBuf::from),
-            Some("--key") if key.is_none() => key = rest.next().and_then(|k| k.to_str()),
-            _ => {
-                eprintln!("{USAGE}wg install: error: unrecognized arguments");
-                return Some(ExitCode::from(2));
-            }
+    let (assets, key) = match parse(&args[1..]) {
+        Ok(Parsed::Help) => {
+            print!("{USAGE}");
+            return Some(ExitCode::SUCCESS);
         }
-    }
-    Some(match run(assets, key) {
+        Ok(Parsed::Run { assets, key }) => (assets, key),
+        Err(error) => {
+            eprintln!("{USAGE}wg install: error: {error}");
+            return Some(ExitCode::from(2));
+        }
+    };
+    Some(match run(assets, key.as_deref()) {
         Ok(message) => {
             println!("{message}");
             ExitCode::SUCCESS
@@ -74,8 +104,8 @@ fn run(assets: Option<PathBuf>, key: Option<&str>) -> Result<String> {
         home: &home,
         assets: &assets,
         version,
-        key: key.unwrap_or(embedded),
-        key_given: key.is_some(),
+        key,
+        embedded,
         path: &path,
         exe: &exe,
     })?;
@@ -97,9 +127,10 @@ struct Request<'a> {
     home: &'a Path,
     assets: &'a Path,
     version: &'a str,
-    /// The trusted key, in lowercase hexadecimal.
-    key: &'a str,
-    key_given: bool,
+    /// The key from --key, in lowercase hexadecimal.
+    key: Option<&'a str>,
+    /// The key in this wg, for a first install.
+    embedded: &'a str,
     /// PATH, searched for another `wg` before the first install.
     path: &'a OsString,
     /// This executable, which may itself be on PATH.
@@ -111,7 +142,6 @@ fn install(request: &Request) -> Result<String> {
     if !home.is_absolute() || stable(version).is_none() {
         return Err("HOME must be absolute and the version a stable release".into());
     }
-    let trusted = release::public_key(request.key)?;
     let root = home.join(".local/share/work-graph");
     let bin = home.join(".local/bin");
     for dir in LAYOUT {
@@ -132,8 +162,8 @@ fn install(request: &Request) -> Result<String> {
     lock.lock()?;
     let launcher = bin.join("wg");
     let managed = root.join("current/wg");
-    let link_launcher = match fs::read_link(&launcher) {
-        Ok(target) if target == managed => false,
+    match fs::read_link(&launcher) {
+        Ok(target) if target == managed => {}
         Ok(target) => {
             return Err(format!(
                 "{} links to {}, not to the managed wg. Keep it if you still use it. To switch, save what you need, remove the link, and run wg install again.",
@@ -157,9 +187,9 @@ fn install(request: &Request) -> Result<String> {
                 )
                 .into());
             }
-            true
         }
-    };
+    }
+    finish_switch(&root)?;
     let dest = generation(version);
     let active = match fs::read_link(root.join("current")) {
         Ok(current) => {
@@ -183,6 +213,17 @@ fn install(request: &Request) -> Result<String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return Err("the current entry in the managed folder is not a link".into()),
     };
+    // The key that checks the release: the one given, the signer that checked
+    // this version before, the key of the active release, or for a first
+    // install the key in this wg.
+    let reinstall = active.as_ref().is_some_and(|(current, _)| *current == dest);
+    let signer = match (request.key, &active) {
+        (Some(key), _) => key.to_owned(),
+        (None, Some(_)) if reinstall => String::from_utf8(read(&root.join(&dest), "signer", 64)?)?,
+        (None, Some((_, manifest))) => manifest.public_key.clone(),
+        (None, None) => request.embedded.to_owned(),
+    };
+    let trusted = release::public_key(&signer)?;
     let prefix = format!("wg-v{version}-{TARGET}");
     let file = |ext: &str, limit| {
         read(request.assets, &format!("{prefix}.{ext}"), limit).map_err(|e| {
@@ -198,7 +239,7 @@ fn install(request: &Request) -> Result<String> {
         file("tar.gz", ARCHIVE)?,
     );
     let manifest = release::verify_manifest(&trusted, &raw, &signature, version, TARGET).map_err(|e| {
-        if e == "release signature mismatch" && !request.key_given {
+        if e == "release signature mismatch" && request.key.is_none() && active.is_none() {
             "the manifest is not signed with the key in this wg. For a key transition release, give the earlier key with --key (wg --release-key of the earlier wg).".into()
         } else {
             e.to_string()
@@ -209,7 +250,7 @@ fn install(request: &Request) -> Result<String> {
         &Verified {
             raw: &raw,
             signature: &signature,
-            signer: request.key,
+            signer: &signer,
             manifest: &manifest,
             archive: &archive,
         },
@@ -219,18 +260,32 @@ fn install(request: &Request) -> Result<String> {
         "active key mismatch" => "the installed wg has a different release key. Install a release signed with its key first.".into(),
         _ => e,
     })?;
-    if link_launcher {
-        let scratch = tempfile::Builder::new()
-            .prefix(".wg-install-")
-            .tempdir_in(&bin)?;
-        switch(&bin, scratch.path(), "wg", &managed)?;
-    }
-    Ok(match &active {
-        Some((current, _)) if *current == dest => {
-            format!("wg {version} is already installed. Checked it again.")
-        }
-        _ => format!("Installed wg {version}."),
+    link_launcher(&launcher, &managed)?;
+    Ok(if reinstall {
+        format!("wg {version} is already installed. Checked it again.")
+    } else {
+        format!("Installed wg {version}.")
     })
+}
+
+/// Create the launcher link only where nothing is, so that a file another
+/// installer made in the meantime stays. Accept a link to the managed wg.
+fn link_launcher(launcher: &Path, managed: &Path) -> Result<()> {
+    match std::os::unix::fs::symlink(managed, launcher) {
+        Ok(()) => Ok(File::open(launcher.parent().ok_or("no launcher folder")?)?.sync_all()?),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if fs::read_link(launcher).is_ok_and(|target| target == managed) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{} appeared during the install, and it is not a link to the managed wg. Keep it if you still use it, or remove it and run wg install again.",
+                    launcher.display()
+                )
+                .into())
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// An executable `wg` on PATH other than this one.
@@ -361,13 +416,23 @@ mod tests {
             key: Option<&SigningKey>,
             path: &str,
         ) -> Result<String> {
-            let key_hex = Self::public(key.unwrap_or(&self.key));
+            self.install_as(version, key, &self.key, path)
+        }
+        /// Install as a wg that embeds `embedded`, with an optional --key.
+        fn install_as(
+            &self,
+            version: &str,
+            key: Option<&SigningKey>,
+            embedded: &SigningKey,
+            path: &str,
+        ) -> Result<String> {
+            let key = key.map(Self::public);
             install(&Request {
                 home: &self.home(),
                 assets: &self.assets(version),
                 version,
-                key: &key_hex,
-                key_given: key.is_some(),
+                key: key.as_deref(),
+                embedded: &Self::public(embedded),
                 path: &OsString::from(path),
                 exe: Path::new("/nonexistent/wg"),
             })
@@ -503,7 +568,7 @@ mod tests {
         f.release("2.0.0");
         let sig = f.assets("2.0.0").join(format!("wg-v2.0.0-{TARGET}.sig"));
         fs::write(&sig, [0; 64]).unwrap();
-        rejects(&f, "2.0.0", "not signed with the key");
+        rejects(&f, "2.0.0", "signature mismatch");
         fs::remove_file(sig).unwrap();
         rejects(&f, "2.0.0", "Download the .tar.gz, .json and .sig files");
     }
@@ -578,23 +643,112 @@ mod tests {
         let next = SigningKey::from_bytes(&[9; 32]);
         // Signed by the earlier key, with the next key embedded.
         f.release_with("2.0.0", &next, &f.key, |_, _| {});
-        let key_hex = Fixture::public(&next);
-        let error = install(&Request {
-            home: &f.home(),
-            assets: &f.assets("2.0.0"),
-            version: "2.0.0",
-            key: &key_hex,
-            key_given: false,
-            path: &OsString::new(),
-            exe: Path::new("/nonexistent/wg"),
-        })
-        .unwrap_err()
-        .to_string();
+        let error = f
+            .install_as("2.0.0", None, &next, "")
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("--key"), "{error}");
-        f.install_with("2.0.0", Some(&f.key), "").unwrap();
+        f.install_as("2.0.0", Some(&f.key), &next, "").unwrap();
         assert_eq!(
             fs::read_to_string(f.root().join("current/signer")).unwrap(),
             Fixture::public(&f.key)
         );
+        // A reinstall checks with the stored signer, not the key in this wg.
+        let message = f.install_as("2.0.0", None, &next, "").unwrap();
+        assert!(message.contains("already installed"), "{message}");
+    }
+
+    #[test]
+    fn an_upgrade_checks_with_the_active_key() {
+        let f = Fixture::new();
+        f.release("1.0.0");
+        f.install("1.0.0").unwrap();
+        let next = SigningKey::from_bytes(&[9; 32]);
+        f.release_with("2.0.0", &next, &f.key, |_, _| {});
+        f.install_as("2.0.0", None, &next, "").unwrap();
+        assert_eq!(
+            fs::read_to_string(f.root().join("current/signer")).unwrap(),
+            Fixture::public(&f.key)
+        );
+    }
+
+    #[test]
+    fn options_need_valid_values() {
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        for bad in [
+            args(&["--key"]),
+            args(&["--key", "not-hex"]),
+            args(&["--key", &"A".repeat(64)]),
+            args(&["--assets"]),
+            args(&["--assets", ""]),
+            args(&["--other"]),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?}");
+        }
+        use std::os::unix::ffi::OsStringExt;
+        let invalid = vec![OsString::from("--key"), OsString::from_vec(vec![0xff; 64])];
+        assert!(parse(&invalid).is_err());
+        let key = Fixture::public(&SigningKey::from_bytes(&[7; 32]));
+        let Ok(Parsed::Run {
+            assets,
+            key: Some(parsed),
+        }) = parse(&args(&["--assets", "dir", "--key", &key]))
+        else {
+            panic!("valid options refused");
+        };
+        assert_eq!((assets, parsed), (Some(PathBuf::from("dir")), key));
+    }
+
+    #[test]
+    fn the_launcher_link_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (launcher, managed) = (dir.path().join("wg"), dir.path().join("current/wg"));
+        link_launcher(&launcher, &managed).unwrap();
+        assert_eq!(fs::read_link(&launcher).unwrap(), managed);
+        link_launcher(&launcher, &managed).unwrap();
+        fs::remove_file(&launcher).unwrap();
+        // Another installer made the launcher after the first check.
+        fs::write(&launcher, "package").unwrap();
+        assert!(link_launcher(&launcher, &managed).is_err());
+        assert_eq!(fs::read_to_string(&launcher).unwrap(), "package");
+        fs::remove_file(&launcher).unwrap();
+        std::os::unix::fs::symlink("/opt/other/wg", &launcher).unwrap();
+        assert!(link_launcher(&launcher, &managed).is_err());
+        assert_eq!(
+            fs::read_link(&launcher).unwrap(),
+            Path::new("/opt/other/wg")
+        );
+    }
+
+    #[test]
+    fn an_interrupted_switch_keeps_the_rollback_target() {
+        let f = Fixture::new();
+        for version in ["1.0.0", "2.0.0", "3.0.0"] {
+            f.release(version);
+            f.install(version).unwrap();
+        }
+        // The state after an interruption between the two renames of the
+        // install of 3.0.0: `previous` moved to 2.0.0, `current` did not.
+        let root = f.root();
+        fs::remove_file(root.join("current")).unwrap();
+        std::os::unix::fs::symlink(generation("2.0.0"), root.join("current")).unwrap();
+        fs::write(
+            root.join("update-switch"),
+            format!("versions/2.0.0-{TARGET}\nversions/3.0.0-{TARGET}\n"),
+        )
+        .unwrap();
+        // The next run under the lock (install, update or rollback) finishes it.
+        finish_switch(&root).unwrap();
+        assert_eq!(
+            fs::read_link(root.join("current")).unwrap(),
+            generation("3.0.0")
+        );
+        assert_eq!(
+            fs::read_link(root.join("previous")).unwrap(),
+            generation("2.0.0")
+        );
+        assert!(!root.join("update-switch").exists());
+        let message = f.install("3.0.0").unwrap();
+        assert!(message.contains("already installed"), "{message}");
     }
 }

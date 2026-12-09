@@ -90,12 +90,18 @@ jobs:
         run: |
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$(git rev-parse HEAD)"
           flags=()
-          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then flags+=(--prerelease --latest=false); fi
-          # The install script and the notes carry this repository and tag, so
-          # the docs need not name an owner.
-          sed -e "s|__WG_REPOSITORY__|$GITHUB_REPOSITORY|" -e "s|__WG_TAG__|$GITHUB_REF_NAME|" \
-            packaging/releases/install.sh > publish/install.sh
-          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/install.sh"
-          printf 'Install or reinstall `wg`, its skill and its Orca plugin:\n\n```sh\ncurl -fsSL %s | sh\n```\n' "$url" > notes.md
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then
+            # wg install takes stable releases only: no install script or command.
+            flags+=(--prerelease --latest=false)
+          else
+            # The install script and the notes carry this repository and tag, so
+            # the docs need not name an owner. The command runs the script only
+            # after a complete download.
+            sed -e "s|__WG_REPOSITORY__|$GITHUB_REPOSITORY|" -e "s|__WG_TAG__|$GITHUB_REF_NAME|" \
+              packaging/releases/install.sh > publish/install.sh
+            url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/install.sh"
+            printf 'Install or reinstall `wg`, its skill and its Orca plugin:\n\n```sh\nf=$(mktemp) && curl -fsSL -o "$f" %s && sh "$f"; s=$?; rm -f "$f"; (exit $s)\n```\n' "$url" > notes.md
+            flags+=(--notes-file notes.md)
+          fi
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
-            --notes-file notes.md --generate-notes "${flags[@]}" publish/*
+            --generate-notes "${flags[@]}" publish/*

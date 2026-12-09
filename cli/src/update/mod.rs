@@ -127,6 +127,49 @@ fn switch(root: &Path, scratch: &Path, name: &str, target: &Path) -> Result<()> 
     Ok(())
 }
 
+/// The journal of a two-link switch: the new `previous` and `current` targets.
+const SWITCH: &str = "update-switch";
+
+/// Point `previous` and then `current` at new versions. The journal, written
+/// first, lets the next run under the lock finish a pair that an interruption
+/// left half done, so that `previous` keeps the rollback target.
+fn switch_pair(root: &Path, scratch: &Path, previous: &Path, current: &Path) -> Result<()> {
+    let record = format!(
+        "{}\n{}\n",
+        previous.to_str().ok_or("invalid generation")?,
+        current.to_str().ok_or("invalid generation")?
+    );
+    atomic(root, SWITCH, record.as_bytes())?;
+    File::open(root)?.sync_all()?;
+    switch(root, scratch, "previous", previous)?;
+    switch(root, scratch, "current", current)?;
+    fs::remove_file(root.join(SWITCH))?;
+    File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+/// Under the root lock: finish a switch that the journal records.
+fn finish_switch(root: &Path) -> Result<()> {
+    if !root.join(SWITCH).try_exists()? {
+        return Ok(());
+    }
+    let record = String::from_utf8(read(root, SWITCH, 512)?)?;
+    let [previous, current] = record
+        .lines()
+        .map(PathBuf::from)
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| "invalid switch journal")?;
+    for generation in [&previous, &current] {
+        generation_version(generation)?;
+        if !root.join(generation).symlink_metadata()?.is_dir() {
+            return Err("switch journal names a missing version".into());
+        }
+    }
+    let scratch = Builder::new().prefix(".update-").tempdir_in(root)?;
+    switch_pair(root, scratch.path(), &previous, &current)
+}
+
 fn limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader.take(limit + 1).read_to_end(&mut bytes)?;
@@ -364,6 +407,7 @@ fn check(root: &Path, version: &str, repo: &str) -> Result<&'static str> {
     let archive = fetch(&client, format!("{prefix}.tar.gz"), ARCHIVE)?;
     let lock = File::open(root)?;
     lock.try_lock()?;
+    finish_switch(root)?;
     managed(version)?;
     if root.join("update-hold").try_exists()? {
         return Ok("Updates are on hold.");
@@ -457,8 +501,7 @@ fn activate(root: &Path, release: &Verified, active: Option<&(PathBuf, Manifest)
         Some((current, _)) if *current == dest => {}
         Some((current, former)) => {
             plugin_notice(root, former, manifest)?;
-            switch(root, scratch.path(), "previous", current)?;
-            switch(root, scratch.path(), "current", &dest)?;
+            switch_pair(root, scratch.path(), current, &dest)?;
         }
         None => switch(root, scratch.path(), "current", &dest)?,
     }
@@ -510,6 +553,8 @@ fn rollback(root: &Path, version: &str) -> Result<()> {
     let lock = File::open(root)?;
     lock.try_lock()?;
     managed(version)?;
+    // Roll back from the version that an interrupted switch was activating.
+    finish_switch(root)?;
     let (previous, manifest) = inspect(root, "previous")?;
     let work = scratch(root)?;
     if let Ok((_, active)) = inspect(root, "current") {

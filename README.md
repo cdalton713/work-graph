@@ -61,11 +61,12 @@ Only a config installation can use `WG_STATE_DIR`. Other tenants keep the queue 
 Each release has a signed archive with `wg`, the skill and the Orca plugin for macOS (arm64, x86_64) and
 Linux (arm64, x86_64). The Linux binaries need glibc 2.39 or later and OpenSSL 3.
 
-Open the repository's [latest release](../../releases/latest) and run the install command at the top of its notes. It has
-this form, with the repository's owner in the address:
+On the repository's GitHub page, open **Releases** in the sidebar, open the latest release and run the install
+command at the top of its notes. It has this form, with the repository's owner and the release tag in the
+address:
 
 ```sh
-curl -fsSL https://github.com/<owner>/work-graph/releases/latest/download/install.sh | sh
+f=$(mktemp) && curl -fsSL -o "$f" https://github.com/example/work-graph/releases/download/wg-v1.4.0/install.sh && sh "$f"; s=$?; rm -f "$f"; (exit $s)
 ```
 
 The script downloads the archive, manifest and signature for your OS and CPU into a temporary folder, extracts
@@ -77,12 +78,16 @@ tar -xzf wg-v*.tar.gz
 ./wg install
 ```
 
-`wg install` checks the manifest signature with the release key in that `wg`, the archive hash and each file,
-then installs `wg`, the skill and the plugin under `~/.local/share/work-graph` and links `~/.local/bin/wg`. A
-first install trusts the key in the downloaded `wg`; to check it, compare `wg --release-key` with the output of
-an earlier installation. Run `./wg install` again at any time: it checks the installed files and changes
-nothing when they are complete. It does not replace a different `wg` on PATH or edited files in the active
-version; it tells you what to move first.
+`wg install` checks the manifest signature, the archive hash and each file, then installs `wg`, the skill and
+the plugin under `~/.local/share/work-graph` and links `~/.local/bin/wg`. Both paths trust what GitHub serves:
+the downloaded `wg` checks its own release, with the key in it on a first install and with the installed key
+after that. For a key transition release on a new machine, give the earlier key: `./wg install --key <key>`,
+with the `wg --release-key` output of an earlier release that you trust. Run `./wg install` again at any time: it
+checks the installed files and changes nothing when they are complete. It does not replace a different `wg` on
+PATH or edited files in the active version; it tells you what to move first.
+
+To have an installed `wg` check a new release before any of its code runs, let the installed `wg` update to it:
+`rm ~/.local/share/work-graph/update-check; WG_UPDATE_PIN=<version> wg config`, then `wg update status`.
 
 Put `~/.local/bin` on PATH in your shell profile. Link the skill into your agent's skills folder
 (Claude Code: `~/.claude/skills`; Codex: `~/.agents/skills`), then set up and check:

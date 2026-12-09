@@ -29,6 +29,10 @@ case "$(uname -s) $(uname -m)" in
 esac
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
+# sh runs the EXIT trap on exit, but not when a signal ends it.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 asset=$tag-$target
 for ext in tar.gz json sig; do
   curl -fsSL -o "$dir/$asset.$ext" "$site/$repo/releases/download/$tag/$asset.$ext"

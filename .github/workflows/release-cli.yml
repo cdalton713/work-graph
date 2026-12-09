@@ -86,6 +86,8 @@ jobs:
       - name: Publish the checked tag
         env:
           GH_TOKEN: ${{ github.token }}
+          WG_CURRENT_PUBLIC_KEY: ${{ vars.WG_CURRENT_PUBLIC_KEY }}
+          WG_NEXT_PUBLIC_KEY: ${{ vars.WG_NEXT_PUBLIC_KEY }}
         shell: bash
         run: |
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$(git rev-parse HEAD)"
@@ -100,7 +102,22 @@ jobs:
             sed -e "s|__WG_REPOSITORY__|$GITHUB_REPOSITORY|" -e "s|__WG_TAG__|$GITHUB_REF_NAME|" \
               packaging/releases/install.sh > publish/install.sh
             url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/install.sh"
-            printf 'Install or reinstall `wg`, its skill and its Orca plugin:\n\n```sh\nf=$(mktemp) && curl -fsSL -o "$f" %s && sh "$f"; s=$?; rm -f "$f"; (exit $s)\n```\n' "$url" > notes.md
+            command='f=$(mktemp) && curl -fsSL -o "$f" %s && sh "$f"%s; s=$?; rm -f "$f"; (exit $s)'
+            if [ -n "$WG_NEXT_PUBLIC_KEY" ]; then
+              # A key transition: the earlier key signs it, and the wg in it
+              # has the next key, so a fresh install needs the earlier key.
+              {
+                printf 'This release changes the release key. An installed `wg` updates to it by itself. A fresh install needs the earlier release key, which signs this release. Check that it is the `wg --release-key` output of an earlier release you trust, then run:\n\n```sh\n'
+                printf "$command" "$url" " --key $WG_CURRENT_PUBLIC_KEY"
+                printf '\n```\n'
+              } > notes.md
+            else
+              {
+                printf 'Install or reinstall `wg`, its skill and its Orca plugin:\n\n```sh\n'
+                printf "$command" "$url" ""
+                printf '\n```\n'
+              } > notes.md
+            fi
             flags+=(--notes-file notes.md)
           fi
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \

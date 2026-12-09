@@ -720,35 +720,71 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_interrupted_switch_keeps_the_rollback_target() {
+    /// Install 1.0.0 to 3.0.0, then set the links and the journal of an install
+    /// of 3.0.0 over 2.0.0 that stopped with these links.
+    fn interrupted(previous: &str, current: &str) -> Fixture {
         let f = Fixture::new();
         for version in ["1.0.0", "2.0.0", "3.0.0"] {
             f.release(version);
             f.install(version).unwrap();
         }
-        // The state after an interruption between the two renames of the
-        // install of 3.0.0: `previous` moved to 2.0.0, `current` did not.
         let root = f.root();
-        fs::remove_file(root.join("current")).unwrap();
-        std::os::unix::fs::symlink(generation("2.0.0"), root.join("current")).unwrap();
+        for (name, version) in [("previous", previous), ("current", current)] {
+            fs::remove_file(root.join(name)).unwrap();
+            std::os::unix::fs::symlink(generation(version), root.join(name)).unwrap();
+        }
         fs::write(
             root.join("update-switch"),
-            format!("versions/2.0.0-{TARGET}\nversions/3.0.0-{TARGET}\n"),
+            format!("versions/1.0.0-{TARGET}\nversions/2.0.0-{TARGET}\nversions/3.0.0-{TARGET}\n"),
         )
         .unwrap();
-        // The next run under the lock (install, update or rollback) finishes it.
-        finish_switch(&root).unwrap();
-        assert_eq!(
-            fs::read_link(root.join("current")).unwrap(),
-            generation("3.0.0")
-        );
-        assert_eq!(
-            fs::read_link(root.join("previous")).unwrap(),
-            generation("2.0.0")
-        );
+        f
+    }
+
+    fn links(f: &Fixture) -> (PathBuf, PathBuf) {
+        let link = |name| fs::read_link(f.root().join(name)).unwrap();
+        (link("previous"), link("current"))
+    }
+
+    #[test]
+    fn an_interrupted_switch_keeps_the_rollback_target() {
+        // Stopped between the two renames, or before the first.
+        for current in ["3.0.0", "2.0.0"] {
+            let f = interrupted("1.0.0", current);
+            // The next run under the lock (install, update or rollback) finishes it.
+            finish_switch(&f.root()).unwrap();
+            assert_eq!(links(&f), (generation("2.0.0"), generation("3.0.0")));
+            assert!(!f.root().join("update-switch").exists());
+            let message = f.install("3.0.0").unwrap();
+            assert!(message.contains("already installed"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_switch_does_not_activate_a_changed_version() {
+        let f = interrupted("1.0.0", "2.0.0");
+        fs::write(f.root().join(generation("3.0.0")).join(SKILL), "edit").unwrap();
+        finish_switch(&f.root()).unwrap();
+        assert_eq!(links(&f), (generation("1.0.0"), generation("2.0.0")));
+        assert!(!f.root().join("update-switch").exists());
+        rejects(&f, "3.0.0", "existing generation modified");
+    }
+
+    #[test]
+    fn a_stale_switch_keeps_what_an_older_updater_installed() {
+        // The install of 3.0.0 stopped before its first rename. Then an
+        // updater that does not read the journal installed 4.0.0.
+        let f = interrupted("1.0.0", "2.0.0");
+        let root = f.root();
+        let journal = fs::read(root.join("update-switch")).unwrap();
+        fs::remove_file(root.join("update-switch")).unwrap();
+        f.release("4.0.0");
+        f.install("4.0.0").unwrap();
+        fs::write(root.join("update-switch"), journal).unwrap();
+        // A retry of 3.0.0 drops the stale journal and does not downgrade.
+        let error = f.install("3.0.0").unwrap_err().to_string();
+        assert!(error.contains("not newer"), "{error}");
+        assert_eq!(links(&f), (generation("2.0.0"), generation("4.0.0")));
         assert!(!root.join("update-switch").exists());
-        let message = f.install("3.0.0").unwrap();
-        assert!(message.contains("already installed"), "{message}");
     }
 }

@@ -127,47 +127,64 @@ fn switch(root: &Path, scratch: &Path, name: &str, target: &Path) -> Result<()> 
     Ok(())
 }
 
-/// The journal of a two-link switch: the new `previous` and `current` targets.
+/// The journal of a two-link switch: the `previous` target before it, the
+/// version it leaves, and the version it activates.
 const SWITCH: &str = "update-switch";
 
-/// Point `previous` and then `current` at new versions. The journal, written
-/// first, lets the next run under the lock finish a pair that an interruption
-/// left half done, so that `previous` keeps the rollback target.
-fn switch_pair(root: &Path, scratch: &Path, previous: &Path, current: &Path) -> Result<()> {
-    let record = format!(
-        "{}\n{}\n",
-        previous.to_str().ok_or("invalid generation")?,
-        current.to_str().ok_or("invalid generation")?
-    );
+/// Point `current` at `to`, then `previous` at `from`, the active version. An
+/// older `wg` does not run while `current` names a newer version, so no older
+/// updater or rollback acts between the two steps. The journal, written first,
+/// lets the next run under the lock finish a pair that an interruption left
+/// half done, so that `previous` keeps the rollback target.
+fn switch_pair(root: &Path, scratch: &Path, from: &Path, to: &Path) -> Result<()> {
+    let before = fs::read_link(root.join("previous")).unwrap_or_default();
+    let line = |p: &Path| p.to_str().map(str::to_owned).ok_or("invalid generation");
+    let record = format!("{}\n{}\n{}\n", line(&before)?, line(from)?, line(to)?);
     atomic(root, SWITCH, record.as_bytes())?;
     File::open(root)?.sync_all()?;
-    switch(root, scratch, "previous", previous)?;
-    switch(root, scratch, "current", current)?;
+    switch(root, scratch, "current", to)?;
+    switch(root, scratch, "previous", from)?;
     fs::remove_file(root.join(SWITCH))?;
     File::open(root)?.sync_all()?;
     Ok(())
 }
 
-/// Under the root lock: finish a switch that the journal records.
+/// Under the root lock: finish a switch that the journal records, if the links
+/// are still as the switch left them. A switch that did not start runs again
+/// only if `to` still passes the checks of an install from `from`. Otherwise
+/// the journal is stale (another program changed the links, or the version
+/// changed), and the links stay as they are.
 fn finish_switch(root: &Path) -> Result<()> {
     if !root.join(SWITCH).try_exists()? {
         return Ok(());
     }
-    let record = String::from_utf8(read(root, SWITCH, 512)?)?;
-    let [previous, current] = record
+    let record = String::from_utf8(read(root, SWITCH, 1024)?)?;
+    let [before, from, to] = record
         .lines()
         .map(PathBuf::from)
         .collect::<Vec<_>>()
         .try_into()
         .map_err(|_| "invalid switch journal")?;
-    for generation in [&previous, &current] {
-        generation_version(generation)?;
-        if !root.join(generation).symlink_metadata()?.is_dir() {
-            return Err("switch journal names a missing version".into());
-        }
-    }
+    let link = |name| fs::read_link(root.join(name)).unwrap_or_default();
+    let (previous, current) = (link("previous"), link("current"));
     let scratch = Builder::new().prefix(".update-").tempdir_in(root)?;
-    switch_pair(root, scratch.path(), &previous, &current)
+    if previous == before && current == to && generation_version(&from).is_ok() {
+        return switch_pair(root, scratch.path(), &from, &to);
+    }
+    if previous == before
+        && current == from
+        && !root.join("update-hold").try_exists()?
+        && inspect_generation(root, &from).is_ok_and(|former| {
+            inspect_generation(root, &to).is_ok()
+                && read(&root.join(&to), "signer", 64)
+                    .is_ok_and(|signer| signer == former.public_key.as_bytes())
+        })
+    {
+        return switch_pair(root, scratch.path(), &from, &to);
+    }
+    fs::remove_file(root.join(SWITCH))?;
+    File::open(root)?.sync_all()?;
+    Ok(())
 }
 
 fn limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {

@@ -153,7 +153,7 @@ of every launcher to freeze it. Set `WG_UPDATE_PIN` to an exact newer stable ver
 that release. Clear the pin to resume normal discovery.
 
 Run `wg update rollback` to verify and select the previous managed release. The hold prevents the next
-command from updating it again. Set `root="$HOME/.local/share/work-graph"`. When ready, remove
+command from updating it again. If an install or update was interrupted, `previous` can name the active version, and rollback then keeps it. Set `root="$HOME/.local/share/work-graph"`. When ready, remove
 `"$root/update-hold"`. To retry before the next daily check, remove `"$root/update-check"` and run `wg config`.
 If verification reports local changes, save the edited files outside the managed root and restore the signed
 files before retrying. Keep customizations outside signed version directories.

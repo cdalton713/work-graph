@@ -41,6 +41,9 @@ function databaseCode(error: unknown): string | undefined {
   return undefined;
 }
 
+/** The message of a connect that failed: the database did not answer. */
+export const CONNECTION_FAILED = "Database connection failed";
+
 export function safeQuery(run: (text: string, params?: unknown[]) => Promise<{ rows: unknown[] }>): Query {
   return async <Row>(text: string, params?: unknown[]) => {
     try {
@@ -68,7 +71,7 @@ async function checkout(pool: Pool): Promise<PoolClient> {
     try {
       return await pool.connect();
     } catch (error) {
-      const failure = new DatabaseError("Database connection failed", error);
+      const failure = new DatabaseError(CONNECTION_FAILED, error);
       if (attempt >= 2 || failure.code === "pool_timeout") throw failure;
     }
   }

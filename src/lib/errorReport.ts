@@ -47,6 +47,12 @@ export function errorClass(error: unknown): string | undefined {
   return typeof name === "string" && /^[A-Z][A-Za-z]{0,40}$/.test(name) ? name : undefined;
 }
 
+/** The value of a reported exception: its safe text and the code of the error, or the fallback when it has neither. */
+export function reportValue(text: string | undefined, error: unknown, fallback: string): string {
+  const code = errorCode(error);
+  return [text, code && `(code ${code})`].filter(Boolean).join(" ") || fallback;
+}
+
 /** A code that the server or a library set on an error, when it has the form of a code. */
 export function errorCode(error: unknown): string | undefined {
   const code = (error as { code?: unknown } | null)?.code;

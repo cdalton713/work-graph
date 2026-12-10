@@ -30,7 +30,7 @@ import { isLinearIdentifier, planRoutes } from "./plans.ts";
 import { createStarter, creationInput, starterTeam } from "./create-project.ts";
 import { claimRoutes } from "./claims.ts";
 import type { ClaimScope } from "./db/claims.ts";
-import { DatabaseError } from "./db/sql.ts";
+import { CONNECTION_FAILED, DatabaseError } from "./db/sql.ts";
 import { shareRoutes, type ShareAccess } from "./shares.ts";
 import { memberAccessRoutes, missingAccess, type InWorkspace } from "./linearaccess.ts";
 import { isAdmin, pageStates, parseAdmins, SELF_VIEW, VIEW_AS_PATH, VIEW_STATE_HEADER, viewAs, type View } from "./admin.ts";
@@ -1945,7 +1945,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (error instanceof NeedsLinearAccess) return c.json({ error: error.message, code: "needs_linear_access" }, 403);
     if (error instanceof LinearSignInRequired) return c.json({ error: error.message, login: LOGIN_PATH }, 401);
     const unavailable = error instanceof RedisUnavailable || error instanceof RedisCommandFailed ||
-      (error instanceof DatabaseError && error.message === "Database connection failed");
+      (error instanceof DatabaseError && error.message === CONNECTION_FAILED);
     const status = (unavailable ? 503 : error instanceof LinearError ? error.status : 500) as ContentfulStatusCode;
     // The route is the pattern of the route (`/api/projects/:id/close`), never the address with its ids.
     if (status >= 500) sentry?.captureException(error, { tags: { route: c.req.routePath, method: c.req.method } });

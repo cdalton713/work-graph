@@ -1,7 +1,7 @@
 // The Node SDK loads only when the server entry point has a DSN.
 import { posix } from "node:path";
 import type { ErrorEvent, EventHint } from "@sentry/node";
-import { engineMessage, errorClass, errorCode } from "../src/lib/errorReport.ts";
+import { engineMessage, errorClass, errorCode, reportValue } from "../src/lib/errorReport.ts";
 
 const testMessage = "work-graph sentry test";
 /** Errors whose message is fixed text in this code. */
@@ -19,10 +19,8 @@ const functionName = (name?: string) => name && /^[\w$.<> ]{1,80}$/.test(name) ?
 
 /** The safe text of an exception: a fixed message of this code, a code, or an engine message without its quoted parts. */
 function safeValue(type: string, error: unknown): string {
-  const code = errorCode(error);
   const message = error instanceof Error ? error.message : undefined;
-  const text = fixedMessages.has(type) ? message : engineMessage(type, message);
-  return [text, code && `(code ${code})`].filter(Boolean).join(" ") || "Server error";
+  return reportValue(fixedMessages.has(type) ? message : engineMessage(type, message), error, "Server error");
 }
 
 const tagValue = (value: unknown) => typeof value === "string" && /^[\w/:.*-]{1,100}$/.test(value) ? value : undefined;
@@ -37,14 +35,13 @@ export function scrubEvent(event: ErrorEvent, hint: EventHint = {}): ErrorEvent 
     return {
       type: name,
       value: thrown === undefined ? "Server error" : safeValue(name, thrown),
-      stacktrace: { frames: stacktrace?.frames?.map(({ filename, function: fn, lineno, colno }) => ({
-        filename: frameName(filename),
-        ...(functionName(fn) && { function: functionName(fn) }),
-        lineno, colno,
-      })) },
+      stacktrace: { frames: stacktrace?.frames?.map(({ filename, function: fn, lineno, colno }) => {
+        const name = functionName(fn);
+        return { filename: frameName(filename), ...(name && { function: name }), lineno, colno };
+      }) },
     };
   });
-  const tags = Object.fromEntries(["route", "method", "operation"].flatMap((key) => {
+  const tags = Object.fromEntries(["route", "method"].flatMap((key) => {
     const value = tagValue(event.tags?.[key]);
     return value ? [[key, value]] : [];
   }));

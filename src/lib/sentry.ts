@@ -1,7 +1,7 @@
 import { captureMessage, captureReactException, eventFiltersIntegration, globalHandlersIntegration, init } from "@sentry/react";
 import type { ErrorInfo } from "react";
 import type { ErrorEvent, EventHint } from "@sentry/react";
-import { engineMessage, errorCode } from "./errorReport";
+import { engineMessage, reportValue } from "./errorReport";
 
 export interface BrowserSentryConfig {
   dsn: string;
@@ -26,10 +26,10 @@ export function scrubEvent(event: ErrorEvent, hint: EventHint = {}): ErrorEvent 
   const values = event.exception?.values?.map(({ type, value, stacktrace, mechanism }, index, all) => {
     const name = type && (type === "DOMException" || /^[A-Z][A-Za-z]{0,40}Error$/.test(type)) ? type : "Error";
     // The last value is the thrown error itself.
-    const code = index === all.length - 1 ? errorCode(hint.originalException) : undefined;
+    const thrown = index === all.length - 1 ? hint.originalException : undefined;
     return {
       type: name,
-      value: [engineMessage(name, value), code && `(code ${code})`].filter(Boolean).join(" ") || "Page error",
+      value: reportValue(engineMessage(name, value), thrown, "Page error"),
       ...(mechanism && { mechanism: {
         type: captureMechanisms.has(mechanism.type) ? mechanism.type : "generic",
         ...(typeof mechanism.handled === "boolean" && { handled: mechanism.handled }),

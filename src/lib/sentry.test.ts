@@ -33,7 +33,7 @@ const stubPage = (scripts = ["/assets/index-Qx4abc12.js", "/src/main.tsx"]) => {
   vi.stubGlobal("document", { getElementById: (id: string) => id === "wg-scripts" ? list : null,
     addEventListener: () => {}, removeEventListener: () => {} });
   // The browser also loaded other files from the origin: an image of a Markdown card with a private path.
-  vi.stubGlobal("performance", { getEntriesByType: () => [{ name: asset }, { name: `${origin}/files/private-plan-text.js`, initiatorType: "img" }] });
+  vi.stubGlobal("performance", { now: () => Date.now(), timeOrigin: 0, getEntriesByType: () => [{ name: asset }, { name: `${origin}/files/private-plan-text.js`, initiatorType: "img" }] });
 };
 
 describe("uncaught errors through the real SDK", () => {
@@ -292,4 +292,13 @@ it("shows the fallback and reports a child render error", async () => {
     root.unmount();
     await window.happyDOM.close();
   }
+});
+
+it("sends a bare page error, and does not throw, when an event cannot be scrubbed", async () => {
+  stubPage();
+  const { beforeSend } = await import("./sentry");
+  const event = { type: undefined, event_id: "id", exception: { get values(): never { throw new URIError("private-plan-text"); } } };
+  const sent = beforeSend(event as never, {});
+  expect(sent).toMatchObject({ event_id: "id", message: "Page error" });
+  expect(JSON.stringify(sent)).not.toContain("private");
 });

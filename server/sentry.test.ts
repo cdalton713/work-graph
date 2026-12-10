@@ -24,6 +24,31 @@ it("omits request credentials, bodies and copies in SDK context and exception te
   });
 });
 
+it("sends the event with an unreadable stack file redacted, through the real SDK, and no event of the SDK's own", async () => {
+  const sdk = await vi.importActual<typeof import("@sentry/node")>("@sentry/node");
+  const { sentryOptions } = await import("./sentry.ts");
+  const sent: string[] = [];
+  sdk.init({ ...sentryOptions({ WG_SENTRY_DSN: "https://key@sentry.test/1", WG_VERSION: "build" }),
+    transport: (options) => sdk.createTransport(options, async (request) => {
+      sent.push(typeof request.body === "string" ? request.body : new TextDecoder().decode(request.body));
+      return { statusCode: 200 };
+    }) });
+  try {
+    const error = new Error("x");
+    // A malformed `file:` address: `fileURLToPath` throws on it.
+    error.stack = `Error: x\n    at SyntheticPrivateFunction (file:/tmp/SyntheticPrivateFilename%ZZ.ts:1:1)\n    at f (${root}/server/app.ts:2:3)`;
+    sdk.captureException(error, { tags: { route: "/api/link", method: "GET" } });
+    await sdk.flush(2000);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).not.toMatch(/SyntheticPrivate|\/Users\/|\/home\//);
+    const event = JSON.parse(sent[0].split("\n")[2]);
+    expect(event.tags).toMatchObject({ route: "/api/link", method: "GET" });
+    expect(event.exception.values[0].stacktrace.frames.map((f: { filename: string }) => f.filename)).toEqual(["app.ts", "<source>"]);
+  } finally {
+    await sdk.close();
+  }
+});
+
 it("starts the SDK only with a DSN and sends the startup event once", async () => {
   const sdk = { init: vi.fn(), captureMessage: vi.fn(), captureException: vi.fn(), flush: vi.fn() };
   const load = vi.fn(() => sdk);

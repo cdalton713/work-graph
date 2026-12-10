@@ -117,7 +117,20 @@ export function notFromPage(event: ErrorEvent, hint?: EventHint): boolean {
   });
 }
 
-export const beforeSend = (event: ErrorEvent, hint?: EventHint) => notFromPage(event, hint) ? null : scrubEvent(event);
+/**
+ * Drops what is not the page's and scrubs the rest. It never throws: the SDK would then drop the event and send an
+ * event of its own past this filter. An event that cannot be scrubbed goes as a bare "Page error".
+ */
+export function beforeSend(event: ErrorEvent, hint?: EventHint): ErrorEvent | null {
+  try {
+    return notFromPage(event, hint) ? null : scrubEvent(event);
+  } catch {
+    return {
+      type: undefined, event_id: event.event_id, timestamp: event.timestamp, level: event.level,
+      platform: "javascript", environment: event.environment, release: event.release, message: "Page error",
+    };
+  }
+}
 
 /**
  * The SDK options. No default integration: Sentry's stock event filter drops some errors of the page too (Safari's

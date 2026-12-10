@@ -21,7 +21,14 @@ const sourceFiles = new Set(SOURCE_FILES.flatMap((file) => [file, file.replace(/
 const nodeFiles = new Set(["node:internal/process/task_queues", "node:internal/timers", "node:events", "node:net",
   "node:internal/streams/readable", "node:internal/stream_base_commons", "node:internal/async_hooks"]);
 
-const pathOf = (file: string) => posix.normalize((file.startsWith("file:") ? fileURLToPath(file) : file).replaceAll("\\", "/"));
+/** The absolute path of a stack file, or undefined when it cannot be read (a malformed `file:` address). */
+function pathOf(file: string): string | undefined {
+  try {
+    return posix.normalize((file.startsWith("file:") ? fileURLToPath(file) : file).replaceAll("\\", "/"));
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * The folders of this server's source, resolved at startup: the folder of this file when it runs, and the folder
@@ -30,10 +37,10 @@ const pathOf = (file: string) => posix.normalize((file.startsWith("file:") ? fil
 const sourceRoots = (() => {
   const roots = new Set<string>();
   const add = (file: string) => {
-    const root = /^(\/.*)\/server\/sentry\.[jt]s$/.exec(pathOf(file))?.[1];
+    const root = /^(\/.*)\/server\/sentry\.[jt]s$/.exec(pathOf(file) ?? "")?.[1];
     if (root) roots.add(root);
   };
-  add(fileURLToPath(import.meta.url));
+  add(import.meta.url);
   for (const line of new Error().stack?.split("\n") ?? []) {
     const file = /\(?((?:file:\/\/)?\/[^()\s]+?):\d+:\d+\)?$/.exec(line.trim())?.[1];
     if (file) add(file);
@@ -47,15 +54,27 @@ const sourceRoots = (() => {
  */
 function ownFile(filename: string): string | undefined {
   const path = pathOf(filename);
+  if (!path) return undefined;
   for (const root of sourceRoots) {
     if (path.startsWith(root + "/") && sourceFiles.has(path.slice(root.length + 1))) return posix.basename(path);
   }
   return undefined;
 }
 
-/** A stack frame with only names of this code: a function name only in a source file of this server. */
-function frame({ filename, function: fn, lineno, colno }: { filename?: string; function?: string; lineno?: number; colno?: number }) {
-  if (!filename || /[?#]/.test(filename)) return { filename: "<source>", lineno, colno };
+type Frame = { filename?: string; function?: string; lineno?: number; colno?: number };
+
+/** A stack frame with only names of this code. A frame that cannot be read is an unknown source. */
+function frame(input: Frame) {
+  try {
+    return ownFrame(input);
+  } catch {
+    return { filename: "<source>" };
+  }
+}
+
+/** A function name only in a source file of this server. */
+function ownFrame({ filename, function: fn, lineno, colno }: Frame) {
+  if (typeof filename !== "string" || !filename || /[?#]/.test(filename)) return { filename: "<source>", lineno, colno };
   if (nodeFiles.has(filename)) return { filename, lineno, colno };
   const own = filename.startsWith("node:") ? undefined : ownFile(filename);
   if (!own) return { filename: "<source>", lineno, colno };
@@ -73,8 +92,22 @@ const methods = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIO
 const tagValue = (key: string, value: unknown) => typeof value !== "string" ? undefined
   : key === "method" ? (methods.has(value) ? value : undefined) : /^[\w/:.*-]{1,100}$/.test(value) ? value : undefined;
 
-// Keep only diagnostic fields. Messages, source lines and request context can all contain plan text.
+/**
+ * Keeps only diagnostic fields. Messages, source lines and request context can all contain plan text. It never
+ * throws: the SDK would then drop the event and send an event of its own, past this filter, with local paths.
+ */
 export function scrubEvent(event: ErrorEvent, hint: EventHint = {}): ErrorEvent {
+  try {
+    return scrub(event, hint);
+  } catch {
+    return {
+      type: undefined, event_id: event.event_id, timestamp: event.timestamp, level: event.level,
+      platform: "node", environment: event.environment, release: event.release, message: "Server error",
+    };
+  }
+}
+
+function scrub(event: ErrorEvent, hint: EventHint): ErrorEvent {
   const original = hint.originalException;
   const values = event.exception?.values?.map(({ type, stacktrace }, index, all) => {
     // The last value is the thrown error itself; earlier values are its causes, which have no original here.
@@ -106,15 +139,18 @@ export function releaseVersion(env: NodeJS.ProcessEnv): string {
 
 export let sentry: typeof import("@sentry/node") | undefined;
 
+/** The options of the Node SDK. */
+export const sentryOptions = (env: NodeJS.ProcessEnv) => ({
+  dsn: env.WG_SENTRY_DSN, environment: env.WG_SENTRY_ENVIRONMENT || "production",
+  release: releaseVersion(env), sendDefaultPii: false, beforeSend: scrubEvent,
+  defaultIntegrations: false as const, skipOpenTelemetrySetup: true, registerEsmLoaderHooks: false, spotlight: false,
+  sendClientReports: false,
+});
+
 export async function startSentry(env: NodeJS.ProcessEnv) {
   if (!env.WG_SENTRY_DSN || sentry) return;
   const sdk = await import("@sentry/node");
-  sdk.init({
-    dsn: env.WG_SENTRY_DSN, environment: env.WG_SENTRY_ENVIRONMENT || "production",
-    release: releaseVersion(env), sendDefaultPii: false, beforeSend: scrubEvent,
-    defaultIntegrations: false, skipOpenTelemetrySetup: true, registerEsmLoaderHooks: false, spotlight: false,
-    sendClientReports: false,
-  });
+  sdk.init(sentryOptions(env));
   sentry = sdk;
   process.on("unhandledRejection", async (reason) => {
     try {

@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
-import { beforeSend, scrubEvent } from "./sentry";
+import { scrubEvent } from "./sentry";
 
 it("drops URL queries, credential headers, breadcrumb bodies and exception text", () => {
+  stubPage();
   const secret = "private-plan-text";
   const event = scrubEvent({
     type: undefined, event_id: "id", request: {
@@ -23,37 +24,88 @@ it("drops URL queries, credential headers, breadcrumb bodies and exception text"
   });
 });
 
-describe("uncaught errors that the page did not throw", () => {
-  const onerror = { type: "auto.browser.global_handlers.onerror", handled: false };
-  const event = (mechanism: { type: string; handled: boolean }, filename?: string, type = "Error", value = "private-plan-text") => ({
-    type: undefined, exception: { values: [{ type, value, mechanism,
-      stacktrace: { frames: filename ? [{ filename, lineno: filename.includes("/assets/") ? 4 : 0, colno: 0 }] : [] } }] },
+const origin = "https://wg.test";
+const asset = `${origin}/assets/index-Qx4abc12.js`;
+const stubPage = () => vi.stubGlobal("location", new URL(`${origin}/?project=private-plan-text`));
+
+describe("uncaught errors through the real SDK", () => {
+  /** The real SDK with the page's options; the transport keeps each event that would go to Sentry. */
+  async function sdk() {
+    stubPage();
+    const sentry = await import("@sentry/react");
+    const { sentryOptions } = await import("./sentry");
+    const sent: { exception?: { values?: { type?: string; value?: string; stacktrace?: { frames?: { filename?: string }[] } }[] } }[] = [];
+    sentry.init({ ...sentryOptions({ dsn: "https://key@sentry.test/1", environment: "test", release: "build" }),
+      transport: (options) => sentry.createTransport(options, async (request) => {
+        const body = typeof request.body === "string" ? request.body : new TextDecoder().decode(request.body);
+        sent.push(JSON.parse(body.split("\n")[2]));
+        return { statusCode: 200 };
+      }) });
+    const onerror = globalThis.onerror as OnErrorEventHandlerNonNull;
+    const raise = async (message: string, error?: Error) => {
+      onerror(message, "", 0, 0, error);
+      await sentry.flush(1000);
+    };
+    // The SDK keeps its `onerror` hook for the process; a later client gets the same hook.
+    return { sent, raise, close: () => sentry.close() };
+  }
+  const thrown = (message: string, ...files: string[]) => Object.assign(new TypeError(message), {
+    stack: [`TypeError: ${message}`, ...files.map((file, i) => `    at f${i} (${file}:4:2)`)].join("\n"),
   });
 
-  it.each([
-    ["the browser's ResizeObserver message, at line 0 of the page address", "https://example.test/?project=private"],
-    ["a browser extension", "chrome-extension://abcdef/content.js"],
-    ["an error with no frame", undefined],
-  ])("drops %s", (_name, filename) => {
-    expect(beforeSend(event(onerror, filename), {})).toBeNull();
+  it("keeps errors of the page, also ones that Sentry's stock filter drops, and unknown ones", async () => {
+    const { sent, raise, close } = await sdk();
+    try {
+      await raise("x", thrown("undefined is not an object (evaluating 'a.B')", asset));
+      await raise("x", Object.assign(new Error("private-plan-text"), { stack: undefined }));
+      await raise("Something the page did not expect");
+      expect(sent.map(({ exception }) => exception?.values?.[0].value)).toEqual([
+        "undefined is not an object (evaluating '…')", "Page error", "Page error",
+      ]);
+      expect(sent[0].exception?.values?.[0].stacktrace?.frames?.[0].filename).toBe("/assets/index-Qx4abc12.js");
+      expect(JSON.stringify(sent)).not.toContain("private-plan-text");
+    } finally {
+      await close();
+    }
   });
 
-  it("keeps an uncaught error of a page script and a rejection with no stack", () => {
-    expect(beforeSend(event(onerror, "https://example.test/assets/index-Qx4abc12.js"), {})).not.toBeNull();
-    const rejection = { type: "auto.browser.global_handlers.onunhandledrejection", handled: false };
-    const failedFetch = beforeSend(event(rejection, undefined, "TypeError", "Failed to fetch"), {});
-    expect(failedFetch?.exception?.values?.[0]).toMatchObject({ type: "TypeError", value: "Failed to fetch" });
+  it("drops the browser's noise and errors of extensions and other origins", async () => {
+    const { sent, raise, close } = await sdk();
+    try {
+      await raise("Script error.");
+      await raise("ResizeObserver loop completed with undelivered notifications.");
+      await raise("x", thrown("e is not a function", "chrome-extension://abcdef/content.js"));
+      // A script of another origin, even with a name like a build asset of the page.
+      await raise("x", thrown("e is not a function", "https://other.test/assets/index-Qx4abc12.js"));
+      expect(sent).toEqual([]);
+    } finally {
+      await close();
+    }
   });
 });
 
-it("keeps an engine message without its quoted parts, and a code", () => {
-  const secret = "private-plan-text";
+it("knows the page's own scripts by origin and path, and the dev server's modules only in development", () => {
+  stubPage();
+  return import("./sentry").then(({ pagePath }) => {
+    expect(pagePath(asset)).toBe("/assets/index-Qx4abc12.js");
+    expect(pagePath("https://other.test/assets/index-Qx4abc12.js")).toBeUndefined();
+    expect(pagePath(`${origin}/assets/private-plan.js`)).toBeUndefined();
+    expect(pagePath(`${origin}/src/main.tsx`, true)).toBe("/src/main.tsx");
+    expect(pagePath(`${origin}/src/main.tsx`, false)).toBeUndefined();
+  });
+});
+
+it("sends no code, class name or text that a script set", () => {
+  stubPage();
   const values = scrubEvent({ type: undefined, exception: { values: [
-    { type: "SyntaxError", value: `Unexpected token 'p', "${secret}" is not valid JSON` },
-    { type: "Error", value: secret },
-  ] } }, { originalException: Object.assign(new Error(secret), { code: "E_CHUNK" }) }).exception?.values;
-  expect(JSON.stringify(values)).not.toContain(secret);
-  expect(values?.map(({ value }) => value)).toEqual([`Unexpected token '…', "…" is not valid JSON`, "(code E_CHUNK)"]);
+    { type: "SyntaxError", value: `Unexpected token 'p', "private-plan-text" is not valid JSON` },
+    { type: "PrivatePlanError", value: "private-plan-text" },
+    { type: "TypeError", value: "privatePlanText is not a function" },
+  ] } }).exception?.values;
+  expect(JSON.stringify(values)).not.toMatch(/private/i);
+  expect(values?.map(({ type, value }) => [type, value])).toEqual([
+    ["SyntaxError", `Unexpected token …, "…" is not valid JSON`], ["Error", "Page error"], ["TypeError", "… is not a function"],
+  ]);
 });
 
 afterEach(() => {
@@ -100,7 +152,7 @@ it("renders the main page once while the SDK loads and if initialization fails",
   const init = vi.fn(() => { throw new Error("SDK unavailable"); });
   vi.doMock("@sentry/react", async () => {
     await pending;
-    return { init, eventFiltersIntegration: vi.fn(), globalHandlersIntegration: vi.fn() };
+    return { init, globalHandlersIntegration: vi.fn() };
   });
   await import("../main");
   try {
@@ -134,7 +186,6 @@ it.each([
   const captureReactException = vi.fn();
   const load = vi.fn(() => ({
     init, captureMessage, captureReactException, globalHandlersIntegration: () => ({ name: "GlobalHandlers" }),
-    eventFiltersIntegration: () => ({ name: "EventFilters" }),
   }));
   vi.doMock("@sentry/react", load);
   const config = { dsn: "browser", environment: "preview", release: "build", test };
@@ -145,7 +196,7 @@ it.each([
   expect(load).toHaveBeenCalledTimes(enabled ? 1 : 0);
   if (enabled) expect(init).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     dsn: "browser", environment: "preview", release: "build", sendDefaultPii: false,
-    defaultIntegrations: false, integrations: [{ name: "EventFilters" }, { name: "GlobalHandlers" }], beforeSend: expect.any(Function),
+    defaultIntegrations: false, integrations: [{ name: "GlobalHandlers" }], beforeSend: expect.any(Function),
   }));
   if (enabled && path === "/") {
     const error = new Error("render error");

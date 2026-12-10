@@ -1,6 +1,7 @@
 // Linear GraphQL access for the work-graph UI. The API key stays in this process.
 import { createHash } from "node:crypto";
 import { retryDeadline } from "../src/lib/retry-after.ts";
+import { reportCode } from "../src/lib/errorReport.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Comment, GraphData, Issue, IssuePatch, IssueRef, Label, Milestone, Person, Project, PullRequest, State, Team } from "../src/lib/types.ts";
 import { serverSite } from "./site.ts";
@@ -19,18 +20,30 @@ export const INITIATIVE_GROUP = "initiative";
 export const KIND_LABELS = new Set(["merge-point", "ship-point", "ops", "decision", "spike"]);
 
 /** An error with the HTTP status that the API answers with. */
+/** Linear's error codes (`extensions.code`) that a report sends. Any other code is `linear_other`. */
+const linearCodes = new Set(["INPUT_ERROR", "INVALID_INPUT", "BAD_USER_INPUT", "AUTHENTICATION_ERROR", "UNAUTHENTICATED",
+  "FORBIDDEN", "RATELIMITED", "INTERNAL_ERROR", "GRAPHQL_PARSE_FAILED", "GRAPHQL_VALIDATION_FAILED", "NOT_FOUND",
+  "USAGE_LIMIT_EXCEEDED"]);
+
+/** The report code of a failed Linear answer: a known Linear code, else the HTTP status. Never text from Linear. */
+function linearCode(code: unknown, status: number): string {
+  if (typeof code === "string" && code) return linearCodes.has(code) ? code : "linear_other";
+  return `HTTP_${Number.isInteger(status) ? status : 0}`;
+}
+
 export class LinearError extends Error {
   status: number;
   retryAfter?: string;
   /** Linear's message for the first error of its answer, when it answered with one. A hosted server keeps it out of `message`. */
   reason?: string;
-  /** A safe code for error reports: Linear's error code, the HTTP status, or the transport failure. Never text from Linear. */
+  /** A safe code for error reports: a known Linear error code, the HTTP status, or the transport failure. */
   code?: string;
   constructor(message: string, status = 502, code?: string) {
     super(message);
     this.status = status;
     this.code = code;
   }
+  get [reportCode]() { return this.code; }
 }
 
 export const boardRead = new AsyncLocalStorage<boolean>();
@@ -469,9 +482,8 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
       }
       const failure: Failure = rated ? "rate" : response.status >= 500 ? "server" : "final";
       const retryAfter = typeof response.headers?.get === "function" ? response.headers.get("retry-after") : null;
-      const linearCode = body?.errors?.[0]?.extensions?.code;
       const error = new LinearError(rated ? `Linear rate limit: ${detail}` : options?.manageAccess ? "Linear request failed" : `Linear: ${detail}`, rated ? 429 : 502,
-        linearCode && /^[A-Z][A-Z_]{0,39}$/.test(linearCode) ? linearCode : `HTTP_${response.status}`);
+        linearCode(body?.errors?.[0]?.extensions?.code, response.status));
       error.reason = body?.errors?.[0]?.message;
       if (rated) {
         const now = transport.now();

@@ -321,6 +321,11 @@ describe("gql retry and limit", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it("reports a code that is not one of Linear's own as linear_other", async () => {
+    answers(json({ errors: [{ message: "x", extensions: { code: "PRIVATE_PROJECT_NAME" } }] }, 400), ok());
+    await expect(gql("query{ viewer{id} }")).rejects.toMatchObject({ code: "linear_other" });
+  });
+
   it.each([
     ["a timeout", timeout],
     ["a network error", () => new TypeError("fetch failed")],

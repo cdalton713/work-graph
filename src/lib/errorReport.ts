@@ -1,60 +1,62 @@
-// Safe parts of an error for an error report (Sentry). The page and the server send no error text they cannot
-// vouch for: messages can hold plan text, names and keys.
+// Safe parts of an error for an error report (Sentry). The page and the server send no text from an error, apart
+// from fixed templates of this file: a message, a name, or a code can hold plan text, names, and keys.
 
 /** The errors that the JavaScript engine makes. */
 const engineErrors = new Set(["TypeError", "RangeError", "ReferenceError", "SyntaxError", "URIError", "EvalError"]);
 
-// An expression of code, as the engine names it in a message: `e.map`, `this.props.x`, `(intermediate value)`.
-const code = String.raw`[\w$.\[\]()]{1,80}`;
-/** Engine messages, after their quoted parts became `…`. The rest of such a message names code, not data. */
-const engineMessages = [
-  String.raw`Cannot (?:read|set) properties of (?:undefined|null) \((?:reading|setting) '…'\)`,
-  String.raw`Cannot destructure property '…' of '…' as it is (?:undefined|null)\.`,
-  String.raw`${code} is not (?:a function|a constructor|defined|iterable|an object)`,
-  String.raw`${code} is (?:undefined|null)`,
-  String.raw`can't access property …, ${code} is (?:undefined|null)`,
-  String.raw`Cannot access '…' before initialization`,
-  String.raw`Assignment to constant variable\.`,
-  String.raw`Maximum call stack size exceeded`,
-  String.raw`Invalid (?:array length|time value|Date|string length)`,
-  String.raw`Unexpected token '…', "…"(?:\.\.\.)? is not valid JSON`,
-  String.raw`Unexpected (?:end of JSON input|non-whitespace character after JSON at position \d+(?: \(line \d+ column \d+\))?)`,
-  String.raw`JSON\.parse: [a-z ]{1,60} at line \d+ column \d+ of the JSON data`,
-  String.raw`Failed to fetch|Load failed|NetworkError when attempting to fetch resource\.`,
-  String.raw`Failed to fetch dynamically imported module|Importing a module script failed\.`,
-  String.raw`The operation was aborted\.|signal is aborted without reason|The user aborted a request\.`,
-].map((pattern) => new RegExp(`^(?:${pattern})$`));
-
 /**
- * The message of an engine error, when it has a known form, with its quoted parts replaced and its address
- * removed. Any other message is undefined: a library can put data in the text of a `TypeError`, and a quoted part
- * can be data too (`JSON.parse` quotes the text it read, and a property name can be a project name).
+ * Engine messages and the fixed template that a report sends for each. A template copies no part of the message
+ * except a word from a fixed choice in the pattern (`undefined` or `null`, `a function`).
  */
+const engineMessages: [RegExp, string][] = [
+  [/^Cannot (read|set) properties of (undefined|null) \((reading|setting) '[^\n]*'\)$/, "Cannot $1 properties of $2 ($3 '…')"],
+  [/^Cannot destructure property '[^\n]*' of '[^\n]*' as it is (undefined|null)\.$/, "Cannot destructure property '…' of '…' as it is $1."],
+  [/^(undefined|null) is not an object \(evaluating '[^\n]*'\)$/, "$1 is not an object (evaluating '…')"],
+  [/^[^\n]+ is not (a function|a constructor|defined|iterable|an object)$/, "… is not $1"],
+  [/^can't access property [^\n]+, [^\n]+ is (undefined|null)$/, "can't access property …, … is $1"],
+  [/^[^\n]+ is (undefined|null)$/, "… is $1"],
+  [/^Cannot access '[^\n]*' before initialization$/, "Cannot access '…' before initialization"],
+  [/^Assignment to constant variable\.$/, "Assignment to constant variable."],
+  [/^Maximum call stack size exceeded\.?$/, "Maximum call stack size exceeded"],
+  [/^Invalid (array length|time value|Date|string length)$/, "Invalid $1"],
+  [/^Unexpected token [^\n]*, "[^\n]*"(?:\.\.\.)? is not valid JSON$/, "Unexpected token …, \"…\" is not valid JSON"],
+  [/^Unexpected end of JSON input$/, "Unexpected end of JSON input"],
+  [/^Unexpected non-whitespace character after JSON at position [^\n]*$/, "Unexpected non-whitespace character after JSON at position …"],
+  [/^JSON\.parse: [^\n]* of the JSON data$/, "JSON.parse: … of the JSON data"],
+  [/^(Failed to fetch|Load failed|NetworkError when attempting to fetch resource\.)$/, "$1"],
+  [/^Failed to fetch dynamically imported module(?:: [^\n]*)?$/, "Failed to fetch dynamically imported module"],
+  [/^Importing a module script failed\.$/, "Importing a module script failed."],
+  [/^(The operation was aborted\.|signal is aborted without reason|The user aborted a request\.)$/, "$1"],
+];
+
+/** The fixed template of an engine error's message, or undefined for any other error or message. */
 export function engineMessage(type: string | undefined, message: unknown): string | undefined {
   if (!type || !engineErrors.has(type) || typeof message !== "string") return undefined;
-  const text = message
-    .replace(/(["'`])(?:(?!\1)[^\n])*\1/g, "$1…$1")
-    .replace(/: https?:\/\/\S+$/, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  return engineMessages.some((pattern) => pattern.test(text)) ? text : undefined;
+  const found = engineMessages.find(([pattern]) => pattern.test(message));
+  return found && message.replace(found[0], found[1]);
 }
 
-/** A class name of a thrown error: safe, because the code names it. */
-export function errorClass(error: unknown): string | undefined {
-  if (!(error instanceof Error)) return undefined;
-  const name = error.name !== "Error" ? error.name : error.constructor?.name;
-  return typeof name === "string" && /^[A-Z][A-Za-z]{0,40}$/.test(name) ? name : undefined;
+/** The name of an error class, when it is one of `known`. The class, not the mutable `name`, decides. */
+export function errorClass(error: unknown, known: ReadonlySet<string>): string | undefined {
+  const name = error instanceof Error ? error.constructor?.name : undefined;
+  return name && known.has(name) ? name : undefined;
+}
+
+/**
+ * The code of an error for a report. Only an error class of this code sets it, from a fixed map, so no other
+ * object can put text into a report with it.
+ */
+export const reportCode = Symbol("reportCode");
+export type Reportable = { [reportCode]?: string };
+
+export function errorCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !(reportCode in error)) return undefined;
+  const code = (error as Reportable)[reportCode];
+  return typeof code === "string" ? code : undefined;
 }
 
 /** The value of a reported exception: its safe text and the code of the error, or the fallback when it has neither. */
 export function reportValue(text: string | undefined, error: unknown, fallback: string): string {
   const code = errorCode(error);
   return [text, code && `(code ${code})`].filter(Boolean).join(" ") || fallback;
-}
-
-/** A code that the server or a library set on an error, when it has the form of a code. */
-export function errorCode(error: unknown): string | undefined {
-  const code = (error as { code?: unknown } | null)?.code;
-  return typeof code === "string" && /^[A-Za-z0-9_]{1,40}$/.test(code) ? code : undefined;
 }

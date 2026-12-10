@@ -1,4 +1,4 @@
-import { expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { scrubEvent, startSentry } from "./sentry.ts";
 
 it("omits request credentials, bodies and copies in SDK context and exception text", () => {
@@ -70,42 +70,67 @@ it.each([
   expect(event.exception?.values?.[0].stacktrace?.frames?.[0]?.filename).toBe(expected);
 });
 
-it("keeps the class, a fixed message or code, the route and the stack of a server error", async () => {
-  const { DatabaseError } = await import("./db/sql.ts");
-  const { LinearError } = await import("./linear.ts");
-  const secret = "private-plan-text";
+describe("diagnostic fields of a server error", () => {
+  const secret = "PrivatePlanText";
   const frames = [
     { filename: "node:internal/process/task_queues", function: "process.processTicksAndRejections", lineno: 104, colno: 5 },
     { filename: "/vercel/path0/server/db/sql.ts", function: "Object.transaction", lineno: 45, colno: 24, vars: { secret } },
     { filename: "/vercel/path0/server/db/sql.ts", function: `${secret} (eval)?`, lineno: 45, colno: 65 },
+    // A dependency, or code that names a function from data: its name has the form of code, but no file of this code.
+    { filename: "/vercel/path0/node_modules/lib/index.js", function: `Object.${secret}`, lineno: 1, colno: 1 },
   ];
-  const report = (error: Error, tags: Record<string, string> = {}) => scrubEvent({
+  const report = (error: unknown, tags: Record<string, string> = {}, type = "Error") => scrubEvent({
     type: undefined, tags: { route: "/api/link", method: "GET", user: secret, ...tags },
-    exception: { values: [{ type: "Error", value: error.message, stacktrace: { frames } }] },
+    exception: { values: [{ type, value: error instanceof Error ? error.message : String(error), stacktrace: { frames } }] },
   }, { originalException: error });
 
-  const database = report(new DatabaseError("Database connection failed",
-    Object.assign(new Error(`connect ETIMEDOUT ${secret}`), { code: "ETIMEDOUT" })));
-  expect(JSON.stringify(database)).not.toContain(secret);
-  expect(database.tags).toEqual({ route: "/api/link", method: "GET", code: "ETIMEDOUT" });
-  expect(database.exception?.values?.[0]).toEqual({
-    type: "DatabaseError", value: "Database connection failed (code ETIMEDOUT)", stacktrace: { frames: [
-      { filename: "node:internal/process/task_queues", function: "process.processTicksAndRejections", lineno: 104, colno: 5 },
-      { filename: "sql.ts", function: "Object.transaction", lineno: 45, colno: 24 },
-      { filename: "sql.ts", lineno: 45, colno: 65 },
-    ] },
+  it("keeps the class, the fixed message, a mapped code, the route and the stack of this code", async () => {
+    const { DatabaseError } = await import("./db/sql.ts");
+    const database = report(new DatabaseError("Database connection failed",
+      Object.assign(new Error(`connect ETIMEDOUT ${secret}`), { code: "ETIMEDOUT" })));
+    expect(JSON.stringify(database)).not.toContain(secret);
+    expect(database.tags).toEqual({ route: "/api/link", method: "GET", code: "etimedout" });
+    expect(database.exception?.values?.[0]).toEqual({
+      type: "DatabaseError", value: "Database connection failed (code etimedout)", stacktrace: { frames: [
+        { filename: "node:internal/process/task_queues", function: "process.processTicksAndRejections", lineno: 104, colno: 5 },
+        { filename: "sql.ts", function: "Object.transaction", lineno: 45, colno: 24 },
+        { filename: "sql.ts", lineno: 45, colno: 65 },
+        { filename: "<source>", lineno: 1, colno: 1 },
+      ] },
+    });
   });
 
-  const linear = new LinearError(`Linear: ${secret} is not valid`);
-  linear.code = "INPUT_ERROR";
-  const refused = report(linear, { route: "/api/projects/:id/close", method: "POST" });
-  expect(JSON.stringify(refused)).not.toContain(secret);
-  expect(refused.exception?.values?.[0]).toMatchObject({ type: "LinearError", value: "(code INPUT_ERROR)" });
-  expect(refused.tags).toMatchObject({ route: "/api/projects/:id/close", code: "INPUT_ERROR" });
+  it("sends no private value that has the form of an allowed field", async () => {
+    const { LinearError } = await import("./linear.ts");
+    const { DatabaseError } = await import("./db/sql.ts");
+    const cases: [unknown, Record<string, string>?, string?][] = [
+      // An engine message whose free part is data.
+      [new TypeError(`${secret} is not a function`)],
+      // A code property with the form of a code.
+      [Object.assign(new Error("x"), { code: "TOKEN123abc" + secret })],
+      [Object.assign(new DatabaseError("Database query failed", new Error("x")), { message: `Database ${secret}` })],
+      // An uppercase code from Linear that is not one of Linear's codes.
+      [new LinearError(`Linear: ${secret}`, 502, undefined)],
+      // A name that a script set, and a type from the SDK.
+      [Object.assign(new Error("x"), { name: secret }), {}, secret],
+      // Route and method tags that this code did not set.
+      [new Error("x"), { route: secret + " x", method: secret }],
+      // A thrown object that is not an Error.
+      [{ code: secret, message: secret }],
+    ];
+    for (const [error, tags, type] of cases) {
+      const event = report(error, tags, type);
+      expect(JSON.stringify(event)).not.toContain(secret);
+    }
+    const linear = await import("./linear.ts");
+    expect(new linear.LinearError("Linear", 502, "INPUT_ERROR")).toMatchObject({ code: "INPUT_ERROR" });
+  });
 
-  const engine = report(new TypeError(`Cannot read properties of undefined (reading '${secret}')`));
-  expect(engine.exception?.values?.[0]).toMatchObject({ type: "TypeError", value: "Cannot read properties of undefined (reading '…')" });
-  expect(report(new Error(secret)).exception?.values?.[0].value).toBe("Server error");
+  it("keeps the fixed template of an engine message", () => {
+    const engine = report(new TypeError(`Cannot read properties of undefined (reading '${secret}')`));
+    expect(engine.exception?.values?.[0]).toMatchObject({ type: "TypeError", value: "Cannot read properties of undefined (reading '…')" });
+    expect(report(new Error(secret)).exception?.values?.[0].value).toBe("Server error");
+  });
 });
 
 it("captures server errors once and skips expected client errors", async () => {
@@ -121,8 +146,9 @@ it("captures server errors once and skips expected client errors", async () => {
     const page = createApp({ port: 4747, tailnet: null, hosted: null }, {
       dist: ".", team: "", serviceReady: ready, watchMs: 0,
     });
-    expect((await page.request("/api/config")).status).toBe(500);
-    expect(captureException).toHaveBeenCalledExactlyOnceWith(failure, { tags: { route: "/*", method: "GET" } });
+    // The startup check is a middleware: the report names the route that would answer, not the middleware (`/*`).
+    expect((await page.request("/api/projects/p1/graph")).status).toBe(500);
+    expect(captureException).toHaveBeenCalledExactlyOnceWith(failure, { tags: { route: "/api/projects/:id/graph", method: "GET" } });
     // A database that does not answer is a passing outage: the client tries again.
     const unavailable = await page.request("/api/config");
     expect(unavailable.status).toBe(503);

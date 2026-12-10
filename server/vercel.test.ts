@@ -62,7 +62,6 @@ it.each(["WG_DATA_KEY", "WG_DATA_KEY_OLD"])("reports an invalid %s without readi
 });
 
 it.each([
-  ["Database connection failed", 503, "The database did not answer."],
   ["Database schema is newer than this server", 500, "The database schema is newer than this server."],
 ])("reports %s without exposing the connection string", async (error, status, message) => {
   const open = vi.spyOn(tenantService, "openServiceTenants").mockRejectedValue(new Error(error));
@@ -308,5 +307,53 @@ it("registers usage delivery with the Vercel request context", async () => {
     if (previous) Object.defineProperty(globalThis, context, previous);
     else Reflect.deleteProperty(globalThis, context);
     vi.unstubAllGlobals();
+  }
+});
+
+// A database that does not answer at a cold start goes the way of any error of the app: its report (class, code,
+// route, stack) and a 503 with Retry-After, also on a WebSocket upgrade, where the adapter writes the answer itself.
+it("reports a database that does not answer at startup, and answers 503 with Retry-After on HTTP and on an upgrade", async () => {
+  const captureException = vi.fn();
+  vi.resetModules();
+  vi.doMock("./sentry.ts", async (original) => ({ ...await original<typeof import("./sentry.ts")>(), sentry: { captureException, flush: async () => true } }));
+  const service = await import("./tenants.ts");
+  const { DatabaseError } = await import("./db/sql.ts");
+  const offline = new DatabaseError("Database connection failed", new Error("Connection terminated due to connection timeout"));
+  const open = vi.spyOn(service, "openServiceTenants").mockRejectedValue(offline);
+  const { createVercelApp: create } = await import("./vercel.ts");
+  const { app, entry } = create({
+    ...env, DATABASE_URL: "postgres://user:secret@example.com/database",
+    WG_DATA_KEY: Buffer.alloc(32).toString("base64"), WG_LINEAR_CLIENT_ID: "linear-client",
+    WG_LINEAR_CLIENT_SECRET: "linear-client-secret",
+  });
+  const server = entry as Server;
+  try {
+    const response = await app.request("/api/projects/p1/graph", { headers });
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Retry-After")).toBe("1");
+    expect(await response.text()).not.toContain("secret");
+    expect(captureException).toHaveBeenCalledExactlyOnceWith(offline, { tags: { route: "/api/projects/:id/graph", method: "GET" } });
+    expect(offline.code).toBe("connect_timeout");
+
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const { port } = server.address() as { port: number };
+    const upgrade = await new Promise<{ status?: number; retry?: string | string[] }>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/link?role=page`, { headers: { host, origin: `https://${host}` } });
+      ws.on("unexpected-response", (_request, reply) => {
+        reply.resume();
+        resolve({ status: reply.statusCode, retry: reply.headers["retry-after"] });
+      });
+      ws.on("open", () => reject(new Error("upgraded")));
+      ws.on("error", reject);
+    });
+    expect(upgrade).toEqual({ status: 503, retry: "1" });
+    expect(captureException).toHaveBeenLastCalledWith(offline, { tags: { route: "/api/link", method: "GET" } });
+  } finally {
+    server.close();
+    if ("link" in app) app.link.stop();
+    open.mockRestore();
+    vi.doUnmock("./sentry.ts");
+    vi.resetModules();
   }
 });

@@ -4,8 +4,14 @@ import type { ErrorEvent, EventHint } from "@sentry/node";
 import { engineMessage, errorClass, errorCode, reportValue } from "../src/lib/errorReport.ts";
 
 const testMessage = "work-graph sentry test";
-/** Errors whose message is fixed text in this code. */
-const fixedMessages = new Set(["DatabaseError", "RedisUnavailable", "RedisCommandFailed", "LinkRoomFull"]);
+/** Messages that this code writes as fixed text. Any other message is dropped, or sent as an engine template. */
+const fixedMessages = new Set(["Database connection failed", "Database query failed", "Database record already exists",
+  "Redis link unavailable", "Redis command failed"]);
+/** Error classes whose names a report sends: the engine's and this code's. */
+const knownClasses = new Set(["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "URIError", "EvalError",
+  "AggregateError", "DatabaseError", "LinearError", "LinearKeyRequired", "LinearReadLimited", "LinearReconnectRequired",
+  "NeedsLinearAccess", "ViewUnavailable", "LinearAccessRefused", "LinearSignInRequired", "LinkRoomFull", "PrivateTeamFailed",
+  "RedisCommandFailed", "RedisUnavailable", "InvalidSubject"]);
 
 function frameName(filename?: string): string {
   if (!filename || /[?#]/.test(filename)) return "<source>";
@@ -14,16 +20,23 @@ function frameName(filename?: string): string {
   return /(?:^|\/)(?:server|api)\/(?:[^/]+\/)*([^/]+\.(?:ts|js))$/.exec(path)?.[1] ?? "<source>";
 }
 
-/** A function name of a frame is code; anything else in its place is dropped. */
-const functionName = (name?: string) => name && /^[\w$.<> ]{1,80}$/.test(name) ? name : undefined;
+/**
+ * A function name of a frame of this code (a file of `server/` or `api/`) or of Node itself. Names elsewhere, as
+ * in a dependency or code that names a function from data, are dropped.
+ */
+const functionName = (file: string, name?: string) =>
+  file !== "<source>" && name && /^[\w$.<> ]{1,80}$/.test(name) ? name : undefined;
 
-/** The safe text of an exception: a fixed message of this code, a code, or an engine message without its quoted parts. */
+/** The safe text of an exception: a fixed message of this code, an engine template, and its report code. */
 function safeValue(type: string, error: unknown): string {
   const message = error instanceof Error ? error.message : undefined;
-  return reportValue(fixedMessages.has(type) ? message : engineMessage(type, message), error, "Server error");
+  return reportValue(message && fixedMessages.has(message) ? message : engineMessage(type, message), error, "Server error");
 }
 
-const tagValue = (value: unknown) => typeof value === "string" && /^[\w/:.*-]{1,100}$/.test(value) ? value : undefined;
+const methods = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+/** A tag that this code set: a route pattern of the app, or a known method. */
+const tagValue = (key: string, value: unknown) => typeof value !== "string" ? undefined
+  : key === "method" ? (methods.has(value) ? value : undefined) : /^[\w/:.*-]{1,100}$/.test(value) ? value : undefined;
 
 // Keep only diagnostic fields. Messages, source lines and request context can all contain plan text.
 export function scrubEvent(event: ErrorEvent, hint: EventHint = {}): ErrorEvent {
@@ -31,18 +44,19 @@ export function scrubEvent(event: ErrorEvent, hint: EventHint = {}): ErrorEvent 
   const values = event.exception?.values?.map(({ type, stacktrace }, index, all) => {
     // The last value is the thrown error itself; earlier values are its causes, which have no original here.
     const thrown = index === all.length - 1 ? original : undefined;
-    const name = errorClass(thrown) ?? (type && /^[A-Z][A-Za-z]{0,40}$/.test(type) ? type : "Error");
+    const name = errorClass(thrown, knownClasses) ?? (type && knownClasses.has(type) ? type : "Error");
     return {
       type: name,
       value: thrown === undefined ? "Server error" : safeValue(name, thrown),
       stacktrace: { frames: stacktrace?.frames?.map(({ filename, function: fn, lineno, colno }) => {
-        const name = functionName(fn);
-        return { filename: frameName(filename), ...(name && { function: name }), lineno, colno };
+        const file = frameName(filename);
+        const name = functionName(file, fn);
+        return { filename: file, ...(name && { function: name }), lineno, colno };
       }) },
     };
   });
   const tags = Object.fromEntries(["route", "method"].flatMap((key) => {
-    const value = tagValue(event.tags?.[key]);
+    const value = tagValue(key, event.tags?.[key]);
     return value ? [[key, value]] : [];
   }));
   const code = errorCode(original);

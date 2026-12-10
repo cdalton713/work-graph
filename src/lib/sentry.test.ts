@@ -26,7 +26,12 @@ it("drops URL queries, credential headers, breadcrumb bodies and exception text"
 
 const origin = "https://wg.test";
 const asset = `${origin}/assets/index-Qx4abc12.js`;
-const stubPage = () => vi.stubGlobal("location", new URL(`${origin}/?project=private-plan-text`));
+/** The page's address, and the scripts that the browser loaded for it (resource timing). */
+const stubPage = (scripts = [asset, `${origin}/src/main.tsx`]) => {
+  vi.stubGlobal("location", new URL(`${origin}/?project=private-plan-text`));
+  vi.stubGlobal("performance", { getEntriesByType: () => scripts.map((name) => ({ name })) });
+  vi.stubGlobal("PerformanceObserver", undefined);
+};
 
 describe("uncaught errors through the real SDK", () => {
   /** The real SDK with the page's options; the transport keeps each event that would go to Sentry. */
@@ -84,14 +89,56 @@ describe("uncaught errors through the real SDK", () => {
   });
 });
 
-it("knows the page's own scripts by origin and path, and the dev server's modules only in development", () => {
+it("knows the page's own scripts by what the page loaded from its origin", () => {
   stubPage();
   return import("./sentry").then(({ pagePath }) => {
     expect(pagePath(asset)).toBe("/assets/index-Qx4abc12.js");
+    expect(pagePath("/assets/index-Qx4abc12.js")).toBe("/assets/index-Qx4abc12.js");
+    // The Vite dev entry, when the page loaded it.
+    expect(pagePath(`${origin}/src/main.tsx`)).toBe("/src/main.tsx");
     expect(pagePath("https://other.test/assets/index-Qx4abc12.js")).toBeUndefined();
-    expect(pagePath(`${origin}/assets/private-plan.js`)).toBeUndefined();
-    expect(pagePath(`${origin}/src/main.tsx`, true)).toBe("/src/main.tsx");
-    expect(pagePath(`${origin}/src/main.tsx`, false)).toBeUndefined();
+    // A name with the form of a build asset on the page's origin that the page did not load.
+    expect(pagePath(`${origin}/assets/PrivatePlanText-Qx4abc12.js`)).toBeUndefined();
+  });
+});
+
+describe("what the filter keeps", () => {
+  const onerror = { type: "auto.browser.global_handlers.onerror", handled: false };
+  const rejection = { type: "auto.browser.global_handlers.onunhandledrejection", handled: false };
+  const boundary = { type: "auto.function.react.error_boundary", handled: true };
+  const event = (mechanism: { type: string; handled: boolean }, value: string, ...files: string[]) => ({ type: undefined, exception: { values: [{
+    type: "Error", value, mechanism, stacktrace: { frames: files.map((filename) => ({ filename, lineno: 4, colno: 2 })) } }] } });
+  const foreignFile = "chrome-extension://abcdef/content.js";
+
+  it("keeps an error with a frame of the page, also with a message of the browser's noise", async () => {
+    stubPage();
+    const { beforeSend } = await import("./sentry");
+    expect(beforeSend(event(onerror, "ResizeObserver loop completed with undelivered notifications.", asset))).not.toBeNull();
+    expect(beforeSend(event(onerror, "x", foreignFile, asset))).not.toBeNull();
+  });
+
+  it("keeps each unhandled rejection and each boundary report, also with only foreign frames", async () => {
+    stubPage();
+    const { beforeSend } = await import("./sentry");
+    expect(beforeSend(event(rejection, "x", foreignFile))).not.toBeNull();
+    expect(beforeSend(event(boundary, "x", "https://other.test/a.js"))).not.toBeNull();
+    expect(beforeSend(event(rejection, "Script error."))).not.toBeNull();
+  });
+
+  it("drops an uncaught error with only foreign frames, or the browser's noise without a page frame", async () => {
+    stubPage();
+    const { beforeSend } = await import("./sentry");
+    expect(beforeSend(event(onerror, "x", foreignFile))).toBeNull();
+    expect(beforeSend(event(onerror, "Script error.", `${origin}/?project=private-plan-text`))).toBeNull();
+  });
+
+  it("names no source map file that the page did not load", async () => {
+    stubPage();
+    const { scrubEvent: scrub } = await import("./sentry");
+    const images = (file: string) => scrub({ type: undefined, debug_meta: { images: [{ type: "sourcemap",
+      debug_id: "12345678-1234-1234-1234-123456789abc", code_file: file }] } }).debug_meta?.images ?? [];
+    expect(images(asset)).toHaveLength(1);
+    expect(images(`${origin}/assets/PrivatePlanText-Qx4abc12.js`)).toEqual([]);
   });
 });
 

@@ -14,7 +14,11 @@ use tokio::{
     time::timeout,
 };
 
-const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+/// One send on an open socket.
+const SEND_TIMEOUT: Duration = Duration::from_secs(3);
+/// The whole handshake, with its tries after a 503. A server whose database wakes answers a link upgrade within its
+/// 3 s connect timeout, so the coordinator still gets the 503 and its `Retry-After` in time.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Link {
     url: url::Url,
@@ -121,7 +125,7 @@ impl Link {
     /// Upgrade and disconnect before registering a coordinator session.
     pub(crate) fn probe(&self) -> Result<()> {
         self.runtime.block_on(async {
-            timeout(OPEN_TIMEOUT, async {
+            timeout(HANDSHAKE_TIMEOUT, async {
                 let socket = self.handshake().await?;
                 socket
                     .close(reqwest_websocket::CloseCode::Normal, None)
@@ -215,7 +219,7 @@ impl Link {
         }
         let opened = self
             .runtime
-            .block_on(async { timeout(OPEN_TIMEOUT, self.open()).await })
+            .block_on(async { timeout(HANDSHAKE_TIMEOUT, self.open()).await })
             .unwrap_or_else(|_| Err("link timed out".into()));
         match opened {
             Ok(ws) => {
@@ -272,7 +276,7 @@ impl Link {
             let ws = self.socket.as_mut().ok_or("link closed")?;
             if !matches!(
                 self.runtime
-                    .block_on(async { timeout(OPEN_TIMEOUT, ws.send(msg)).await }),
+                    .block_on(async { timeout(SEND_TIMEOUT, ws.send(msg)).await }),
                 Ok(Ok(()))
             ) {
                 self.disconnected(false);

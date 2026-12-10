@@ -324,11 +324,13 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (retry && /^\d{1,3}$/.test(retry) && incoming && c.req.header("upgrade")) upgradeRetry.set(incoming, retry);
   });
   const sdk = sentry;
+  // A function that ends with its answer sends its reports in `waitUntil`. The answer never waits for Sentry: a slow
+  // Sentry would make a client (the coordinator's link handshake) miss its 503.
   if (sdk && flushSentry) app.use(async (_c, next) => {
     try {
       await next();
     } finally {
-      await sdk.flush(2000);
+      waitUntil?.(sdk.flush(2000).then(() => {}, () => {}));
     }
   });
   app.use("/join/*", async (c, next) => {

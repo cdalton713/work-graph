@@ -357,3 +357,56 @@ it("reports a database that does not answer at startup, and answers 503 with Ret
     vi.resetModules();
   }
 });
+
+// The coordinator's link handshake has 10 s (cli/src/page/link.rs). A database that does not answer at all, and a
+// Sentry that does not answer either, still give it a 503 with Retry-After in time, at its entry point: an upgrade.
+it("answers a link upgrade with 503 and Retry-After inside the coordinator's deadline when the database stalls", async () => {
+  const silent = new (await import("node:net")).Server((socket) => { socket.on("error", () => {}); });
+  silent.listen(0, "127.0.0.1");
+  await once(silent, "listening");
+  const db = (silent.address() as { port: number }).port;
+  const jobs: Promise<void>[] = [];
+  const context = Symbol.for("@vercel/request-context");
+  const global = globalThis as unknown as Record<symbol, unknown>;
+  global[context] = { get: () => ({ waitUntil: (job: Promise<void>) => jobs.push(job) }) };
+  const captureException = vi.fn();
+  vi.resetModules();
+  vi.doMock("./sentry.ts", async (original) => ({ ...await original<typeof import("./sentry.ts")>(),
+    sentry: { captureException, flush: () => new Promise<boolean>(() => {}) } }));
+  const { createVercelApp: create } = await import("./vercel.ts");
+  const { app, entry } = create({
+    ...env, DATABASE_URL: `postgres://user:secret@127.0.0.1:${db}/database`,
+    WG_DATA_KEY: Buffer.alloc(32).toString("base64"), WG_LINEAR_CLIENT_ID: "linear-client",
+    WG_LINEAR_CLIENT_SECRET: "linear-client-secret",
+  });
+  const server = entry as Server;
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const { port } = server.address() as { port: number };
+    const start = performance.now();
+    const upgrade = await new Promise<{ status?: number; retry?: string | string[] }>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/link?role=page`, { headers: { host, origin: `https://${host}` } });
+      ws.on("unexpected-response", (_request, reply) => {
+        reply.resume();
+        resolve({ status: reply.statusCode, retry: reply.headers["retry-after"] });
+      });
+      ws.on("open", () => reject(new Error("upgraded")));
+      ws.on("error", reject);
+    });
+    const elapsed = performance.now() - start;
+    expect(upgrade).toEqual({ status: 503, retry: "1" });
+    // One 3 s connect try, then the answer: well inside 10 s, with room for the coordinator's next try.
+    expect(elapsed).toBeLessThan(5_000);
+    expect(captureException).toHaveBeenCalledWith(expect.objectContaining({ code: "connect_timeout" }), expect.anything());
+    // The report waits in waitUntil; the answer did not wait for it.
+    expect(jobs.length).toBeGreaterThan(0);
+  } finally {
+    server.close();
+    silent.close();
+    if ("link" in app) app.link.stop();
+    delete global[context];
+    vi.doUnmock("./sentry.ts");
+    vi.resetModules();
+  }
+}, 15_000);

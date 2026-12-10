@@ -65,9 +65,25 @@ it.each([
   ["/build/src/index.js", "<source>"],
   ["/build/server/data.json", "<source>"],
   ["/build/server/app.js?token=private", "<source>"],
+  // A file name with the form of a server file, but not one of the server's files.
+  ["/build/server/PrivatePlanText.ts", "<source>"],
+  // A dependency's own `server/` folder, also with a name of a server file.
+  ["/build/node_modules/lib/server/PrivatePlanText.ts", "<source>"],
+  ["/build/node_modules/lib/server/app.ts", "<source>"],
 ])("removes private paths from %s", (filename, expected) => {
-  const event = scrubEvent({ type: undefined, exception: { values: [{ stacktrace: { frames: [{ filename }] } }] } });
-  expect(event.exception?.values?.[0].stacktrace?.frames?.[0]?.filename).toBe(expected);
+  const event = scrubEvent({ type: undefined, exception: { values: [{ stacktrace: { frames: [{ filename, function: "PrivatePlanText" }] } }] } });
+  const frame = event.exception?.values?.[0].stacktrace?.frames?.[0];
+  expect(frame?.filename).toBe(expected);
+  if (expected === "<source>") expect(JSON.stringify(event)).not.toContain("PrivatePlanText");
+});
+
+it("lists each source file of the server, so that a report names only these", async () => {
+  const { readdirSync } = await import("node:fs");
+  const { SOURCE_FILES } = await import("./source-files.ts");
+  const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+    entry.isDirectory() ? (entry.name === "testing" ? [] : files(`${dir}/${entry.name}`))
+      : /\.ts$/.test(entry.name) && !/\.test\.ts$/.test(entry.name) ? [`${dir}/${entry.name}`] : []);
+  expect([...SOURCE_FILES].sort()).toEqual([...files("server"), ...files("api")].sort());
 });
 
 describe("diagnostic fields of a server error", () => {
@@ -162,10 +178,13 @@ it("captures server errors once and skips expected client errors", async () => {
   }
 });
 
-it("waits for Sentry to flush before the Vercel entry returns", async () => {
-  let finish!: () => void;
-  const pending = new Promise<void>(resolve => { finish = resolve; });
+it("answers at once and sends the reports of a Vercel request in waitUntil", async () => {
+  const pending = new Promise<boolean>(() => {});
   const flush = vi.fn(() => pending);
+  const jobs: Promise<void>[] = [];
+  const context = Symbol.for("@vercel/request-context");
+  const global = globalThis as unknown as Record<symbol, unknown>;
+  global[context] = { get: () => ({ waitUntil: (job: Promise<void>) => jobs.push(job) }) };
   vi.doMock("./sentry.ts", async (original) => ({ ...await original<typeof import("./sentry.ts")>(), sentry: { flush } }));
   try {
     const { createVercelApp } = await import("./vercel.ts");
@@ -173,17 +192,13 @@ it("waits for Sentry to flush before the Vercel entry returns", async () => {
       WG_HOSTED: "localhost", WG_CONFIG_JSON: JSON.stringify({ workspaces: [{ id: "work", team: "WG" }] }),
     });
     if (!("fetch" in entry)) throw new Error("Expected the read-only fetch entry");
-    const returned = vi.fn((response: Response) => response.status);
-    const response = Promise.resolve(entry.fetch(new Request("https://localhost/api/config", {
-      headers: { host: "localhost" },
-    }))).then(returned);
-    await vi.waitFor(() => expect(flush).toHaveBeenCalledExactlyOnceWith(2000));
-    await new Promise<void>(resolve => setImmediate(resolve));
-    expect(returned).not.toHaveBeenCalled();
-    finish();
-    expect(await response).toBe(200);
+    // Sentry never answers here; the page still gets its answer.
+    const response = await entry.fetch(new Request("https://localhost/api/config", { headers: { host: "localhost" } }));
+    expect(response.status).toBe(200);
+    expect(flush).toHaveBeenCalledExactlyOnceWith(2000);
+    expect(jobs).toHaveLength(1);
   } finally {
-    finish();
+    delete global[context];
     vi.doUnmock("./sentry.ts");
     vi.resetModules();
   }
@@ -203,7 +218,7 @@ it.each([
   const upload = vi.fn(() => []);
   const init = vi.fn();
   vi.doMock("@sentry/vite-plugin", () => ({ sentryVitePlugin: upload }));
-  vi.doMock("@sentry/node", () => ({ init, flush: vi.fn() }));
+  vi.doMock("@sentry/node", () => ({ init, flush: vi.fn(async () => true) }));
   const previous = process.listeners("unhandledRejection");
   try {
     const { default: configureBuild } = await import("../vite.config.ts");

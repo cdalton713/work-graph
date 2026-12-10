@@ -21,11 +21,33 @@ const captureMechanisms = new Set([
 const knownTypes = new Set(["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "URIError", "EvalError",
   "AggregateError", "DOMException", "ChunkLoadError"]);
 
+/** The paths of the scripts that this page loaded from its own origin, from the browser's resource timing. */
+const loadedScripts = new Set<string>();
+function remember(urls: Iterable<string>) {
+  for (const url of urls) {
+    try {
+      const { origin, pathname } = new URL(url);
+      if (origin === location.origin && /\.(?:m?js|jsx|tsx?)$/.test(pathname)) loadedScripts.add(pathname);
+    } catch { /* Not an address. */ }
+  }
+}
+function readScripts() {
+  if (typeof performance !== "undefined") remember(performance.getEntriesByType?.("resource").map(({ name }) => name) ?? []);
+}
+/** Keeps the list of loaded scripts, also past the browser's buffer of resource entries. */
+export function watchScripts() {
+  readScripts();
+  if (typeof PerformanceObserver === "undefined") return;
+  try {
+    new PerformanceObserver((list) => remember(list.getEntries().map(({ name }) => name))).observe({ type: "resource", buffered: true });
+  } catch { /* An old browser: the buffer alone. */ }
+}
+
 /**
- * The path of a script of this page: a build asset of the page's own origin, or in development (Vite) a module of
- * the dev server. Any other address is undefined.
+ * The path of a script of this page: one that the page loaded from its own origin (a build asset, or a module of
+ * the Vite dev server). A name of the same form that the page did not load, or of another origin, is undefined.
  */
-export function pagePath(url: string | undefined, dev = import.meta.env.DEV): string | undefined {
+export function pagePath(url: string | undefined): string | undefined {
   if (!url) return undefined;
   let parsed: URL;
   try {
@@ -34,9 +56,8 @@ export function pagePath(url: string | undefined, dev = import.meta.env.DEV): st
     return undefined;
   }
   if (parsed.origin !== location.origin) return undefined;
-  const path = parsed.pathname;
-  if (/^\/assets\/[a-zA-Z][\w.-]*-[\w-]{8}\.js$/.test(path)) return path;
-  return dev && /^\/(?:src|node_modules|@vite|@react-refresh)\b[\w./@-]*$/.test(path) ? path : undefined;
+  if (!loadedScripts.has(parsed.pathname)) readScripts();
+  return loadedScripts.has(parsed.pathname) ? parsed.pathname : undefined;
 }
 
 // Page URLs, breadcrumbs, exception messages and source context can contain private data.
@@ -89,15 +110,18 @@ function foreign({ filename }: StackFrame): boolean {
 }
 
 /**
- * An error that is not the page's: the browser's known noise for an uncaught error, or an error whose every frame is
- * in an extension or on another origin. Anything else stays, also an error with no stack.
+ * An uncaught error (`window.onerror`) that is not the page's: the browser's known noise, or an error whose every
+ * frame is in an extension or on another origin. An error with a frame of the page stays, and so does each
+ * unhandled rejection and each report of the React error boundary.
  */
 export function notFromPage(event: ErrorEvent): boolean {
   const values = event.exception?.values ?? [];
   return values.length > 0 && values.every(({ value, mechanism, stacktrace }) => {
-    if (mechanism?.type === onerrorMechanism && typeof value === "string" && browserNoise.some((noise) => noise.test(value))) return true;
+    if (mechanism?.type !== onerrorMechanism) return false;
     const frames = stacktrace?.frames ?? [];
-    return frames.length > 0 && frames.every(foreign);
+    if (frames.some(({ filename }) => pagePath(filename))) return false;
+    return (typeof value === "string" && browserNoise.some((noise) => noise.test(value))) ||
+      (frames.length > 0 && frames.every(foreign));
   });
 }
 
@@ -115,6 +139,7 @@ export const sentryOptions = ({ dsn, environment, release }: BrowserSentryConfig
 });
 
 export function startSentry(config: BrowserSentryConfig) {
+  watchScripts();
   init(sentryOptions(config));
   const { test } = config;
   if (test === true) captureMessage(testMessage, "info");

@@ -1,6 +1,7 @@
 // The Node SDK loads only when the server entry point has a DSN.
 import { posix } from "node:path";
 import type { ErrorEvent, EventHint } from "@sentry/node";
+import { SOURCE_FILES } from "./source-files.ts";
 import { engineMessage, errorClass, errorCode, reportValue } from "../src/lib/errorReport.ts";
 
 const testMessage = "work-graph sentry test";
@@ -13,11 +14,22 @@ const knownClasses = new Set(["Error", "TypeError", "RangeError", "ReferenceErro
   "NeedsLinearAccess", "ViewUnavailable", "LinearAccessRefused", "LinearSignInRequired", "LinkRoomFull", "PrivateTeamFailed",
   "RedisCommandFailed", "RedisUnavailable", "InvalidSubject"]);
 
+/** The source files of the server, also by the name of their compiled form (`.js`). */
+const sourceFiles = new Set(SOURCE_FILES.flatMap((file) => [file, file.replace(/\.ts$/, ".js")]));
+
+/**
+ * The name of a stack file: a source file of the server (by the list of its files, not by the form of the path),
+ * or a module of Node. A file of a dependency is `<source>`, also one in a dependency's own `server/` folder.
+ */
 function frameName(filename?: string): string {
   if (!filename || /[?#]/.test(filename)) return "<source>";
   if (/^node:[a-z_/]+$/.test(filename)) return filename;
   const path = posix.normalize(filename.replaceAll("\\", "/"));
-  return /(?:^|\/)(?:server|api)\/(?:[^/]+\/)*([^/]+\.(?:ts|js))$/.exec(path)?.[1] ?? "<source>";
+  const parts = path.split("/");
+  const at = parts.lastIndexOf("server") > parts.lastIndexOf("api") ? parts.lastIndexOf("server") : parts.lastIndexOf("api");
+  if (at < 0 || parts.slice(0, at).includes("node_modules")) return "<source>";
+  const file = parts.slice(at).join("/");
+  return sourceFiles.has(file) ? posix.basename(file) : "<source>";
 }
 
 /**

@@ -5059,7 +5059,7 @@ def publish(plan_dir, plan, head, lines, wait_interval=None, *, expected=None):
 LINK_VERSION = 1  # the protocol `wg-link/1` (src/lib/link.ts of the page)
 LINK_CLOSE_CODES = {"restart": 1012, "recycle": 4001}
 LINK_RECONNECT_GRACE = 15
-LINK_OPEN_TIMEOUT = 3
+LINK_OPEN_TIMEOUT = 10  # the whole handshake, with its tries after a 503 (cli/src/page/link.rs)
 LINK_TO_COORDINATOR = ("changed", "answer", "reply", "command", "agent-reply")
 LINK_FROM_COORDINATOR = ("hello", "state", "asks", "progress", "ack", "wrote", "agents", "agent-reply-result")
 AGENT_REPLY_STATUSES = ("delivered", "refused", "unconfirmed")

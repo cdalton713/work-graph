@@ -791,9 +791,9 @@ To upload browser source maps, set all three build variables. Use `SENTRY_AUTH_T
 
 For Vercel, set the variables in the project environment. For Docker, pass `--secret id=SENTRY_AUTH_TOKEN,env=SENTRY_AUTH_TOKEN` and the build arguments `--build-arg SENTRY_ORG --build-arg SENTRY_PROJECT_BROWSER --build-arg WG_VERSION` from the build environment.
 
-Set `WG_SENTRY_TEST_EVENT=1` to send one info event, `work-graph sentry test`, when a server with error reporting enabled starts. Server reports omit request data, exception messages, and source text.
+Set `WG_SENTRY_TEST_EVENT=1` to send one info event, `work-graph sentry test`, when a server with error reporting enabled starts. Server reports omit request data, exception messages, and source text. A server report keeps the error class, the stack with function names, the route pattern and method as tags (`/api/projects/:id/close`, never the address), and a safe code: a Postgres SQLSTATE, a socket error code, a pool timeout, or Linear's error code. It keeps a message only when the code fixes its text (for example `Database connection failed`) or when it is a known engine message, with its quoted parts removed.
 
-When browser reporting is enabled, the page also sends this test event once per page load if `WG_SENTRY_TEST_EVENT=1`. Browser error reports include error types and stack locations. They omit request data, breadcrumbs, and exception text.
+When browser reporting is enabled, the page also sends this test event once per page load if `WG_SENTRY_TEST_EVENT=1`. Browser error reports include error types and stack locations. They omit request data, breadcrumbs, and exception text, apart from a known engine message with its quoted parts removed (for example `Cannot read properties of undefined (reading '…')`). The page does not report an uncaught error with no stack frame in its own scripts: such an error comes from a browser extension, another origin (`Script error.`), or the browser itself (`ResizeObserver loop completed with undelivered notifications.`).
 
 ### First start and data key changes
 

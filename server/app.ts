@@ -30,6 +30,7 @@ import { isLinearIdentifier, planRoutes } from "./plans.ts";
 import { createStarter, creationInput, starterTeam } from "./create-project.ts";
 import { claimRoutes } from "./claims.ts";
 import type { ClaimScope } from "./db/claims.ts";
+import { DatabaseError } from "./db/sql.ts";
 import { shareRoutes, type ShareAccess } from "./shares.ts";
 import { memberAccessRoutes, missingAccess, type InWorkspace } from "./linearaccess.ts";
 import { isAdmin, pageStates, parseAdmins, SELF_VIEW, VIEW_AS_PATH, VIEW_STATE_HEADER, viewAs, type View } from "./admin.ts";
@@ -1943,11 +1944,14 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (error instanceof LinkRoomFull) return c.json({ error: error.message }, 409);
     if (error instanceof NeedsLinearAccess) return c.json({ error: error.message, code: "needs_linear_access" }, 403);
     if (error instanceof LinearSignInRequired) return c.json({ error: error.message, login: LOGIN_PATH }, 401);
-    const status = ((error instanceof RedisUnavailable || error instanceof RedisCommandFailed) ? 503 : error instanceof LinearError ? error.status : 500) as ContentfulStatusCode;
-    if (status >= 500) sentry?.captureException(error);
+    const unavailable = error instanceof RedisUnavailable || error instanceof RedisCommandFailed ||
+      (error instanceof DatabaseError && error.message === "Database connection failed");
+    const status = (unavailable ? 503 : error instanceof LinearError ? error.status : 500) as ContentfulStatusCode;
+    // The route is the pattern of the route (`/api/projects/:id/close`), never the address with its ids.
+    if (status >= 500) sentry?.captureException(error, { tags: { route: c.req.routePath, method: c.req.method } });
     // An API request writes its one log line in the request log above. Another route writes the error here.
     if (status === 500 && !c.req.path.startsWith("/api/") && !c.req.path.startsWith("/join/")) console.error(error);
-    if (error instanceof RedisUnavailable || error instanceof RedisCommandFailed) c.header("Retry-After", "1");
+    if (unavailable) c.header("Retry-After", "1");
     if (error instanceof LinearReadLimited && error.endpointOnly) {
       c.header("X-RateLimit-Scope", "endpoint");
       if (error.globalRetryAfter !== undefined) c.header("X-RateLimit-Global-Retry-After", String(error.globalRetryAfter));

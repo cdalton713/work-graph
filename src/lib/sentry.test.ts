@@ -1,6 +1,6 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
-import { scrubEvent } from "./sentry";
+import { beforeSend, scrubEvent } from "./sentry";
 
 it("drops URL queries, credential headers, breadcrumb bodies and exception text", () => {
   const secret = "private-plan-text";
@@ -21,6 +21,39 @@ it("drops URL queries, credential headers, breadcrumb bodies and exception text"
   expect(event.exception?.values?.[0]).toMatchObject({
     type: "TypeError", stacktrace: { frames: [{ filename: "/assets/index-Qx4abc12.js", lineno: 4, colno: 2 }] },
   });
+});
+
+describe("uncaught errors that the page did not throw", () => {
+  const onerror = { type: "auto.browser.global_handlers.onerror", handled: false };
+  const event = (mechanism: { type: string; handled: boolean }, filename?: string, type = "Error", value = "private-plan-text") => ({
+    type: undefined, exception: { values: [{ type, value, mechanism,
+      stacktrace: { frames: filename ? [{ filename, lineno: filename.includes("/assets/") ? 4 : 0, colno: 0 }] : [] } }] },
+  });
+
+  it.each([
+    ["the browser's ResizeObserver message, at line 0 of the page address", "https://example.test/?project=private"],
+    ["a browser extension", "chrome-extension://abcdef/content.js"],
+    ["an error with no frame", undefined],
+  ])("drops %s", (_name, filename) => {
+    expect(beforeSend(event(onerror, filename), {})).toBeNull();
+  });
+
+  it("keeps an uncaught error of a page script and a rejection with no stack", () => {
+    expect(beforeSend(event(onerror, "https://example.test/assets/index-Qx4abc12.js"), {})).not.toBeNull();
+    const rejection = { type: "auto.browser.global_handlers.onunhandledrejection", handled: false };
+    const failedFetch = beforeSend(event(rejection, undefined, "TypeError", "Failed to fetch"), {});
+    expect(failedFetch?.exception?.values?.[0]).toMatchObject({ type: "TypeError", value: "Failed to fetch" });
+  });
+});
+
+it("keeps an engine message without its quoted parts, and a code", () => {
+  const secret = "private-plan-text";
+  const values = scrubEvent({ type: undefined, exception: { values: [
+    { type: "SyntaxError", value: `Unexpected token 'p', "${secret}" is not valid JSON` },
+    { type: "Error", value: secret },
+  ] } }, { originalException: Object.assign(new Error(secret), { code: "E_CHUNK" }) }).exception?.values;
+  expect(JSON.stringify(values)).not.toContain(secret);
+  expect(values?.map(({ value }) => value)).toEqual([`Unexpected token '…', "…" is not valid JSON`, "(code E_CHUNK)"]);
 });
 
 afterEach(() => {
@@ -67,7 +100,7 @@ it("renders the main page once while the SDK loads and if initialization fails",
   const init = vi.fn(() => { throw new Error("SDK unavailable"); });
   vi.doMock("@sentry/react", async () => {
     await pending;
-    return { init, globalHandlersIntegration: vi.fn() };
+    return { init, eventFiltersIntegration: vi.fn(), globalHandlersIntegration: vi.fn() };
   });
   await import("../main");
   try {
@@ -101,6 +134,7 @@ it.each([
   const captureReactException = vi.fn();
   const load = vi.fn(() => ({
     init, captureMessage, captureReactException, globalHandlersIntegration: () => ({ name: "GlobalHandlers" }),
+    eventFiltersIntegration: () => ({ name: "EventFilters" }),
   }));
   vi.doMock("@sentry/react", load);
   const config = { dsn: "browser", environment: "preview", release: "build", test };
@@ -111,7 +145,7 @@ it.each([
   expect(load).toHaveBeenCalledTimes(enabled ? 1 : 0);
   if (enabled) expect(init).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     dsn: "browser", environment: "preview", release: "build", sendDefaultPii: false,
-    defaultIntegrations: false, integrations: [{ name: "GlobalHandlers" }], beforeSend: expect.any(Function),
+    defaultIntegrations: false, integrations: [{ name: "EventFilters" }, { name: "GlobalHandlers" }], beforeSend: expect.any(Function),
   }));
   if (enabled && path === "/") {
     const error = new Error("render error");

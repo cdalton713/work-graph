@@ -70,21 +70,66 @@ it.each([
   expect(event.exception?.values?.[0].stacktrace?.frames?.[0]?.filename).toBe(expected);
 });
 
+it("keeps the class, a fixed message or code, the route and the stack of a server error", async () => {
+  const { DatabaseError } = await import("./db/sql.ts");
+  const { LinearError } = await import("./linear.ts");
+  const secret = "private-plan-text";
+  const frames = [
+    { filename: "node:internal/process/task_queues", function: "process.processTicksAndRejections", lineno: 104, colno: 5 },
+    { filename: "/vercel/path0/server/db/sql.ts", function: "Object.transaction", lineno: 45, colno: 24, vars: { secret } },
+    { filename: "/vercel/path0/server/db/sql.ts", function: `${secret} (eval)?`, lineno: 45, colno: 65 },
+  ];
+  const report = (error: Error, tags: Record<string, string> = {}) => scrubEvent({
+    type: undefined, tags: { route: "/api/link", method: "GET", user: secret, ...tags },
+    exception: { values: [{ type: "Error", value: error.message, stacktrace: { frames } }] },
+  }, { originalException: error });
+
+  const database = report(new DatabaseError("Database connection failed",
+    Object.assign(new Error(`connect ETIMEDOUT ${secret}`), { code: "ETIMEDOUT" })));
+  expect(JSON.stringify(database)).not.toContain(secret);
+  expect(database.tags).toEqual({ route: "/api/link", method: "GET", code: "ETIMEDOUT" });
+  expect(database.exception?.values?.[0]).toEqual({
+    type: "DatabaseError", value: "Database connection failed (code ETIMEDOUT)", stacktrace: { frames: [
+      { filename: "node:internal/process/task_queues", function: "process.processTicksAndRejections", lineno: 104, colno: 5 },
+      { filename: "sql.ts", function: "Object.transaction", lineno: 45, colno: 24 },
+      { filename: "sql.ts", lineno: 45, colno: 65 },
+    ] },
+  });
+
+  const linear = new LinearError(`Linear: ${secret} is not valid`);
+  linear.code = "INPUT_ERROR";
+  const refused = report(linear, { route: "/api/projects/:id/close", method: "POST" });
+  expect(JSON.stringify(refused)).not.toContain(secret);
+  expect(refused.exception?.values?.[0]).toMatchObject({ type: "LinearError", value: "(code INPUT_ERROR)" });
+  expect(refused.tags).toMatchObject({ route: "/api/projects/:id/close", code: "INPUT_ERROR" });
+
+  const engine = report(new TypeError(`Cannot read properties of undefined (reading '${secret}')`));
+  expect(engine.exception?.values?.[0]).toMatchObject({ type: "TypeError", value: "Cannot read properties of undefined (reading '…')" });
+  expect(report(new Error(secret)).exception?.values?.[0].value).toBe("Server error");
+});
+
 it("captures server errors once and skips expected client errors", async () => {
   const captureException = vi.fn();
   vi.doMock("./sentry.ts", async (original) => ({ ...await original<typeof import("./sentry.ts")>(), sentry: { captureException } }));
   try {
     const { createApp } = await import("./app.ts");
     const { LinearError } = await import("./linear.ts");
+    const { DatabaseError } = await import("./db/sql.ts");
     const failure = new Error("service failure");
-    const ready = vi.fn().mockRejectedValueOnce(failure).mockRejectedValueOnce(new LinearError("missing", 404));
+    const offline = new DatabaseError("Database connection failed", Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }));
+    const ready = vi.fn().mockRejectedValueOnce(failure).mockRejectedValueOnce(offline).mockRejectedValueOnce(new LinearError("missing", 404));
     const page = createApp({ port: 4747, tailnet: null, hosted: null }, {
       dist: ".", team: "", serviceReady: ready, watchMs: 0,
     });
     expect((await page.request("/api/config")).status).toBe(500);
-    expect(captureException).toHaveBeenCalledExactlyOnceWith(failure);
+    expect(captureException).toHaveBeenCalledExactlyOnceWith(failure, { tags: { route: "/*", method: "GET" } });
+    // A database that does not answer is a passing outage: the client tries again.
+    const unavailable = await page.request("/api/config");
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.headers.get("Retry-After")).toBe("1");
+    expect(captureException).toHaveBeenLastCalledWith(offline, expect.anything());
     expect((await page.request("/api/config")).status).toBe(404);
-    expect(captureException).toHaveBeenCalledTimes(1);
+    expect(captureException).toHaveBeenCalledTimes(2);
   } finally {
     vi.doUnmock("./sentry.ts");
     vi.resetModules();

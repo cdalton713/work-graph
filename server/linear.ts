@@ -24,6 +24,8 @@ export class LinearError extends Error {
   retryAfter?: string;
   /** Linear's message for the first error of its answer, when it answered with one. A hosted server keeps it out of `message`. */
   reason?: string;
+  /** A safe code for error reports: Linear's error code, the HTTP status, or the transport failure. Never text from Linear. */
+  code?: string;
   constructor(message: string, status = 502) {
     super(message);
     this.status = status;
@@ -252,7 +254,9 @@ export function delay(tryNumber: number, retryAfter: string | null): number | nu
 function transportFailure(error: unknown): { failure: Failure; error: LinearError; retryAfter: null } {
   const name = (error as Error).name;
   const failure: Failure = name === "TimeoutError" || name === "AbortError" ? "timeout" : "network";
-  return { failure, error: new LinearError(`Linear request failed: ${(error as Error).message}`), retryAfter: null };
+  const linearError = new LinearError(`Linear request failed: ${(error as Error).message}`);
+  linearError.code = failure;
+  return { failure, error: linearError, retryAfter: null };
 }
 
 interface GraphQLError {
@@ -468,6 +472,8 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
       const retryAfter = typeof response.headers?.get === "function" ? response.headers.get("retry-after") : null;
       const error = new LinearError(rated ? `Linear rate limit: ${detail}` : options?.manageAccess ? "Linear request failed" : `Linear: ${detail}`, rated ? 429 : 502);
       error.reason = body?.errors?.[0]?.message;
+      const linearCode = body?.errors?.[0]?.extensions?.code;
+      error.code = linearCode && /^[A-Z][A-Z_]{0,39}$/.test(linearCode) ? linearCode : `HTTP_${response.status}`;
       if (rated) {
         const now = transport.now();
         for (const [id, deadline] of readDeadlines) {

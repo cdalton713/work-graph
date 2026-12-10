@@ -310,13 +310,14 @@ describe("gql retry and limit", () => {
 
   it("stops after three tries and gives the last error", async () => {
     const fetch = answers(json(null, 502), json(null, 502), json(null, 502), ok());
-    await expect(gql("query{ viewer{id} }")).rejects.toThrow("Linear: HTTP 502");
+    await expect(gql("query{ viewer{id} }")).rejects.toMatchObject({ message: "Linear: HTTP 502", code: "HTTP_502" });
     expect(fetch).toHaveBeenCalledTimes(3);
   });
 
   it("does not try a query again after a GraphQL error that is not a rate limit", async () => {
-    const fetch = answers(json({ errors: [{ message: "Entity not found" }] }, 400), ok());
-    await expect(gql("query{ viewer{id} }")).rejects.toThrow("Linear: Entity not found");
+    const fetch = answers(json({ errors: [{ message: "Entity not found", extensions: { code: "INPUT_ERROR" } }] }, 400), ok());
+    // The code, never Linear's text, goes into an error report.
+    await expect(gql("query{ viewer{id} }")).rejects.toMatchObject({ message: "Linear: Entity not found", code: "INPUT_ERROR" });
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
@@ -325,7 +326,9 @@ describe("gql retry and limit", () => {
     ["a network error", () => new TypeError("fetch failed")],
   ])("does not send a mutation again after %s: Linear can have applied it", async (_name, failure) => {
     const fetch = answers(failure, ok());
-    await expect(gql("mutation{ issueUpdate(id:\"i\",input:{}){ success } }")).rejects.toThrow("Linear request failed");
+    await expect(gql("mutation{ issueUpdate(id:\"i\",input:{}){ success } }")).rejects.toMatchObject({
+      message: expect.stringContaining("Linear request failed"), code: expect.stringMatching(/^(?:timeout|network)$/),
+    });
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 

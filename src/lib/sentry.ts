@@ -1,6 +1,7 @@
-import { captureMessage, captureReactException, globalHandlersIntegration, init } from "@sentry/react";
+import { captureMessage, captureReactException, eventFiltersIntegration, globalHandlersIntegration, init } from "@sentry/react";
 import type { ErrorInfo } from "react";
-import type { ErrorEvent } from "@sentry/react";
+import type { ErrorEvent, EventHint } from "@sentry/react";
+import { engineMessage, errorCode } from "./errorReport";
 
 export interface BrowserSentryConfig {
   dsn: string;
@@ -21,19 +22,24 @@ function assetPath(url?: string) {
 }
 
 // Page URLs, breadcrumbs, exception messages and source context can contain private data.
-export function scrubEvent(event: ErrorEvent): ErrorEvent {
-  const values = event.exception?.values?.map(({ type, stacktrace, mechanism }) => ({
-    type: type && (type === "DOMException" || /^[A-Z][A-Za-z]{0,40}Error$/.test(type)) ? type : "Error",
-    value: "Page error",
-    ...(mechanism && { mechanism: {
-      type: captureMechanisms.has(mechanism.type) ? mechanism.type : "generic",
-      ...(typeof mechanism.handled === "boolean" && { handled: mechanism.handled }),
-    } }),
-    stacktrace: { frames: stacktrace?.frames?.map(({ filename, lineno, colno }) => ({
-      filename: assetPath(filename) ?? "<source>",
-      lineno, colno,
-    })) },
-  }));
+export function scrubEvent(event: ErrorEvent, hint: EventHint = {}): ErrorEvent {
+  const values = event.exception?.values?.map(({ type, value, stacktrace, mechanism }, index, all) => {
+    const name = type && (type === "DOMException" || /^[A-Z][A-Za-z]{0,40}Error$/.test(type)) ? type : "Error";
+    // The last value is the thrown error itself.
+    const code = index === all.length - 1 ? errorCode(hint.originalException) : undefined;
+    return {
+      type: name,
+      value: [engineMessage(name, value), code && `(code ${code})`].filter(Boolean).join(" ") || "Page error",
+      ...(mechanism && { mechanism: {
+        type: captureMechanisms.has(mechanism.type) ? mechanism.type : "generic",
+        ...(typeof mechanism.handled === "boolean" && { handled: mechanism.handled }),
+      } }),
+      stacktrace: { frames: stacktrace?.frames?.map(({ filename, lineno, colno }) => ({
+        filename: assetPath(filename) ?? "<source>",
+        lineno, colno,
+      })) },
+    };
+  });
   const images = event.debug_meta?.images?.flatMap(image => {
     const file = assetPath(image.code_file);
     if (image.type !== "sourcemap" || !file || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(image.debug_id)) return [];
@@ -47,11 +53,26 @@ export function scrubEvent(event: ErrorEvent): ErrorEvent {
   };
 }
 
+/**
+ * An uncaught error that the page did not throw. A script of the page throws with a stack in its own asset files.
+ * An error with no frame there came from a browser extension, another origin ("Script error."), or the browser
+ * itself ("ResizeObserver loop completed with undelivered notifications."): the browser then gives line 0 of the
+ * page address. Rejections stay: a failed `fetch` of the page rejects with no stack.
+ */
+export function notFromPage(event: ErrorEvent): boolean {
+  return !!event.exception?.values?.length && event.exception.values.every(({ mechanism, stacktrace }) =>
+    mechanism?.type === "auto.browser.global_handlers.onerror" &&
+    !stacktrace?.frames?.some(({ filename }) => assetPath(filename)));
+}
+
+export const beforeSend = (event: ErrorEvent, hint: EventHint) => notFromPage(event) ? null : scrubEvent(event, hint);
+
 export function startSentry({ dsn, environment, release, test }: BrowserSentryConfig) {
   init({
     dsn, environment, release, sendDefaultPii: false, sendClientReports: false,
-    defaultIntegrations: false, integrations: [globalHandlersIntegration()],
-    beforeSend: scrubEvent,
+    // The event filters drop the browser's known noise (Sentry's own list) before `beforeSend` sees it.
+    defaultIntegrations: false, integrations: [eventFiltersIntegration(), globalHandlersIntegration()],
+    beforeSend,
     transportOptions: { fetchOptions: { credentials: "omit", referrerPolicy: "no-referrer" } },
   });
   if (test === true) captureMessage(testMessage, "info");

@@ -4,7 +4,8 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
-import type { Server } from "node:http";
+import type { IncomingMessage, Server } from "node:http";
+import type { Duplex } from "node:stream";
 import { releaseVersion, sentry } from "./sentry.ts";
 import { createNodeWebSocket } from "@hono/node-ws";
 import { Hono, type Context } from "hono";
@@ -30,6 +31,7 @@ import { isLinearIdentifier, planRoutes } from "./plans.ts";
 import { createStarter, creationInput, starterTeam } from "./create-project.ts";
 import { claimRoutes } from "./claims.ts";
 import type { ClaimScope } from "./db/claims.ts";
+import { DatabaseError } from "./db/sql.ts";
 import { shareRoutes, type ShareAccess } from "./shares.ts";
 import { memberAccessRoutes, missingAccess, type InWorkspace } from "./linearaccess.ts";
 import { isAdmin, pageStates, parseAdmins, SELF_VIEW, VIEW_AS_PATH, VIEW_STATE_HEADER, viewAs, type View } from "./admin.ts";
@@ -179,6 +181,32 @@ function linkStore(stateDir: string | undefined, dist: string, workspaces: Works
 }
 
 /**
+ * The pattern of the route that answers a request (`/api/projects/:id/close`), never the address with its ids. A
+ * middleware that fails runs before the route, and Hono then names the middleware (`/*`): the first matched route
+ * of a method is the one that answers.
+ */
+function routeOf(c: Context): string {
+  return matchedRoutes(c).find((route) => route.method !== "ALL")?.path ?? c.req.routePath;
+}
+
+/**
+ * The `Retry-After` of a refused WebSocket upgrade. The adapter (`@hono/node-ws`) writes only the status and
+ * `Connection` for an answer other than 101, so the server adds the header that the app's answer had.
+ */
+const upgradeRetry = new WeakMap<IncomingMessage, string>();
+function injectRetryAfter(server: Server) {
+  server.on("upgrade", (request: IncomingMessage, socket: Duplex) => {
+    const end = socket.end.bind(socket) as (...args: unknown[]) => Duplex;
+    socket.end = ((data?: unknown, ...rest: unknown[]) => {
+      const retry = upgradeRetry.get(request);
+      const reply = typeof data === "string" && retry && /^HTTP\/1\.1 5\d\d /.test(data)
+        ? data.replace("\r\nConnection: close\r\n", `\r\nRetry-After: ${retry}\r\nConnection: close\r\n`) : data;
+      return end(reply, ...rest);
+    }) as typeof socket.end;
+  });
+}
+
+/**
  * The app for `rules`. `rules` is read on each request, so a change of `rules.tailnet` takes
  * effect at once. Only the API is guarded: the page itself holds no data.
  */
@@ -288,12 +316,21 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   const started = clock();
   const contract = contractHash(contractFile);
   const app = new Hono();
+  // A refused upgrade keeps the `Retry-After` of its answer (`injectRetryAfter`).
+  app.use(async (c, next) => {
+    await next();
+    const retry = c.res.headers.get("Retry-After");
+    const incoming = (c.env as { incoming?: IncomingMessage } | undefined)?.incoming;
+    if (retry && /^\d{1,3}$/.test(retry) && incoming && c.req.header("upgrade")) upgradeRetry.set(incoming, retry);
+  });
   const sdk = sentry;
+  // A function that ends with its answer sends its reports in `waitUntil`. The answer never waits for Sentry: a slow
+  // Sentry would make a client (the coordinator's link handshake) miss its 503.
   if (sdk && flushSentry) app.use(async (_c, next) => {
     try {
       await next();
     } finally {
-      await sdk.flush(2000);
+      waitUntil?.(sdk.flush(2000).then(() => {}, () => {}));
     }
   });
   app.use("/join/*", async (c, next) => {
@@ -1619,7 +1656,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (role === "coordinator" && requiresLinkToken && !tokenTenant) {
       return c.json({ error: "coordinator token required" }, 401);
     }
-    const restarting = () => c.json({ error: "the server restarts" }, 503);
+    const restarting = () => c.json({ error: "the server restarts" }, 503, { "Retry-After": "1" });
     if (hub.closing) return restarting();
     if (redis) { await redis.checkWrites(); await flushLogouts(); }
     const session = role === "page" ? await readSession(c) : null;
@@ -1943,11 +1980,13 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (error instanceof LinkRoomFull) return c.json({ error: error.message }, 409);
     if (error instanceof NeedsLinearAccess) return c.json({ error: error.message, code: "needs_linear_access" }, 403);
     if (error instanceof LinearSignInRequired) return c.json({ error: error.message, login: LOGIN_PATH }, 401);
-    const status = ((error instanceof RedisUnavailable || error instanceof RedisCommandFailed) ? 503 : error instanceof LinearError ? error.status : 500) as ContentfulStatusCode;
-    if (status >= 500) sentry?.captureException(error);
+    const unavailable = error instanceof RedisUnavailable || error instanceof RedisCommandFailed ||
+      (error instanceof DatabaseError && error.unavailable);
+    const status = (unavailable ? 503 : error instanceof LinearError ? error.status : 500) as ContentfulStatusCode;
+    if (status >= 500) sentry?.captureException(error, { tags: { route: routeOf(c), method: c.req.method } });
     // An API request writes its one log line in the request log above. Another route writes the error here.
     if (status === 500 && !c.req.path.startsWith("/api/") && !c.req.path.startsWith("/join/")) console.error(error);
-    if (error instanceof RedisUnavailable || error instanceof RedisCommandFailed) c.header("Retry-After", "1");
+    if (unavailable) c.header("Retry-After", "1");
     if (error instanceof LinearReadLimited && error.endpointOnly) {
       c.header("X-RateLimit-Scope", "endpoint");
       if (error.globalRetryAfter !== undefined) c.header("X-RateLimit-Global-Retry-After", String(error.globalRetryAfter));
@@ -2027,7 +2066,10 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   };
 
   return Object.assign(app, {
-    injectWebSocket: (server: Server) => injectWebSocket(server),
+    injectWebSocket: (server: Server) => {
+      injectRetryAfter(server);
+      injectWebSocket(server);
+    },
     link: {
       hub, check,
       stop: () => { stopTimers(); hub.stop(); redis?.close(); },

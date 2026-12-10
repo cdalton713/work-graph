@@ -150,7 +150,11 @@ function createVercelService(env: NodeJS.ProcessEnv) {
       serviceReady: () => directory().then(() => true, (error: unknown) => {
         const message = error instanceof Error ? error.message : "";
         if (message === NEWER_SCHEMA_ERROR) return "schema-too-new";
-        return ["WG_DATA_KEY", "WG_DATA_KEY_OLD"].find((name) => message.startsWith(name + " ")) ?? false;
+        const setting = ["WG_DATA_KEY", "WG_DATA_KEY_OLD"].find((name) => message.startsWith(name + " "));
+        if (setting) return setting;
+        // Any other failure (a database that did not answer) goes to the error answer of the app: its report, and
+        // a 503 with Retry-After when the database is only unavailable.
+        throw error;
       }),
     });
   } catch (error) {

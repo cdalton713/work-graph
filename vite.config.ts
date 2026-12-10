@@ -26,6 +26,25 @@ function compressedAssets(): Plugin {
   };
 }
 
+/**
+ * Lists the page's own scripts in `index.html` (`<script type="application/json" id="wg-scripts">`). An error report
+ * names a stack file only when it is on this list (src/lib/sentry.ts); the hashed names are known only here.
+ */
+function pageScripts(): Plugin {
+  return {
+    name: "page-scripts",
+    transformIndexHtml: {
+      order: "post",
+      handler(_html, { bundle }) {
+        const scripts = bundle
+          ? Object.values(bundle).filter((file) => file.fileName.endsWith(".js")).map((file) => `/${file.fileName}`).sort()
+          : ["/src/main.tsx"];
+        return [{ tag: "script", attrs: { type: "application/json", id: "wg-scripts" }, children: JSON.stringify(scripts), injectTo: "head" }];
+      },
+    },
+  };
+}
+
 export default defineConfig(({ command }) => {
   const { SENTRY_AUTH_TOKEN, SENTRY_ORG, SENTRY_PROJECT_BROWSER } = process.env;
   const release = releaseVersion(process.env);
@@ -37,6 +56,7 @@ export default defineConfig(({ command }) => {
     plugins: [
       react(),
       compressedAssets(),
+      pageScripts(),
       upload && sentryVitePlugin({
         authToken: SENTRY_AUTH_TOKEN,
         org: SENTRY_ORG,

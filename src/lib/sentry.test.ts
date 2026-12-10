@@ -1,8 +1,9 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { scrubEvent } from "./sentry";
 
 it("drops URL queries, credential headers, breadcrumb bodies and exception text", () => {
+  stubPage();
   const secret = "private-plan-text";
   const event = scrubEvent({
     type: undefined, event_id: "id", request: {
@@ -21,6 +22,150 @@ it("drops URL queries, credential headers, breadcrumb bodies and exception text"
   expect(event.exception?.values?.[0]).toMatchObject({
     type: "TypeError", stacktrace: { frames: [{ filename: "/assets/index-Qx4abc12.js", lineno: 4, colno: 2 }] },
   });
+});
+
+const origin = "https://wg.test";
+const asset = `${origin}/assets/index-Qx4abc12.js`;
+/** The page's address, and the build's list of its scripts in index.html. */
+const stubPage = (scripts = ["/assets/index-Qx4abc12.js", "/src/main.tsx"]) => {
+  vi.stubGlobal("location", new URL(`${origin}/?project=private-plan-text`));
+  const list = { textContent: JSON.stringify(scripts) };
+  vi.stubGlobal("document", { getElementById: (id: string) => id === "wg-scripts" ? list : null,
+    addEventListener: () => {}, removeEventListener: () => {} });
+  // The browser also loaded other files from the origin: an image of a Markdown card with a private path.
+  vi.stubGlobal("performance", { now: () => Date.now(), timeOrigin: 0, getEntriesByType: () => [{ name: asset }, { name: `${origin}/files/private-plan-text.js`, initiatorType: "img" }] });
+};
+
+describe("uncaught errors through the real SDK", () => {
+  /** The real SDK with the page's options; the transport keeps each event that would go to Sentry. */
+  async function sdk() {
+    stubPage();
+    const sentry = await import("@sentry/react");
+    const { sentryOptions } = await import("./sentry");
+    const sent: { exception?: { values?: { type?: string; value?: string; stacktrace?: { frames?: { filename?: string }[] } }[] } }[] = [];
+    sentry.init({ ...sentryOptions({ dsn: "https://key@sentry.test/1", environment: "test", release: "build" }),
+      transport: (options) => sentry.createTransport(options, async (request) => {
+        const body = typeof request.body === "string" ? request.body : new TextDecoder().decode(request.body);
+        sent.push(JSON.parse(body.split("\n")[2]));
+        return { statusCode: 200 };
+      }) });
+    const onerror = globalThis.onerror as OnErrorEventHandlerNonNull;
+    const raise = async (message: string, error?: Error) => {
+      onerror(message, "", 0, 0, error);
+      await sentry.flush(1000);
+    };
+    // The SDK keeps its `onerror` hook for the process; a later client gets the same hook.
+    return { sent, raise, close: () => sentry.close() };
+  }
+  const thrown = (message: string, ...files: string[]) => Object.assign(new TypeError(message), {
+    stack: [`TypeError: ${message}`, ...files.map((file, i) => `    at f${i} (${file}:4:2)`)].join("\n"),
+  });
+
+  it("keeps errors of the page, also ones that Sentry's stock filter drops, and unknown ones", async () => {
+    const { sent, raise, close } = await sdk();
+    try {
+      await raise("x", thrown("undefined is not an object (evaluating 'a.B')", asset));
+      await raise("x", Object.assign(new Error("private-plan-text"), { stack: undefined }));
+      await raise("Something the page did not expect");
+      // An Error of a script with the text of the browser's noise is not the browser's noise.
+      await raise("x", Object.assign(new Error("Script error."), { stack: undefined }));
+      // A frame with a private path of a file that the page loaded, but the build did not list, is unnamed.
+      await raise("x", thrown("e is not a function", `${origin}/files/private-plan-text.js`));
+      expect(sent.map(({ exception }) => exception?.values?.[0].value)).toEqual([
+        "undefined is not an object (evaluating '…')", "Page error", "Page error", "Page error", "… is not a function",
+      ]);
+      expect(sent[4].exception?.values?.[0].stacktrace?.frames?.[0].filename).toBe("<source>");
+      expect(sent[0].exception?.values?.[0].stacktrace?.frames?.[0].filename).toBe("/assets/index-Qx4abc12.js");
+      expect(JSON.stringify(sent)).not.toContain("private-plan-text");
+    } finally {
+      await close();
+    }
+  });
+
+  it("drops the browser's noise and errors of extensions and other origins", async () => {
+    const { sent, raise, close } = await sdk();
+    try {
+      await raise("Script error.");
+      await raise("ResizeObserver loop completed with undelivered notifications.");
+      await raise("x", thrown("e is not a function", "chrome-extension://abcdef/content.js"));
+      // A script of another origin, even with a name like a build asset of the page.
+      await raise("x", thrown("e is not a function", "https://other.test/assets/index-Qx4abc12.js"));
+      expect(sent).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+});
+
+it("knows the page's own scripts by the build's list and the page's origin", () => {
+  stubPage();
+  return import("./sentry").then(({ pagePath }) => {
+    expect(pagePath(asset)).toBe("/assets/index-Qx4abc12.js");
+    expect(pagePath("/assets/index-Qx4abc12.js")).toBe("/assets/index-Qx4abc12.js");
+    // The Vite dev entry, when the page loaded it.
+    expect(pagePath(`${origin}/src/main.tsx`)).toBe("/src/main.tsx");
+    expect(pagePath("https://other.test/assets/index-Qx4abc12.js")).toBeUndefined();
+    // A name with the form of a build asset on the page's origin that the build did not list.
+    expect(pagePath(`${origin}/assets/PrivatePlanText-Qx4abc12.js`)).toBeUndefined();
+    // A file that the page loaded from its origin, but not a script of the build (an image of a Markdown card).
+    expect(pagePath(`${origin}/files/private-plan-text.js`)).toBeUndefined();
+  });
+});
+
+describe("what the filter keeps", () => {
+  const onerror = { type: "auto.browser.global_handlers.onerror", handled: false };
+  const rejection = { type: "auto.browser.global_handlers.onunhandledrejection", handled: false };
+  const boundary = { type: "auto.function.react.error_boundary", handled: true };
+  const event = (mechanism: { type: string; handled: boolean }, value: string, ...files: string[]) => ({ type: undefined, exception: { values: [{
+    type: "Error", value, mechanism, stacktrace: { frames: files.map((filename) => ({ filename, lineno: 4, colno: 2 })) } }] } });
+  const foreignFile = "chrome-extension://abcdef/content.js";
+
+  it("keeps an error with a frame of the page, also with a message of the browser's noise", async () => {
+    stubPage();
+    const { beforeSend } = await import("./sentry");
+    expect(beforeSend(event(onerror, "ResizeObserver loop completed with undelivered notifications.", asset))).not.toBeNull();
+    expect(beforeSend(event(onerror, "x", foreignFile, asset))).not.toBeNull();
+  });
+
+  it("keeps each unhandled rejection and each boundary report, also with only foreign frames", async () => {
+    stubPage();
+    const { beforeSend } = await import("./sentry");
+    expect(beforeSend(event(rejection, "x", foreignFile))).not.toBeNull();
+    expect(beforeSend(event(boundary, "x", "https://other.test/a.js"))).not.toBeNull();
+    expect(beforeSend(event(rejection, "Script error."))).not.toBeNull();
+  });
+
+  it("drops an uncaught error with only foreign frames, or the browser's noise without a page frame", async () => {
+    stubPage();
+    const { beforeSend } = await import("./sentry");
+    expect(beforeSend(event(onerror, "x", foreignFile))).toBeNull();
+    // The SDK's hint of the browser's noise has no error object.
+    expect(beforeSend(event(onerror, "Script error.", `${origin}/?project=private-plan-text`), {})).toBeNull();
+    expect(beforeSend(event(onerror, "Script error.", `${origin}/?project=private-plan-text`), { originalException: new Error("Script error.") })).not.toBeNull();
+  });
+
+  it("names no source map file that the build did not list", async () => {
+    stubPage();
+    const { scrubEvent: scrub } = await import("./sentry");
+    const images = (file: string) => scrub({ type: undefined, debug_meta: { images: [{ type: "sourcemap",
+      debug_id: "12345678-1234-1234-1234-123456789abc", code_file: file }] } }).debug_meta?.images ?? [];
+    expect(images(asset)).toHaveLength(1);
+    expect(images(`${origin}/assets/PrivatePlanText-Qx4abc12.js`)).toEqual([]);
+    expect(images(`${origin}/files/private-plan-text.js`)).toEqual([]);
+  });
+});
+
+it("sends no code, class name or text that a script set", () => {
+  stubPage();
+  const values = scrubEvent({ type: undefined, exception: { values: [
+    { type: "SyntaxError", value: `Unexpected token 'p', "private-plan-text" is not valid JSON` },
+    { type: "PrivatePlanError", value: "private-plan-text" },
+    { type: "TypeError", value: "privatePlanText is not a function" },
+  ] } }).exception?.values;
+  expect(JSON.stringify(values)).not.toMatch(/private/i);
+  expect(values?.map(({ type, value }) => [type, value])).toEqual([
+    ["SyntaxError", `Unexpected token …, "…" is not valid JSON`], ["Error", "Page error"], ["TypeError", "… is not a function"],
+  ]);
 });
 
 afterEach(() => {
@@ -147,4 +292,13 @@ it("shows the fallback and reports a child render error", async () => {
     root.unmount();
     await window.happyDOM.close();
   }
+});
+
+it("sends a bare page error, and does not throw, when an event cannot be scrubbed", async () => {
+  stubPage();
+  const { beforeSend } = await import("./sentry");
+  const event = { type: undefined, event_id: "id", exception: { get values(): never { throw new URIError("private-plan-text"); } } };
+  const sent = beforeSend(event as never, {});
+  expect(sent).toMatchObject({ event_id: "id", message: "Page error" });
+  expect(JSON.stringify(sent)).not.toContain("private");
 });

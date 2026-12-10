@@ -1004,7 +1004,7 @@ fn link_retries_service_unavailability_and_an_unplanned_disconnect() {
 }
 
 #[test]
-fn stalled_upgrade_uses_three_second_budget_and_wait_tolerates_refusal() {
+fn stalled_upgrade_uses_ten_second_budget_and_wait_tolerates_refusal() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let page = format!("http://{}", listener.local_addr().unwrap());
     let settings = Settings {
@@ -1021,7 +1021,8 @@ fn stalled_upgrade_uses_three_second_budget_and_wait_tolerates_refusal() {
             .unwrap_err()
             .contains("timed out")
     );
-    assert!((Duration::from_secs(2)..Duration::from_secs(5)).contains(&start.elapsed()));
+    // The handshake budget covers a server whose database wakes, and the 503 retry after it.
+    assert!((Duration::from_secs(9)..Duration::from_secs(12)).contains(&start.elapsed()));
     drop(listener);
     let mut link =
         page::link::Link::new(&settings, &page, "test", "p", "s", json!({}), None).unwrap();

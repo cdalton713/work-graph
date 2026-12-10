@@ -1,5 +1,6 @@
 // The Node SDK loads only when the server entry point has a DSN.
 import { posix } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ErrorEvent, EventHint } from "@sentry/node";
 import { SOURCE_FILES } from "./source-files.ts";
 import { engineMessage, errorClass, errorCode, reportValue } from "../src/lib/errorReport.ts";
@@ -16,28 +17,50 @@ const knownClasses = new Set(["Error", "TypeError", "RangeError", "ReferenceErro
 
 /** The source files of the server, also by the name of their compiled form (`.js`). */
 const sourceFiles = new Set(SOURCE_FILES.flatMap((file) => [file, file.replace(/\.ts$/, ".js")]));
+/** Node's own modules that a report names, with no function name. Any other `node:` name is `<source>`. */
+const nodeFiles = new Set(["node:internal/process/task_queues", "node:internal/timers", "node:events", "node:net",
+  "node:internal/streams/readable", "node:internal/stream_base_commons", "node:internal/async_hooks"]);
+
+const pathOf = (file: string) => posix.normalize((file.startsWith("file:") ? fileURLToPath(file) : file).replaceAll("\\", "/"));
 
 /**
- * The name of a stack file: a source file of the server (by the list of its files, not by the form of the path),
- * or a module of Node. A file of a dependency is `<source>`, also one in a dependency's own `server/` folder.
+ * The folders of this server's source, resolved at startup: the folder of this file when it runs, and the folder
+ * that a stack shows for it (a build maps stack paths to its own folder, as Vercel's `/vercel/path0`).
  */
-function frameName(filename?: string): string {
-  if (!filename || /[?#]/.test(filename)) return "<source>";
-  if (/^node:[a-z_/]+$/.test(filename)) return filename;
-  const path = posix.normalize(filename.replaceAll("\\", "/"));
-  const parts = path.split("/");
-  const at = parts.lastIndexOf("server") > parts.lastIndexOf("api") ? parts.lastIndexOf("server") : parts.lastIndexOf("api");
-  if (at < 0 || parts.slice(0, at).includes("node_modules")) return "<source>";
-  const file = parts.slice(at).join("/");
-  return sourceFiles.has(file) ? posix.basename(file) : "<source>";
+const sourceRoots = (() => {
+  const roots = new Set<string>();
+  const add = (file: string) => {
+    const root = /^(\/.*)\/server\/sentry\.[jt]s$/.exec(pathOf(file))?.[1];
+    if (root) roots.add(root);
+  };
+  add(fileURLToPath(import.meta.url));
+  for (const line of new Error().stack?.split("\n") ?? []) {
+    const file = /\(?((?:file:\/\/)?\/[^()\s]+?):\d+:\d+\)?$/.exec(line.trim())?.[1];
+    if (file) add(file);
+  }
+  return [...roots];
+})();
+
+/**
+ * Is a stack file a source file of this server? Its absolute path must be in a source folder of this server, and its
+ * path in that folder on the list of the server's files. A path of the same form elsewhere is not.
+ */
+function ownFile(filename: string): string | undefined {
+  const path = pathOf(filename);
+  for (const root of sourceRoots) {
+    if (path.startsWith(root + "/") && sourceFiles.has(path.slice(root.length + 1))) return posix.basename(path);
+  }
+  return undefined;
 }
 
-/**
- * A function name of a frame of this code (a file of `server/` or `api/`) or of Node itself. Names elsewhere, as
- * in a dependency or code that names a function from data, are dropped.
- */
-const functionName = (file: string, name?: string) =>
-  file !== "<source>" && name && /^[\w$.<> ]{1,80}$/.test(name) ? name : undefined;
+/** A stack frame with only names of this code: a function name only in a source file of this server. */
+function frame({ filename, function: fn, lineno, colno }: { filename?: string; function?: string; lineno?: number; colno?: number }) {
+  if (!filename || /[?#]/.test(filename)) return { filename: "<source>", lineno, colno };
+  if (nodeFiles.has(filename)) return { filename, lineno, colno };
+  const own = filename.startsWith("node:") ? undefined : ownFile(filename);
+  if (!own) return { filename: "<source>", lineno, colno };
+  return { filename: own, ...(fn && /^[\w$.<> ]{1,80}$/.test(fn) && { function: fn }), lineno, colno };
+}
 
 /** The safe text of an exception: a fixed message of this code, an engine template, and its report code. */
 function safeValue(type: string, error: unknown): string {
@@ -60,11 +83,7 @@ export function scrubEvent(event: ErrorEvent, hint: EventHint = {}): ErrorEvent 
     return {
       type: name,
       value: thrown === undefined ? "Server error" : safeValue(name, thrown),
-      stacktrace: { frames: stacktrace?.frames?.map(({ filename, function: fn, lineno, colno }) => {
-        const file = frameName(filename);
-        const name = functionName(file, fn);
-        return { filename: file, ...(name && { function: name }), lineno, colno };
-      }) },
+      stacktrace: { frames: stacktrace?.frames?.map(frame) },
     };
   });
   const tags = Object.fromEntries(["route", "method"].flatMap((key) => {

@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import { resolve } from "node:path";
 import { scrubEvent, startSentry } from "./sentry.ts";
+
+/** The folder of this server's source, as the stack of this test shows it. */
+const root = resolve(import.meta.dirname, "..");
 
 it("omits request credentials, bodies and copies in SDK context and exception text", () => {
   const secret = "private-test-value";
@@ -11,7 +15,7 @@ it("omits request credentials, bodies and copies in SDK context and exception te
     },
     breadcrumbs: [{ message: secret }], extra: { plan: secret },
     exception: { values: [{ type: "TypeError", value: secret, stacktrace: {
-      frames: [{ filename: "/server/app.ts", lineno: 23, vars: { key: secret } }],
+      frames: [{ filename: `${root}/server/app.ts`, lineno: 23, vars: { key: secret } }],
     } }] },
   });
   expect(JSON.stringify(event)).not.toContain(secret);
@@ -59,22 +63,34 @@ it("starts the SDK only with a DSN and sends the startup event once", async () =
 });
 
 it.each([
-  ["/build/server/db/tenants.ts", "tenants.ts"],
-  ["/build/api/index.js", "index.js"],
-  ["/build/server/../private/index.js", "<source>"],
-  ["/build/src/index.js", "<source>"],
-  ["/build/server/data.json", "<source>"],
-  ["/build/server/app.js?token=private", "<source>"],
+  [`${root}/server/db/tenants.ts`, "tenants.ts"],
+  [`${root}/api/index.js`, "index.js"],
+  [`file://${root}/server/app.ts`, "app.ts"],
+  [`${root}/server/../private/index.js`, "<source>"],
+  [`${root}/src/index.js`, "<source>"],
+  [`${root}/server/data.json`, "<source>"],
+  [`${root}/server/app.js?token=private`, "<source>"],
   // A file name with the form of a server file, but not one of the server's files.
-  ["/build/server/PrivatePlanText.ts", "<source>"],
+  [`${root}/server/PrivatePlanText.ts`, "<source>"],
   // A dependency's own `server/` folder, also with a name of a server file.
-  ["/build/node_modules/lib/server/PrivatePlanText.ts", "<source>"],
-  ["/build/node_modules/lib/server/app.ts", "<source>"],
-])("removes private paths from %s", (filename, expected) => {
+  [`${root}/node_modules/lib/server/PrivatePlanText.ts`, "<source>"],
+  [`${root}/node_modules/lib/server/app.ts`, "<source>"],
+  // A path that ends like a server file, but outside the server's source folder.
+  ["/elsewhere/server/app.ts", "<source>"],
+  // A name with the form of a Node module that is not on the list of Node's modules.
+  ["node:internal/privateplantext", "<source>"],
+])("names a stack file only when it is a source file of the server: %s", (filename, expected) => {
   const event = scrubEvent({ type: undefined, exception: { values: [{ stacktrace: { frames: [{ filename, function: "PrivatePlanText" }] } }] } });
   const frame = event.exception?.values?.[0].stacktrace?.frames?.[0];
   expect(frame?.filename).toBe(expected);
-  if (expected === "<source>") expect(JSON.stringify(event)).not.toContain("PrivatePlanText");
+  if (expected === "<source>") expect(frame).not.toHaveProperty("function");
+  if (expected === "<source>") expect(JSON.stringify(event)).not.toMatch(/privateplantext/i);
+});
+
+it("names a module of Node from its list, with no function name", () => {
+  const event = scrubEvent({ type: undefined, exception: { values: [{ stacktrace: { frames: [
+    { filename: "node:internal/process/task_queues", function: "PrivatePlanText", lineno: 104 }] } }] } });
+  expect(event.exception?.values?.[0].stacktrace?.frames).toEqual([{ filename: "node:internal/process/task_queues", lineno: 104 }]);
 });
 
 it("lists each source file of the server, so that a report names only these", async () => {
@@ -90,10 +106,10 @@ describe("diagnostic fields of a server error", () => {
   const secret = "PrivatePlanText";
   const frames = [
     { filename: "node:internal/process/task_queues", function: "process.processTicksAndRejections", lineno: 104, colno: 5 },
-    { filename: "/vercel/path0/server/db/sql.ts", function: "Object.transaction", lineno: 45, colno: 24, vars: { secret } },
-    { filename: "/vercel/path0/server/db/sql.ts", function: `${secret} (eval)?`, lineno: 45, colno: 65 },
+    { filename: `${root}/server/db/sql.ts`, function: "Object.transaction", lineno: 45, colno: 24, vars: { secret } },
+    { filename: `${root}/server/db/sql.ts`, function: `${secret} (eval)?`, lineno: 45, colno: 65 },
     // A dependency, or code that names a function from data: its name has the form of code, but no file of this code.
-    { filename: "/vercel/path0/node_modules/lib/index.js", function: `Object.${secret}`, lineno: 1, colno: 1 },
+    { filename: `${root}/node_modules/lib/index.js`, function: `Object.${secret}`, lineno: 1, colno: 1 },
   ];
   const report = (error: unknown, tags: Record<string, string> = {}, type = "Error") => scrubEvent({
     type: undefined, tags: { route: "/api/link", method: "GET", user: secret, ...tags },
@@ -108,7 +124,7 @@ describe("diagnostic fields of a server error", () => {
     expect(database.tags).toEqual({ route: "/api/link", method: "GET", code: "etimedout" });
     expect(database.exception?.values?.[0]).toEqual({
       type: "DatabaseError", value: "Database connection failed (code etimedout)", stacktrace: { frames: [
-        { filename: "node:internal/process/task_queues", function: "process.processTicksAndRejections", lineno: 104, colno: 5 },
+        { filename: "node:internal/process/task_queues", lineno: 104, colno: 5 },
         { filename: "sql.ts", function: "Object.transaction", lineno: 45, colno: 24 },
         { filename: "sql.ts", lineno: 45, colno: 65 },
         { filename: "<source>", lineno: 1, colno: 1 },

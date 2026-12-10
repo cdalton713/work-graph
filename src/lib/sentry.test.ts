@@ -26,11 +26,14 @@ it("drops URL queries, credential headers, breadcrumb bodies and exception text"
 
 const origin = "https://wg.test";
 const asset = `${origin}/assets/index-Qx4abc12.js`;
-/** The page's address, and the scripts that the browser loaded for it (resource timing). */
-const stubPage = (scripts = [asset, `${origin}/src/main.tsx`]) => {
+/** The page's address, and the build's list of its scripts in index.html. */
+const stubPage = (scripts = ["/assets/index-Qx4abc12.js", "/src/main.tsx"]) => {
   vi.stubGlobal("location", new URL(`${origin}/?project=private-plan-text`));
-  vi.stubGlobal("performance", { getEntriesByType: () => scripts.map((name) => ({ name })) });
-  vi.stubGlobal("PerformanceObserver", undefined);
+  const list = { textContent: JSON.stringify(scripts) };
+  vi.stubGlobal("document", { getElementById: (id: string) => id === "wg-scripts" ? list : null,
+    addEventListener: () => {}, removeEventListener: () => {} });
+  // The browser also loaded other files from the origin: an image of a Markdown card with a private path.
+  vi.stubGlobal("performance", { getEntriesByType: () => [{ name: asset }, { name: `${origin}/files/private-plan-text.js`, initiatorType: "img" }] });
 };
 
 describe("uncaught errors through the real SDK", () => {
@@ -64,9 +67,14 @@ describe("uncaught errors through the real SDK", () => {
       await raise("x", thrown("undefined is not an object (evaluating 'a.B')", asset));
       await raise("x", Object.assign(new Error("private-plan-text"), { stack: undefined }));
       await raise("Something the page did not expect");
+      // An Error of a script with the text of the browser's noise is not the browser's noise.
+      await raise("x", Object.assign(new Error("Script error."), { stack: undefined }));
+      // A frame with a private path of a file that the page loaded, but the build did not list, is unnamed.
+      await raise("x", thrown("e is not a function", `${origin}/files/private-plan-text.js`));
       expect(sent.map(({ exception }) => exception?.values?.[0].value)).toEqual([
-        "undefined is not an object (evaluating '…')", "Page error", "Page error",
+        "undefined is not an object (evaluating '…')", "Page error", "Page error", "Page error", "… is not a function",
       ]);
+      expect(sent[4].exception?.values?.[0].stacktrace?.frames?.[0].filename).toBe("<source>");
       expect(sent[0].exception?.values?.[0].stacktrace?.frames?.[0].filename).toBe("/assets/index-Qx4abc12.js");
       expect(JSON.stringify(sent)).not.toContain("private-plan-text");
     } finally {
@@ -89,7 +97,7 @@ describe("uncaught errors through the real SDK", () => {
   });
 });
 
-it("knows the page's own scripts by what the page loaded from its origin", () => {
+it("knows the page's own scripts by the build's list and the page's origin", () => {
   stubPage();
   return import("./sentry").then(({ pagePath }) => {
     expect(pagePath(asset)).toBe("/assets/index-Qx4abc12.js");
@@ -97,8 +105,10 @@ it("knows the page's own scripts by what the page loaded from its origin", () =>
     // The Vite dev entry, when the page loaded it.
     expect(pagePath(`${origin}/src/main.tsx`)).toBe("/src/main.tsx");
     expect(pagePath("https://other.test/assets/index-Qx4abc12.js")).toBeUndefined();
-    // A name with the form of a build asset on the page's origin that the page did not load.
+    // A name with the form of a build asset on the page's origin that the build did not list.
     expect(pagePath(`${origin}/assets/PrivatePlanText-Qx4abc12.js`)).toBeUndefined();
+    // A file that the page loaded from its origin, but not a script of the build (an image of a Markdown card).
+    expect(pagePath(`${origin}/files/private-plan-text.js`)).toBeUndefined();
   });
 });
 
@@ -129,16 +139,19 @@ describe("what the filter keeps", () => {
     stubPage();
     const { beforeSend } = await import("./sentry");
     expect(beforeSend(event(onerror, "x", foreignFile))).toBeNull();
-    expect(beforeSend(event(onerror, "Script error.", `${origin}/?project=private-plan-text`))).toBeNull();
+    // The SDK's hint of the browser's noise has no error object.
+    expect(beforeSend(event(onerror, "Script error.", `${origin}/?project=private-plan-text`), {})).toBeNull();
+    expect(beforeSend(event(onerror, "Script error.", `${origin}/?project=private-plan-text`), { originalException: new Error("Script error.") })).not.toBeNull();
   });
 
-  it("names no source map file that the page did not load", async () => {
+  it("names no source map file that the build did not list", async () => {
     stubPage();
     const { scrubEvent: scrub } = await import("./sentry");
     const images = (file: string) => scrub({ type: undefined, debug_meta: { images: [{ type: "sourcemap",
       debug_id: "12345678-1234-1234-1234-123456789abc", code_file: file }] } }).debug_meta?.images ?? [];
     expect(images(asset)).toHaveLength(1);
     expect(images(`${origin}/assets/PrivatePlanText-Qx4abc12.js`)).toEqual([]);
+    expect(images(`${origin}/files/private-plan-text.js`)).toEqual([]);
   });
 });
 

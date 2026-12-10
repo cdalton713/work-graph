@@ -21,31 +21,22 @@ const captureMechanisms = new Set([
 const knownTypes = new Set(["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "URIError", "EvalError",
   "AggregateError", "DOMException", "ChunkLoadError"]);
 
-/** The paths of the scripts that this page loaded from its own origin, from the browser's resource timing. */
-const loadedScripts = new Set<string>();
-function remember(urls: Iterable<string>) {
-  for (const url of urls) {
-    try {
-      const { origin, pathname } = new URL(url);
-      if (origin === location.origin && /\.(?:m?js|jsx|tsx?)$/.test(pathname)) loadedScripts.add(pathname);
-    } catch { /* Not an address. */ }
-  }
-}
-function readScripts() {
-  if (typeof performance !== "undefined") remember(performance.getEntriesByType?.("resource").map(({ name }) => name) ?? []);
-}
-/** Keeps the list of loaded scripts, also past the browser's buffer of resource entries. */
-export function watchScripts() {
-  readScripts();
-  if (typeof PerformanceObserver === "undefined") return;
+/** The element of `index.html` that lists the page's own scripts; the build writes it (`vite.config.ts`). */
+const scriptListId = "wg-scripts";
+
+/** The paths of the page's own scripts, as the build listed them. Without the list, no script is the page's. */
+function ownScripts(): Set<string> {
   try {
-    new PerformanceObserver((list) => remember(list.getEntries().map(({ name }) => name))).observe({ type: "resource", buffered: true });
-  } catch { /* An old browser: the buffer alone. */ }
+    const list: unknown = JSON.parse(globalThis.document?.getElementById(scriptListId)?.textContent ?? "[]");
+    return new Set(Array.isArray(list) ? list.filter((path): path is string => typeof path === "string") : []);
+  } catch {
+    return new Set();
+  }
 }
 
 /**
- * The path of a script of this page: one that the page loaded from its own origin (a build asset, or a module of
- * the Vite dev server). A name of the same form that the page did not load, or of another origin, is undefined.
+ * The path of a script of this page: an address on the page's origin whose path is on the build's list of the
+ * page's scripts. Any other address, also one of the same form, is undefined.
  */
 export function pagePath(url: string | undefined): string | undefined {
   if (!url) return undefined;
@@ -55,9 +46,7 @@ export function pagePath(url: string | undefined): string | undefined {
   } catch {
     return undefined;
   }
-  if (parsed.origin !== location.origin) return undefined;
-  if (!loadedScripts.has(parsed.pathname)) readScripts();
-  return loadedScripts.has(parsed.pathname) ? parsed.pathname : undefined;
+  return parsed.origin === location.origin && ownScripts().has(parsed.pathname) ? parsed.pathname : undefined;
 }
 
 // Page URLs, breadcrumbs, exception messages and source context can contain private data.
@@ -114,18 +103,21 @@ function foreign({ filename }: StackFrame): boolean {
  * frame is in an extension or on another origin. An error with a frame of the page stays, and so does each
  * unhandled rejection and each report of the React error boundary.
  */
-export function notFromPage(event: ErrorEvent): boolean {
+export function notFromPage(event: ErrorEvent, hint?: EventHint): boolean {
   const values = event.exception?.values ?? [];
+  // The browser's noise comes with no error object (the SDK's hint has none); an Error with the same text is a
+  // script's own.
+  const native = !(hint?.originalException instanceof Error);
   return values.length > 0 && values.every(({ value, mechanism, stacktrace }) => {
     if (mechanism?.type !== onerrorMechanism) return false;
     const frames = stacktrace?.frames ?? [];
     if (frames.some(({ filename }) => pagePath(filename))) return false;
-    return (typeof value === "string" && browserNoise.some((noise) => noise.test(value))) ||
+    return (native && typeof value === "string" && browserNoise.some((noise) => noise.test(value))) ||
       (frames.length > 0 && frames.every(foreign));
   });
 }
 
-export const beforeSend = (event: ErrorEvent, _hint?: EventHint) => notFromPage(event) ? null : scrubEvent(event);
+export const beforeSend = (event: ErrorEvent, hint?: EventHint) => notFromPage(event, hint) ? null : scrubEvent(event);
 
 /**
  * The SDK options. No default integration: Sentry's stock event filter drops some errors of the page too (Safari's
@@ -139,7 +131,6 @@ export const sentryOptions = ({ dsn, environment, release }: BrowserSentryConfig
 });
 
 export function startSentry(config: BrowserSentryConfig) {
-  watchScripts();
   init(sentryOptions(config));
   const { test } = config;
   if (test === true) captureMessage(testMessage, "info");

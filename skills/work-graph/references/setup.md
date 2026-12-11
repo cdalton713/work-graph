@@ -113,7 +113,7 @@ To see the effect of a change, compare `wg usage <plan-dir>` of an effort before
 
 `wg autostart <plan-dir> --install` makes an Orca automation for the effort's `<effort>-core` worktree. Every 5 minutes it runs `wg wake <plan-dir>` as its precheck, and starts a coordinator agent (the human's default agent, in a fresh session) only when `wg wake` says `start`. Otherwise it prints `skip: <reason>`, which Orca keeps in the automation's run history. `wg autostart <plan-dir>` prints the state; `--uninstall` removes the automation. The human installs it; a coordinator does not install it on its own.
 
-The coordinator is the Orca session that runs `wg next` in the plan worktree: each `wg next` records it (`coordinator_session` and `coordinator_seen` of `@effort`). Another session takes over the record only when Orca no longer lists the recorded one, and `wg wake` releases the record when it starts a replacement. Reviewers and other workers that run in the same worktree are not the coordinator, and never block a start.
+The coordinator is the Orca session that runs `wg next` in the plan worktree: each `wg next` records it (`coordinator_session` and `coordinator_seen` of `@effort`). A session whose Orca dispatch is in a run row (`dispatch`, `review_dispatch`, `merge_review_dispatch`) is a worker or a reviewer: it never takes the record and never blocks a start. Another session takes over the record only when Orca no longer lists the recorded one, and `wg wake` releases the record when it starts a replacement.
 
 `wg wake` checks, in this order:
 

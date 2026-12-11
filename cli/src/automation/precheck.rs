@@ -73,10 +73,12 @@ pub fn record_coordinator(dir: &Path, now: DateTime<Utc>) -> Result<()> {
         if seconds(&row["coordinator_seen"]).is_some_and(|t| now.timestamp() as f64 - t < 60.) {
             return Ok(());
         }
-    } else if row["coordinator_session"].is_string() && coordinator(&km, &agents(false)?).is_some()
+    } else if (row["coordinator_session"].is_string()
+        && coordinator(&km, &agents(false)?).is_some())
+        || effort_worker(&km, &session)
     {
-        // The recorded coordinator is still open in Orca; `wg wake` releases the record when it
-        // replaces it.
+        // The recorded coordinator is still open in Orca (`wg wake` releases the record when it
+        // replaces it), or this session is a worker or a reviewer of the effort.
         return Ok(());
     }
     save_fields(
@@ -89,6 +91,34 @@ pub fn record_coordinator(dir: &Path, now: DateTime<Utc>) -> Result<()> {
             ),
         ],
     )
+}
+
+/// Whether `session` runs a dispatch of the effort's run rows (a worker, a reviewer, or a thorough
+/// reviewer), by the dispatch's agent in Orca. When Orca cannot say, it counts as a worker.
+fn effort_worker(km: &Value, session: &str) -> bool {
+    let mut dispatches = km["run"]["nodes"]
+        .as_object()
+        .into_iter()
+        .flat_map(|rows| rows.values())
+        .flat_map(|r| {
+            ["dispatch", "review_dispatch", "merge_review_dispatch"]
+                .into_iter()
+                .filter_map(|f| r[f].as_str())
+        })
+        .collect::<Vec<_>>();
+    dispatches.sort_unstable();
+    dispatches.dedup();
+    dispatches.into_iter().any(|id| {
+        orca(&["orchestration", "worker-show", "--dispatch", id, "--full"]).map_or_else(
+            |e| !e.to_string().contains("dispatch_not_found"),
+            |w| {
+                let d = &w["dispatch"];
+                d["processIncarnation"] == format!("structured:{session}").as_str()
+                    || text(&d["assigneePaneKey"])
+                        .starts_with(&format!("structured-agent-session-{session}:"))
+            },
+        )
+    })
 }
 
 /// The recorded coordinator of a plan, if Orca lists its session.
@@ -222,27 +252,6 @@ pub fn wake(
         }
         Decision::Start(reason) => reason,
     };
-    // The read takes time: a coordinator that ran wg next or began to work meanwhile is not
-    // started again.
-    let fresh = crate::state::load_keymap(dir)?;
-    if fresh["run"]["effort"]["coordinator_session"] != row["coordinator_session"]
-        || seconds(&fresh["run"]["effort"]["coordinator_seen"]) != seen
-    {
-        return Ok(Decision::Skip(
-            "a coordinator ran wg next during this check".into(),
-        ));
-    }
-    if let Some(agent) = agents(false)
-        .ok()
-        .and_then(|alive| coordinator(&fresh, &alive).cloned())
-        .filter(|a| a["state"] != "done")
-    {
-        return Ok(Decision::Skip(format!(
-            "the coordinator {} is {} now",
-            text(&agent["orcaSessionId"]),
-            text(&agent["state"])
-        )));
-    }
     let reason = match (current, nudged_at) {
         (None, _) => reason,
         (Some(agent), Some(at)) => format!(
@@ -277,16 +286,42 @@ pub fn wake(
             }
         }
     };
+    // The read takes time: a coordinator that ran wg next or began to work meanwhile is not
+    // started again.
+    let fresh = crate::state::load_keymap(dir)?;
+    if fresh["run"]["effort"]["coordinator_session"] != row["coordinator_session"]
+        || seconds(&fresh["run"]["effort"]["coordinator_seen"]) != seen
+    {
+        return Ok(Decision::Skip(
+            "a coordinator ran wg next during this check".into(),
+        ));
+    }
+    let alive_now = match agents(false) {
+        Ok(alive) => alive,
+        Err(e) => return Ok(unavailable(e)),
+    };
+    if let Some(agent) = coordinator(&fresh, &alive_now).filter(|a| a["state"] != "done") {
+        return Ok(Decision::Skip(format!(
+            "the coordinator {} is {} now",
+            text(&agent["orcaSessionId"]),
+            text(&agent["state"])
+        )));
+    }
     let decision = start(&here_text, km, &alive, now, &path, &state, reason)?;
     if current.is_some() && matches!(decision, Decision::Start(_)) {
-        // The fresh coordinator records itself at its first wg next.
-        save_fields(
-            dir,
-            &[
-                ("coordinator_session", Value::Null),
-                ("coordinator_seen", Value::Null),
-            ],
-        )?;
+        // The fresh coordinator records itself at its first wg next. Release only the record
+        // that this check read.
+        let lock = crate::state::PlanLock::acquire(dir, None)?;
+        let mut km = crate::state::load_keymap(dir)?;
+        let effort = &mut km["run"]["effort"];
+        if effort["coordinator_session"] == row["coordinator_session"]
+            && seconds(&effort["coordinator_seen"]) == seen
+            && let Some(fields) = effort.as_object_mut()
+        {
+            fields.remove("coordinator_session");
+            fields.remove("coordinator_seen");
+            lock.save_keymap(&km)?;
+        }
     }
     Ok(decision)
 }

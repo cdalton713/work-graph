@@ -713,13 +713,15 @@ impl scheduled::TickServices for Tick<'_> {
             } else {
                 Actions::read(&e, &snap, gates, ReadMode::Tick)?
             };
+            // Publish reads the keymap first: the alarm's own record must not change it before.
+            let published = publish::publish(&e, &a, None, true);
             if notify
                 && !complete
                 && let Err(err) = notices::stall(&e, &a.lines, Utc::now())
             {
                 eprintln!("warn stall: {err}");
             }
-            if let Some(skip) = publish::publish(&e, &a, None, true)? {
+            if let Some(skip) = published? {
                 format!("skipped: {skip}")
             } else {
                 let mut record = state.get(&key).cloned().unwrap_or(json!({}));

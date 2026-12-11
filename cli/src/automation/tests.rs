@@ -474,6 +474,7 @@ printf '%s\n' "$*" >> "$HOME/calls"
 case "$1 $2" in
   'agent list') cat "$HOME/agents.json";;
   'terminal list') printf '{"ok":true,"result":{"terminals":[{"handle":"term_coord","worktreeId":"%s","tabId":"t","leafId":"l"}]}}\n' "$(cat "$HOME/tree")";;
+  'orchestration worker-show') printf '{"ok":true,"result":{"dispatch":{"processIncarnation":"structured:reviewer"}}}\n';;
   'orchestration send') if [ -f "$HOME/send-fails" ]; then echo 'error: session_caller_unknown' >&2; exit 1; fi; printf '{"ok":true,"result":{"message":{"id":"m"}}}\n';;
   *) exit 1;;
 esac
@@ -635,6 +636,21 @@ esac
                 .into()
         )
     );
+    // Registration: the reviewer of a run row does not become the coordinator; another session
+    // in the plan worktree does.
+    let dir = core("fifth-core");
+    let rows = json!({"project":{"id":"project"},"nodes":{"a":{"id":"issue"}},
+        "run":{"nodes":{"a":{"review_dispatch":"ctx_rev"}},"effort":{}}});
+    fs::write(dir.join("keymap.json"), rows.to_string()).unwrap();
+    env::set_current_dir(&dir).unwrap();
+    let register = |session: &str| {
+        // SAFETY: this child test process runs one test on one thread.
+        unsafe { env::set_var("ORCA_AGENT_SESSION_ID", session) };
+        precheck::record_coordinator(&dir, chrono::Utc::now()).unwrap();
+        crate::state::load_keymap(&dir).unwrap()["run"]["effort"]["coordinator_session"].clone()
+    };
+    assert_eq!(register("reviewer"), Value::Null);
+    assert_eq!(register("coordinator"), "coordinator");
     // Nothing to do: no nudge, no start.
     assert_eq!(
         precheck::wake(

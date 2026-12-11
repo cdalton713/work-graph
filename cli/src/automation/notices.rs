@@ -687,16 +687,19 @@ pub(super) fn stall(e: &Effort, lines: &[(String, String)], now: DateTime<Utc>) 
         .flatten()
         .filter(|c| c["type"] != "page")
         .peekable();
-    let mut sent = channels.peek().is_none() || broadcast(e, channels, &title, &summary, &key);
-    // A page channel gets a notice on the issue of the first `do` line.
-    let first = lines
+    let some = channels.peek().is_some()
+        || settings["notify"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|c| c["type"] == "page"));
+    let mut sent = channels.peek().is_some() && broadcast(e, channels, &title, &summary, &key);
+    // A page channel gets a notice on the first issue that a `do` line names.
+    let issue = lines
         .iter()
-        .find(|(l, _)| l == "do")
-        .map(|(_, t)| t.as_str());
-    let issue = first
-        .and_then(|t| t.split_whitespace().nth(2))
-        .map(|s| s.trim_end_matches(':').to_owned())
-        .filter(|s| IDENTIFIER.is_match(s));
+        .filter(|(l, _)| l == "do")
+        .flat_map(|(_, t)| t.split_whitespace())
+        .map(|w| w.trim_end_matches([':', ',']))
+        .find(|w| IDENTIFIER.is_match(w))
+        .map(str::to_owned);
     if let Some(issue) = issue {
         let entries = Entries::from([(key.clone(), (summary.clone(), issue, "wait"))]);
         for c in settings["notify"]
@@ -712,7 +715,9 @@ pub(super) fn stall(e: &Effort, lines: &[(String, String)], now: DateTime<Utc>) 
             }
         }
     }
-    if !sent {
+    // No channel took it: a later run tries again. With no channel at all, the warning line above
+    // is the one report.
+    if some && !sent {
         save_fields(e.dir, &[("stall_alarm", Value::Null)])?;
     }
     Ok(())

@@ -1202,6 +1202,12 @@ fn start(
         } else if requested != "first" && attempt != requested {
             continue;
         }
+        if job["start_host"]
+            .as_str()
+            .is_some_and(|name| name != host.name())
+        {
+            return Err("resume the reviewer start on its original host".into());
+        }
         let path = spec_path(&dir, kind, part, round, text(&job["attempt"]));
         if job["spec"] != hash(read_file(&path)?) {
             return Err("review spec changed".into());
@@ -1212,6 +1218,7 @@ fn start(
             &path,
             &title,
             StartKind::Review {
+                kind: kind.name(),
                 prefix,
                 part: part.name(),
             },

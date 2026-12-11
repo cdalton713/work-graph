@@ -463,6 +463,16 @@ impl Host for Herdr {
         Error::outcome(startup::start(request))
     }
 
+    fn installed_agents(&self) -> Outcome<Vec<String>> {
+        Outcome::Done(
+            super::AGENT_KINDS
+                .into_iter()
+                .filter(|agent| machine::executable(agent).is_some())
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
     fn mail_binding(&self, row: &Value, name: &str) -> std::result::Result<Value, String> {
         let path = Path::new(row["path"].as_str().ok_or("no worktree path")?);
         workspace_binding(path, name, &session())
@@ -541,6 +551,13 @@ impl Host for Herdr {
     ) -> String {
         use crate::jobs::launch::quote;
         match command {
+            super::WorkerCommand::Start(super::StartRequest {
+                kind: super::StartKind::Review { kind, .. },
+                ..
+            }) => format!(
+                "wg plan-review {} start {kind} --run\n",
+                quote(&dir.to_string_lossy())
+            ),
             super::WorkerCommand::Start(request)
                 if matches!(request.kind, super::StartKind::Dispatch) =>
             {

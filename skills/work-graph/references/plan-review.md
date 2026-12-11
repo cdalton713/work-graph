@@ -22,7 +22,9 @@ only the issue descriptions and node cards. Each worker uses a fresh
 context in the coordinator worktree. The optional `effort.agents.reviewer`
 role sets the agent, model, and effort.
 
-On each `worker_done`, use the report path and dispatch ID from the worker:
+Use the report path and dispatch ID from `worker_done` in Orca. In herdr,
+read the report path from the reviewer's final response in its tab and use
+the dispatch ID printed by `start`. Record each report:
 
 ```sh
 wg plan-review <plan-dir> result <kind> --dispatch <id> --report <path>

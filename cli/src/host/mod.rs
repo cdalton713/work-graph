@@ -120,6 +120,7 @@ pub enum StartKind {
     Dispatch,
     Claim,
     Review {
+        kind: &'static str,
         prefix: &'static str,
         part: &'static str,
     },

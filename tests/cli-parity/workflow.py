@@ -555,6 +555,77 @@ else:
 
             run("plan-review", "off")
             assert "readiness_review_state" not in json.loads(keymap_path.read_bytes())["run"]["effort"]
+            herdr = wgd(work) / "herdr"
+            herdr.write_text(f"#!{sys.executable}\n" + """import json, sys
+from pathlib import Path
+
+root = Path.cwd().resolve()
+state = root / '.wg/herdr-fixture.json'
+command = sys.argv[3:5]
+args = sys.argv[5:]
+result = {}
+if command == ['worktree', 'list']:
+    result = {'source': {'repo_key': 'repo'}, 'worktrees': [{'path': str(root),
+              'is_linked_worktree': True, 'open_workspace_id': 'workspace'}]}
+elif command == ['tab', 'list']:
+    result['tabs'] = [{'label': json.loads(state.read_text())['name'], 'tab_id': 'tab',
+                      'number': 2, 'pane_count': 1}] if state.exists() else []
+elif command == ['tab', 'create']:
+    name = args[args.index('--label') + 1]
+    cwd = Path(args[args.index('--cwd') + 1])
+    assert cwd == root / '.wg/reviewers' / name
+    worker = json.loads((cwd / '.wg/worker.json').read_text())
+    assert worker['dispatch'] == name and worker['host'] == 'herdr'
+    assert len(list((cwd / '.wg/mail/in').glob('*.json'))) == 1
+    state.write_text(json.dumps({'name': name, 'cwd': str(cwd)}))
+    result = {'tab': {'tab_id': 'tab'}, 'root_pane': {'pane_id': 'pane'}}
+elif command == ['pane', 'list']:
+    result['panes'] = [{'tab_id': 'tab', 'pane_id': 'pane'}]
+elif command == ['pane', 'process-info']:
+    cwd = json.loads(state.read_text())['cwd']
+    result['process_info'] = {'shell_pid': 1, 'foreground_process_group_id': 1,
+                              'foreground_processes': [{'pid': 1, 'cwd': cwd}]}
+elif command in (['agent', 'get'], ['agent', 'list']):
+    saved = json.loads(state.read_text()) if state.exists() else {}
+    agent = dict(saved, pane_id='pane', agent_status='working')
+    if command[1] == 'list':
+        result['agents'] = [agent] if saved.get('started') else []
+    elif saved.get('started'):
+        assert args[0] == saved['name']
+        if not saved.get('checked'):
+            state.write_text(json.dumps(dict(saved, checked=True)))
+            agent.update(agent_status='unknown', launch_pending=True)
+        result['agent'] = agent
+    else:
+        print(json.dumps({'error': {'code': 'agent_not_found', 'message': 'No agent'}}), file=sys.stderr)
+        sys.exit(1)
+elif command == ['agent', 'start']:
+    saved = json.loads(state.read_text())
+    assert not saved.get('started') and args[:3] == [saved['name'], '--kind', 'claude']
+    assert args[-1].startswith('WG-PLAN-REVIEW\\n') and 'wg mail read' in args[-1]
+    state.write_text(json.dumps(dict(saved, started=True)))
+    result['agent'] = dict(saved, pane_id='pane', agent_status='unknown', launch_pending=True)
+else:
+    raise AssertionError(command)
+print(json.dumps({'result': result}))
+""")
+            herdr.chmod(0o755)
+            claude = wgd(work) / "claude"
+            claude.write_text("#!/bin/sh\nexit 0\n")
+            claude.chmod(0o755)
+            env.update(HOME=str(wgd(work)), HERDR_ENV="1", HERDR_CLI_COMMAND=str(herdr),
+                       CLAUDE_CONFIG_DIR=str(wgd(work)), PATH=str(wgd(work)) + os.pathsep + os.defpath)
+            run("plan-review", "on")
+            before_herdr = list(mutations)
+            printed = run("plan-review", "start", "graph")
+            assert "start graph --run" in printed
+            run("plan-review", "start", "graph", "--run", code=2)
+            assert "startup is pending" in outcomes[-1][2], outcomes[-1]
+            reserved = json.loads(keymap_path.read_bytes())["run"]["effort"]["graph_review_mail_start"]
+            assert f"started @effort dispatch={reserved}" in run("plan-review", "start", "graph", "--run")
+            assert before_herdr == mutations
+            assert graph_report([])["graph_review_state"] == "clean"
+            run("plan-review", "off")
             if (wgd(work) / "journal.1.jsonl").exists():
                 (wgd(work) / "journal.1.jsonl").unlink()
             keymap_path.write_bytes(original)

@@ -218,7 +218,7 @@ impl JobRow<'_> {
         )
     }
 
-    fn change(
+    pub(crate) fn change(
         self,
         ctx: &Context,
         cmd: &str,
@@ -359,9 +359,10 @@ pub(crate) fn record_review_start(
         row[format!("{prefix}state")] = "running".into();
         row[format!("{prefix}step")] = "receipt".into();
         row[format!("{prefix}started_at")] = chrono::Utc::now().to_rfc3339().into();
-        row.as_object_mut()
-            .unwrap()
-            .remove(&format!("{prefix}retry_request"));
+        let fields = row.as_object_mut().unwrap();
+        for key in ["retry_request", "mail_start", "start_host"] {
+            fields.remove(&format!("{prefix}{key}"));
+        }
         let attempt = row[format!("{prefix}attempt")].as_str().unwrap_or_default();
         let count = match attempt {
             "retry" => Some("reviewer_retries"),

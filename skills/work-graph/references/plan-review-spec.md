@@ -16,8 +16,9 @@ persona's Blocker or Major to `blocking` and its Nit to `note`.
 {{inputs}}
 
 Do not change the plan, checkout, branch, Linear issues, or run state.
-Write your report to `{{report}}` and name its absolute path in your Orca
-`worker_done` message. Use your dispatch ID when you report completion.
+Write your report to `{{report}}`. In Orca, send `worker_done` with your
+dispatch ID and the absolute report path. In herdr, give the report path in
+your final response in the reviewer tab.
 Use this JSON shape:
 
 ```json

@@ -112,6 +112,15 @@ pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCo
         return None;
     }
     let verb = args[1].to_str()?;
+    if verb == "wake" && args.len() == 4 && args[3] == "--clear" {
+        return Some(match precheck::clear_wake(std::path::Path::new(&args[2])) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("wg wake: {error}");
+                ExitCode::from(2)
+            }
+        });
+    }
     let help = match verb {
         "agents" => include_str!("help/agents.txt"),
         "tick" => include_str!("help/tick.txt"),

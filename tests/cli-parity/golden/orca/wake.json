@@ -48,12 +48,10 @@
     "stdout": "start: wave: pick the next wave from a\n",
     "stderr": "wg: added .wg/ to <TMP>/sample-core/.gitignore\n",
     "files": {
+      "<HOME>/.local/state/work-graph/wake-nudges.json": "{\n  \"<TMP>/sample-core#last\": {\n    \"reason\": \"wave: pick the next wave from a\"\n  }\n}\n",
+      "<HOME>/.local/state/work-graph/wake-nudges.lock": "",
       "<HOME>/.local/state/work-graph/wake.json": {
         "<TMP>/sample-core": [
-          "<TIME>"
-        ],
-        "<TMP>/sample-core#last": [
-          "<TIME>",
           "<TIME>"
         ]
       },

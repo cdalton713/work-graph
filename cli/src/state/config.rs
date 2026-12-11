@@ -254,7 +254,19 @@ fn validate(config: &Value) -> io::Result<()> {
             "health_interval must be a number of hours from 1 to 168",
         ));
     }
-    if !config["health_agent"].as_str().is_some_and(id_ok) {
+    let agent = config["health_agent"].as_str().filter(|agent| id_ok(agent));
+    let host = crate::host::for_caller().name();
+    if host == "herdr" {
+        let mapping = crate::host::HOSTS
+            .iter()
+            .find(|entry| entry.name == host)
+            .and_then(|entry| agent.and_then(entry.agent_kind));
+        if mapping.is_none() {
+            return Err(invalid(
+                "health_agent must be a herdr agent id, such as codex or claude",
+            ));
+        }
+    } else if agent.is_none() {
         return Err(invalid(
             "health_agent must be an Orca agent id, such as codex or claude",
         ));

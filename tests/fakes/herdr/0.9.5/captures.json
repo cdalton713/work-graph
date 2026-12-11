@@ -1,0 +1,972 @@
+{
+  "versions": {
+    "herdr": "0.9.5",
+    "codex": "0.173.0",
+    "claude": "2.1.345"
+  },
+  "captures": {
+    "sessions": {
+      "command": "session list --json",
+      "exit": 0,
+      "output": {
+        "sessions": [
+          {
+            "default": true,
+            "name": "default",
+            "running": false,
+            "session_dir": "/fixture/home/.config/herdr",
+            "socket_path": "/fixture/home/.config/herdr/herdr.sock"
+          },
+          {
+            "default": false,
+            "name": "wg-fixture",
+            "running": true,
+            "session_dir": "/fixture/home/.config/herdr/sessions/wg-fixture",
+            "socket_path": "/fixture/home/.config/herdr/sessions/wg-fixture/herdr.sock"
+          }
+        ]
+      },
+      "stream": "stdout"
+    },
+    "worktrees": {
+      "command": "worktree list --cwd /fixture/repo",
+      "exit": 0,
+      "output": {
+        "id": "cli:worktree:list",
+        "result": {
+          "source": {
+            "repo_key": "/fixture/repo/.git",
+            "repo_name": "repo",
+            "repo_root": "/fixture/repo",
+            "source_checkout_path": "/fixture/repo",
+            "source_workspace_id": "w1"
+          },
+          "type": "worktree_list",
+          "worktrees": [
+            {
+              "branch": "main",
+              "is_bare": false,
+              "is_detached": false,
+              "is_linked_worktree": false,
+              "is_prunable": false,
+              "label": "repo",
+              "open_workspace_id": "w1",
+              "path": "/fixture/repo"
+            },
+            {
+              "branch": "fixture",
+              "is_bare": false,
+              "is_detached": false,
+              "is_linked_worktree": true,
+              "is_prunable": false,
+              "label": "repo",
+              "open_workspace_id": "w2",
+              "path": "/fixture/worker"
+            }
+          ]
+        }
+      },
+      "stream": "stdout"
+    },
+    "workspaces": {
+      "command": "workspace list",
+      "exit": 0,
+      "output": {
+        "id": "cli:workspace:list",
+        "result": {
+          "type": "workspace_list",
+          "workspaces": [
+            {
+              "active_tab_id": "w1:t1",
+              "agent_status": "unknown",
+              "focused": true,
+              "label": "repo",
+              "number": 1,
+              "pane_count": 1,
+              "tab_count": 1,
+              "workspace_id": "w1",
+              "worktree": {
+                "checkout_path": "/fixture/repo",
+                "is_linked_worktree": false,
+                "repo_key": "/fixture/repo/.git",
+                "repo_name": "repo",
+                "repo_root": "/fixture/repo"
+              }
+            },
+            {
+              "active_tab_id": "w2:t1",
+              "agent_status": "idle",
+              "focused": false,
+              "label": "worker",
+              "number": 2,
+              "pane_count": 3,
+              "tab_count": 3,
+              "workspace_id": "w2",
+              "worktree": {
+                "checkout_path": "/fixture/worker",
+                "is_linked_worktree": true,
+                "repo_key": "/fixture/repo/.git",
+                "repo_name": "repo",
+                "repo_root": "/fixture/repo"
+              }
+            },
+            {
+              "active_tab_id": "w3:t1",
+              "agent_status": "unknown",
+              "focused": false,
+              "label": "scratch",
+              "number": 3,
+              "pane_count": 1,
+              "tab_count": 1,
+              "workspace_id": "w3"
+            }
+          ]
+        }
+      },
+      "stream": "stdout"
+    },
+    "tabs": {
+      "command": "tab list --workspace w2",
+      "exit": 0,
+      "output": {
+        "id": "cli:tab:list",
+        "result": {
+          "tabs": [
+            {
+              "agent_status": "unknown",
+              "focused": false,
+              "label": "1",
+              "number": 1,
+              "pane_count": 1,
+              "tab_id": "w2:t1",
+              "workspace_id": "w2"
+            },
+            {
+              "agent_status": "idle",
+              "focused": false,
+              "label": "wg-0123456789ab",
+              "number": 2,
+              "pane_count": 1,
+              "tab_id": "w2:t2",
+              "workspace_id": "w2"
+            },
+            {
+              "agent_status": "idle",
+              "focused": false,
+              "label": "wg-fedcba987654",
+              "number": 3,
+              "pane_count": 1,
+              "tab_id": "w2:t3",
+              "workspace_id": "w2"
+            }
+          ],
+          "type": "tab_list"
+        }
+      },
+      "stream": "stdout"
+    },
+    "panes": {
+      "command": "pane list --workspace w2",
+      "exit": 0,
+      "output": {
+        "id": "cli:pane:list",
+        "result": {
+          "panes": [
+            {
+              "agent_status": "unknown",
+              "cwd": "/fixture/worker",
+              "focused": false,
+              "foreground_cwd": "/fixture/worker",
+              "pane_id": "w2:p1",
+              "revision": 0,
+              "scroll": {
+                "max_offset_from_bottom": 0,
+                "offset_from_bottom": 0,
+                "viewport_rows": 40
+              },
+              "tab_id": "w2:t1",
+              "terminal_id": "term_66257d8f5b3fb2",
+              "workspace_id": "w2"
+            },
+            {
+              "agent": "claude",
+              "agent_status": "idle",
+              "cwd": "/fixture/worker",
+              "focused": false,
+              "foreground_cwd": "/fixture/worker",
+              "pane_id": "w2:p2",
+              "revision": 1,
+              "scroll": {
+                "max_offset_from_bottom": 0,
+                "offset_from_bottom": 0,
+                "viewport_rows": 40
+              },
+              "tab_id": "w2:t2",
+              "terminal_id": "term_66257d8f5bd483",
+              "terminal_title": "✳ Claude Code",
+              "terminal_title_stripped": "Claude Code",
+              "workspace_id": "w2"
+            },
+            {
+              "agent": "codex",
+              "agent_status": "idle",
+              "cwd": "/fixture/worker",
+              "focused": false,
+              "foreground_cwd": "/fixture/worker",
+              "pane_id": "w2:p3",
+              "revision": 3,
+              "scroll": {
+                "max_offset_from_bottom": 0,
+                "offset_from_bottom": 0,
+                "viewport_rows": 40
+              },
+              "tab_id": "w2:t3",
+              "terminal_id": "term_66257d8f5c7c44",
+              "terminal_title": "worker",
+              "terminal_title_stripped": "worker",
+              "workspace_id": "w2"
+            }
+          ],
+          "type": "pane_list"
+        }
+      },
+      "stream": "stdout"
+    },
+    "shell": {
+      "command": "pane process-info --pane w2:p1",
+      "exit": 0,
+      "output": {
+        "id": "cli:pane:process_info",
+        "result": {
+          "process_info": {
+            "foreground_process_group_id": 97353,
+            "foreground_processes": [
+              {
+                "argv": [
+                  "-zsh"
+                ],
+                "argv0": "zsh",
+                "cmdline": "-zsh",
+                "cwd": "/fixture/worker",
+                "name": "zsh",
+                "pid": 97353
+              }
+            ],
+            "pane_id": "w2:p1",
+            "shell_pid": 97353
+          },
+          "type": "pane_process_info"
+        }
+      },
+      "stream": "stdout"
+    },
+    "agents": {
+      "command": "agent list",
+      "exit": 0,
+      "output": {
+        "id": "cli:agent:list",
+        "result": {
+          "agents": [
+            {
+              "agent": "claude",
+              "agent_status": "idle",
+              "cwd": "/fixture/worker",
+              "focused": false,
+              "foreground_cwd": "/fixture/worker",
+              "interactive_ready": true,
+              "name": "wg-0123456789ab",
+              "pane_id": "w2:p2",
+              "revision": 1,
+              "state_change_seq": 7,
+              "tab_id": "w2:t2",
+              "terminal_id": "term_66257d8f5bd483",
+              "terminal_title": "✳ Claude Code",
+              "terminal_title_stripped": "Claude Code",
+              "workspace_id": "w2"
+            },
+            {
+              "agent": "codex",
+              "agent_status": "idle",
+              "cwd": "/fixture/worker",
+              "focused": false,
+              "foreground_cwd": "/fixture/worker",
+              "interactive_ready": true,
+              "name": "wg-fedcba987654",
+              "pane_id": "w2:p3",
+              "revision": 3,
+              "state_change_seq": 13,
+              "tab_id": "w2:t3",
+              "terminal_id": "term_66257d8f5c7c44",
+              "terminal_title": "worker",
+              "terminal_title_stripped": "worker",
+              "workspace_id": "w2"
+            }
+          ],
+          "type": "agent_list"
+        }
+      },
+      "stream": "stdout"
+    },
+    "agent-get": {
+      "command": "agent get wg-0123456789ab",
+      "exit": 0,
+      "output": {
+        "id": "cli:agent:get",
+        "result": {
+          "agent": {
+            "agent": "claude",
+            "agent_status": "idle",
+            "cwd": "/fixture/worker",
+            "focused": false,
+            "foreground_cwd": "/fixture/worker",
+            "interactive_ready": true,
+            "name": "wg-0123456789ab",
+            "pane_id": "w2:p2",
+            "revision": 1,
+            "state_change_seq": 7,
+            "tab_id": "w2:t2",
+            "terminal_id": "term_66257d8f5bd483",
+            "terminal_title": "✳ Claude Code",
+            "terminal_title_stripped": "Claude Code",
+            "workspace_id": "w2"
+          },
+          "type": "agent_info"
+        }
+      },
+      "stream": "stdout"
+    },
+    "agent-missing": {
+      "command": "agent get missing",
+      "exit": 1,
+      "output": {
+        "error": {
+          "code": "agent_not_found",
+          "message": "agent target missing not found"
+        },
+        "id": "cli:agent:get"
+      },
+      "stream": "stderr"
+    },
+    "machines": {
+      "command": "machine list --json",
+      "exit": 0,
+      "output": [],
+      "stream": "stdout"
+    },
+    "workspace-rename": {
+      "command": "workspace rename w3 renamed",
+      "exit": 0,
+      "output": {
+        "id": "cli:workspace:rename",
+        "result": {
+          "type": "workspace_info",
+          "workspace": {
+            "active_tab_id": "w3:t1",
+            "agent_status": "unknown",
+            "focused": false,
+            "label": "renamed",
+            "number": 3,
+            "pane_count": 1,
+            "tab_count": 1,
+            "workspace_id": "w3"
+          }
+        }
+      },
+      "stream": "stdout"
+    },
+    "workspace-create": {
+      "command": "workspace create --cwd /fixture/repo --label capture --no-focus",
+      "exit": 0,
+      "output": {
+        "id": "cli:workspace:create",
+        "result": {
+          "root_pane": {
+            "agent_status": "unknown",
+            "cwd": "/fixture/repo",
+            "focused": false,
+            "foreground_cwd": "/fixture/repo",
+            "pane_id": "w4:p1",
+            "revision": 0,
+            "scroll": {
+              "max_offset_from_bottom": 0,
+              "offset_from_bottom": 0,
+              "viewport_rows": 40
+            },
+            "tab_id": "w4:t1",
+            "terminal_id": "term_66257eb9c40ac6",
+            "workspace_id": "w4"
+          },
+          "tab": {
+            "agent_status": "unknown",
+            "focused": false,
+            "label": "1",
+            "number": 1,
+            "pane_count": 1,
+            "tab_id": "w4:t1",
+            "workspace_id": "w4"
+          },
+          "type": "workspace_created",
+          "workspace": {
+            "active_tab_id": "w4:t1",
+            "agent_status": "unknown",
+            "focused": false,
+            "label": "capture",
+            "number": 4,
+            "pane_count": 1,
+            "tab_count": 1,
+            "workspace_id": "w4"
+          }
+        }
+      },
+      "stream": "stdout"
+    },
+    "worktree-create": {
+      "command": "worktree create --cwd /fixture/repo --branch capture --base main --path /fixture/capture --no-focus",
+      "exit": 0,
+      "output": {
+        "id": "cli:worktree:create",
+        "result": {
+          "root_pane": {
+            "agent_status": "unknown",
+            "cwd": "/fixture/capture",
+            "focused": false,
+            "foreground_cwd": "/fixture/capture",
+            "pane_id": "w5:p1",
+            "revision": 0,
+            "scroll": {
+              "max_offset_from_bottom": 0,
+              "offset_from_bottom": 0,
+              "viewport_rows": 40
+            },
+            "tab_id": "w5:t1",
+            "terminal_id": "term_66257eb9de8f17",
+            "workspace_id": "w5"
+          },
+          "tab": {
+            "agent_status": "unknown",
+            "focused": false,
+            "label": "1",
+            "number": 1,
+            "pane_count": 1,
+            "tab_id": "w5:t1",
+            "workspace_id": "w5"
+          },
+          "type": "worktree_created",
+          "workspace": {
+            "active_tab_id": "w5:t1",
+            "agent_status": "unknown",
+            "focused": false,
+            "label": "capture",
+            "number": 5,
+            "pane_count": 1,
+            "tab_count": 1,
+            "workspace_id": "w5",
+            "worktree": {
+              "checkout_path": "/fixture/capture",
+              "is_linked_worktree": true,
+              "repo_key": "/fixture/repo/.git",
+              "repo_name": "repo",
+              "repo_root": "/fixture/repo"
+            }
+          },
+          "worktree": {
+            "branch": "capture",
+            "is_bare": false,
+            "is_detached": false,
+            "is_linked_worktree": true,
+            "is_prunable": false,
+            "label": "repo",
+            "open_workspace_id": "w5",
+            "path": "/fixture/capture"
+          }
+        }
+      },
+      "stream": "stdout"
+    },
+    "agent-prompt": {
+      "command": "agent prompt missing fixture",
+      "exit": 1,
+      "output": {
+        "error": {
+          "code": "agent_not_found",
+          "message": "agent target missing not found"
+        },
+        "id": "cli:agent:prompt"
+      },
+      "stream": "stderr"
+    },
+    "tab-create": {
+      "command": "tab create --workspace w5 --cwd /fixture/capture --label wg-0123456789ab --no-focus",
+      "exit": 0,
+      "output": {
+        "id": "cli:tab:create",
+        "result": {
+          "root_pane": {
+            "agent_status": "unknown",
+            "cwd": "/fixture/capture",
+            "focused": false,
+            "foreground_cwd": "/fixture/capture",
+            "pane_id": "w5:p2",
+            "revision": 0,
+            "scroll": {
+              "max_offset_from_bottom": 0,
+              "offset_from_bottom": 0,
+              "viewport_rows": 40
+            },
+            "tab_id": "w5:t2",
+            "terminal_id": "term_66257ebdcf6428",
+            "workspace_id": "w5"
+          },
+          "tab": {
+            "agent_status": "unknown",
+            "focused": false,
+            "label": "wg-0123456789ab",
+            "number": 2,
+            "pane_count": 1,
+            "tab_id": "w5:t2",
+            "workspace_id": "w5"
+          },
+          "type": "tab_created"
+        }
+      },
+      "stream": "stdout"
+    },
+    "tab-create-codex": {
+      "command": "tab create --workspace w5 --cwd /fixture/capture --label wg-fedcba987654 --no-focus",
+      "exit": 0,
+      "output": {
+        "id": "cli:tab:create",
+        "result": {
+          "root_pane": {
+            "agent_status": "unknown",
+            "cwd": "/fixture/capture",
+            "focused": false,
+            "foreground_cwd": "/fixture/capture",
+            "pane_id": "w5:p3",
+            "revision": 0,
+            "scroll": {
+              "max_offset_from_bottom": 0,
+              "offset_from_bottom": 0,
+              "viewport_rows": 40
+            },
+            "tab_id": "w5:t3",
+            "terminal_id": "term_66257ebde02ef9",
+            "workspace_id": "w5"
+          },
+          "tab": {
+            "agent_status": "unknown",
+            "focused": false,
+            "label": "wg-fedcba987654",
+            "number": 3,
+            "pane_count": 1,
+            "tab_id": "w5:t3",
+            "workspace_id": "w5"
+          },
+          "type": "tab_created"
+        }
+      },
+      "stream": "stdout"
+    },
+    "claude-blocked": {
+      "command": "agent start wg-13579bdf0246 --kind claude --pane w5:p2 --timeout 6000 --",
+      "exit": 1,
+      "output": {
+        "error": {
+          "code": "agent_not_ready",
+          "message": "agent wg-13579bdf0246 is blocked during startup and is not ready for prompts"
+        },
+        "id": "cli:agent:start"
+      },
+      "stream": "stderr"
+    },
+    "codex-blocked": {
+      "command": "agent start wg-fedcba987654 --kind codex --pane w5:p3 --timeout 6000 -- -c 'check_for_update_on_startup=false'",
+      "exit": 1,
+      "output": {
+        "error": {
+          "code": "agent_not_ready",
+          "message": "agent wg-fedcba987654 is blocked during startup and is not ready for prompts"
+        },
+        "id": "cli:agent:start"
+      },
+      "stream": "stderr"
+    },
+    "codex-dialog": {
+      "command": "agent read wg-fedcba987654 --source detection --lines 24",
+      "exit": 0,
+      "output": "\n  Folder access\n  /fixture/capture\n\n  Note: You’re in a subdirectory of a Git project. Trusting will apply to the repository root:\n  /fixture/repo\n\n  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings\n  can run code automatically, even without a model request. Continue only if you trust these files. Your trust\n  decision will be saved.\n\n› 1. Trust and continue\n  2. Back to Agent Command Center\n\n  enter continue · esc back\n",
+      "stream": "stdout"
+    },
+    "codex-blocked-get": {
+      "command": "agent get wg-fedcba987654",
+      "exit": 0,
+      "output": {
+        "id": "cli:agent:get",
+        "result": {
+          "agent": {
+            "agent": "codex",
+            "agent_status": "blocked",
+            "cwd": "/fixture/capture",
+            "focused": false,
+            "foreground_cwd": "/fixture/capture",
+            "launch_pending": true,
+            "name": "wg-fedcba987654",
+            "pane_id": "w5:p3",
+            "revision": 0,
+            "state_change_seq": 15,
+            "tab_id": "w5:t3",
+            "terminal_id": "term_66257ebde02ef9",
+            "workspace_id": "w5"
+          },
+          "type": "agent_info"
+        }
+      },
+      "stream": "stdout"
+    },
+    "codex-escape": {
+      "command": "agent send-keys wg-fedcba987654 esc",
+      "exit": 0,
+      "output": {
+        "id": "cli:agent:send-keys",
+        "result": {
+          "type": "ok"
+        }
+      },
+      "stream": "stdout"
+    },
+    "codex-after-escape": {
+      "command": "agent read wg-fedcba987654 --source detection --lines 24",
+      "exit": 0,
+      "output": "                                            ⣰⣿⣿⡿⢿⣿⣿⡇ ⢸⣿⣿⢀⣤⣶⣿⣿⣿⠟⠛⠻⣿⣿⣿⣿⣮⣿⣿⡷\n                                           ⢰⣿⣿⡟⠁⢸⣿⣿⡇ ⢸⣿⣿⣿⣿⠿⠿⣿⣿⣿⣦⣄⡀⠈⠛⠿⣿⣿⣿⣧⡀\n                                           ⣾⣿⣿⠃ ⢸⣿⣿⡇ ⢸⣿⣿⠋⠁  ⠈⠙⢻⣿⣿⣿⣶⣤⡀ ⠹⢿⣿⣷⡄\n                                           ⢸⣿⣿⣇ ⠸⣿⣿⣷⣦⣼⣿⣿      ⢸⣿⣿⠻⢿⣿⣿⡇ ⠘⣿⣿⣿\n                                           ⠈⢿⣿⣿⣦⡀⠈⠛⠿⣿⣿⣿⣿⣄⡀  ⢀⣠⣼⣿⣿  ⣿⣿⡇  ⣿⣿⣿⠇\n                                             ⢻⣿⣿⣿⣷⣦⣀⠈⠙⠻⣿⣿⣿⣶⣶⣿⣿⣿⣿⣿  ⣿⣿⡇ ⣠⣿⣿⣿\n                                             ⢸⣿⣿⡿⢿⣿⣿⣿⣦⣠⣴⣿⣿⣿⡿⠟⠋⢸⣿⣿  ⣿⣿⣷⣴⣿⣿⣿⠃\n                                             ⠘⣿⣿⣷ ⠈⠛⢿⣿⣿⣿⠿⠋⠉ ⣠⣴⣿⣿⣿  ⣿⣿⣿⣿⣿⠟⠁\n                                              ⠻⣿⣿⣿⣤⣀ ⠈⠉ ⢀⣤⣶⣿⣿⣿⠿⠟⠁ ⣰⣿⣿⡟⠋⠁\n                                               ⠈⠿⣿⣿⣿⣿⣶⣾⣿⣿⣿⣿⠟⠋⠁  ⣠⣼⣿⣿⡟\n                                                  ⠙⠛⠛⠛⠻⠛⢿⣿⣿⣿⣿⣷⣾⣿⣿⣿⡿⠏\n                                                         ⠈⠙⠛⠿⠿⠿⠿⠛⠉\n\n\n\n\n\n\n\n\n\n› Ask Codex to do anything\n\n  ? for shortcuts\n",
+      "stream": "stdout"
+    },
+    "codex-busy": {
+      "command": "pane process-info --pane w5:p3",
+      "exit": 0,
+      "output": {
+        "id": "cli:pane:process_info",
+        "result": {
+          "process_info": {
+            "foreground_process_group_id": 15460,
+            "foreground_processes": [
+              {
+                "argv": [
+                  "codex",
+                  "-c",
+                  "check_for_update_on_startup=false"
+                ],
+                "argv0": "codex",
+                "cmdline": "codex -c check_for_update_on_startup=false",
+                "cwd": "/fixture/capture",
+                "name": "codex",
+                "pid": 15460
+              }
+            ],
+            "pane_id": "w5:p3",
+            "shell_pid": 15337
+          },
+          "type": "pane_process_info"
+        }
+      },
+      "stream": "stdout"
+    },
+    "codex-ctrl-c": {
+      "command": "agent send-keys wg-fedcba987654 ctrl+c",
+      "exit": 0,
+      "output": {
+        "id": "cli:agent:send-keys",
+        "result": {
+          "type": "ok"
+        }
+      },
+      "stream": "stdout"
+    },
+    "claude-name-taken": {
+      "command": "agent start wg-0123456789ab --kind claude --pane w5:p2 --timeout 6000 --",
+      "exit": 1,
+      "output": {
+        "error": {
+          "code": "agent_name_taken",
+          "message": "agent name wg-0123456789ab is already used; candidates: terminal_id=term_66257d8f5bd483 pane_id=w2:p2 workspace_id=w2 tab_id=w2:t2 cwd=/fixture/worker status=Idle"
+        },
+        "id": "cli:agent:start"
+      },
+      "stream": "stderr"
+    },
+    "codex-shell": {
+      "command": "pane process-info --pane w5:p3",
+      "exit": 0,
+      "output": {
+        "id": "cli:pane:process_info",
+        "result": {
+          "process_info": {
+            "foreground_process_group_id": 15337,
+            "foreground_processes": [
+              {
+                "argv": [
+                  "-zsh"
+                ],
+                "argv0": "zsh",
+                "cmdline": "-zsh",
+                "cwd": "/fixture/capture",
+                "name": "zsh",
+                "pid": 15337
+              }
+            ],
+            "pane_id": "w5:p3",
+            "shell_pid": 15337
+          },
+          "type": "pane_process_info"
+        }
+      },
+      "stream": "stdout"
+    },
+    "codex-name-released": {
+      "command": "agent get wg-fedcba987654",
+      "exit": 1,
+      "output": {
+        "error": {
+          "code": "agent_not_found",
+          "message": "agent target wg-fedcba987654 not found"
+        },
+        "id": "cli:agent:get"
+      },
+      "stream": "stderr"
+    },
+    "codex-retry": {
+      "command": "agent start wg-fedcba987654 --kind codex --pane w5:p3 --timeout 6000 -- -c 'check_for_update_on_startup=false' -c 'projects={\"/fixture/capture\"={trust_level=\"trusted\"}}'",
+      "exit": 0,
+      "output": {
+        "id": "cli:agent:start",
+        "result": {
+          "agent": {
+            "agent": "codex",
+            "agent_status": "idle",
+            "cwd": "/fixture/capture",
+            "focused": false,
+            "foreground_cwd": "/fixture/capture",
+            "interactive_ready": true,
+            "name": "wg-fedcba987654",
+            "pane_id": "w5:p3",
+            "revision": 3,
+            "state_change_seq": 18,
+            "tab_id": "w5:t3",
+            "terminal_id": "term_66257ebde02ef9",
+            "terminal_title": "capture",
+            "terminal_title_stripped": "capture",
+            "workspace_id": "w5"
+          },
+          "argv": [
+            "codex",
+            "-c",
+            "check_for_update_on_startup=false",
+            "-c",
+            "projects={\"/fixture/capture\"={trust_level=\"trusted\"}}"
+          ],
+          "type": "agent_started"
+        }
+      },
+      "stream": "stdout"
+    },
+    "claude-dialog": {
+      "command": "agent read wg-13579bdf0246 --source detection --lines 24",
+      "exit": 0,
+      "output": "fixture@host capture % claude\n\n───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n Accessing workspace:\n\n /fixture/capture\n\n Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source\n project, or work from your team). If not, take a moment to review what's in this folder first.\n\n Claude Code'll be able to read, edit, and execute files here.\n\n Security guide\n\n This folder is part of the repository at:\n /fixture/repo\n Saying yes trusts that whole repository, including anything added there later, and its settings can run commands.\n\n ❯ No, exit\n   Yes, I trust this folder and its repository\n\n enter to confirm · esc to cancel\n",
+      "stream": "stdout"
+    },
+    "claude-blocked-get": {
+      "command": "agent get wg-13579bdf0246",
+      "exit": 0,
+      "output": {
+        "id": "cli:agent:get",
+        "result": {
+          "agent": {
+            "agent": "claude",
+            "agent_status": "blocked",
+            "cwd": "/fixture/capture",
+            "focused": false,
+            "foreground_cwd": "/fixture/capture",
+            "launch_pending": true,
+            "name": "wg-13579bdf0246",
+            "pane_id": "w5:p2",
+            "revision": 0,
+            "state_change_seq": 19,
+            "tab_id": "w5:t2",
+            "terminal_id": "term_66257ebdcf6428",
+            "workspace_id": "w5"
+          },
+          "type": "agent_info"
+        }
+      },
+      "stream": "stdout"
+    },
+    "claude-escape": {
+      "command": "agent send-keys wg-13579bdf0246 esc",
+      "exit": 0,
+      "output": {
+        "id": "cli:agent:send-keys",
+        "result": {
+          "type": "ok"
+        }
+      },
+      "stream": "stdout"
+    },
+    "claude-shell": {
+      "command": "pane process-info --pane w5:p2",
+      "exit": 0,
+      "output": {
+        "id": "cli:pane:process_info",
+        "result": {
+          "process_info": {
+            "foreground_process_group_id": 15320,
+            "foreground_processes": [
+              {
+                "argv": [
+                  "-zsh"
+                ],
+                "argv0": "zsh",
+                "cmdline": "-zsh",
+                "cwd": "/fixture/capture",
+                "name": "zsh",
+                "pid": 15320
+              }
+            ],
+            "pane_id": "w5:p2",
+            "shell_pid": 15320
+          },
+          "type": "pane_process_info"
+        }
+      },
+      "stream": "stdout"
+    },
+    "claude-name-released": {
+      "command": "agent get wg-13579bdf0246",
+      "exit": 1,
+      "output": {
+        "error": {
+          "code": "agent_not_found",
+          "message": "agent target wg-13579bdf0246 not found"
+        },
+        "id": "cli:agent:get"
+      },
+      "stream": "stderr"
+    },
+    "claude-exiting": {
+      "command": "pane process-info --pane w5:p2",
+      "exit": 0,
+      "output": {
+        "id": "cli:pane:process_info",
+        "result": {
+          "process_info": {
+            "foreground_process_group_id": 15856,
+            "foreground_processes": [
+              {
+                "argv": [
+                  "claude"
+                ],
+                "argv0": "claude",
+                "cmdline": "claude",
+                "cwd": "/fixture/capture",
+                "name": "2.1.345",
+                "pid": 15856
+              }
+            ],
+            "pane_id": "w5:p2",
+            "shell_pid": 15320
+          },
+          "type": "pane_process_info"
+        }
+      },
+      "stream": "stdout"
+    },
+    "claude-name-pending": {
+      "command": "agent get wg-13579bdf0246",
+      "exit": 0,
+      "output": {
+        "id": "cli:agent:get",
+        "result": {
+          "agent": {
+            "agent": "claude",
+            "agent_status": "blocked",
+            "cwd": "/fixture/capture",
+            "focused": false,
+            "foreground_cwd": "/fixture/capture",
+            "launch_pending": true,
+            "name": "wg-13579bdf0246",
+            "pane_id": "w5:p2",
+            "revision": 0,
+            "state_change_seq": 19,
+            "tab_id": "w5:t2",
+            "terminal_id": "term_66257ebdcf6428",
+            "workspace_id": "w5"
+          },
+          "type": "agent_info"
+        }
+      },
+      "stream": "stdout"
+    },
+    "worktree-remove": {
+      "command": "worktree remove --workspace w6",
+      "exit": 0,
+      "output": {
+        "id": "cli:worktree:remove",
+        "result": {
+          "forced": false,
+          "path": "/fixture/remove",
+          "type": "worktree_removed",
+          "workspace_id": "w6"
+        }
+      },
+      "stream": "stdout"
+    },
+    "claude-retry": {
+      "command": "agent start wg-13579bdf0246 --kind claude --pane w5:p2 --timeout 6000 --",
+      "exit": 0,
+      "output": {
+        "id": "cli:agent:start",
+        "result": {
+          "agent": {
+            "agent": "claude",
+            "agent_status": "idle",
+            "cwd": "/fixture/capture",
+            "focused": false,
+            "foreground_cwd": "/fixture/capture",
+            "interactive_ready": true,
+            "name": "wg-13579bdf0246",
+            "pane_id": "w5:p2",
+            "revision": 1,
+            "state_change_seq": 22,
+            "tab_id": "w5:t2",
+            "terminal_id": "term_66257ebdcf6428",
+            "terminal_title": "✳ Claude Code",
+            "terminal_title_stripped": "Claude Code",
+            "workspace_id": "w5"
+          },
+          "argv": [
+            "claude"
+          ],
+          "type": "agent_started"
+        }
+      },
+      "stream": "stdout"
+    },
+    "worktree-remove-refused": {
+      "command": "worktree remove --workspace w3",
+      "exit": 1,
+      "output": {
+        "error": {
+          "code": "not_linked_worktree",
+          "message": "workspace is not a Herdr-managed worktree checkout"
+        },
+        "id": "cli:worktree:remove"
+      },
+      "stream": "stderr"
+    },
+    "claude-ready-read": {
+      "command": "agent read wg-13579bdf0246 --source recent-unwrapped --lines 15",
+      "exit": 0,
+      "output": "\n\n\n\n\n\n\n\n\n\n\n───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n❯ Try \"how do I log an error?\"\n───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n  ⏵⏵ auto mode on (shift+tab to cycle)",
+      "stream": "stdout"
+    }
+  }
+}

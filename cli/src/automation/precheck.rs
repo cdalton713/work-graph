@@ -2,7 +2,10 @@
 use super::machine::*;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 pub enum Decision {
     Start(String),
@@ -197,6 +200,9 @@ pub fn wake(
     if unloaded(km) {
         return Ok(Decision::Skip("the plan is not loaded".into()));
     }
+    if crate::host::hosted_wake_enabled() {
+        return hosted_wake(dir, now, remote);
+    }
     let here = dir.canonicalize()?;
     let here_text = here.display().to_string();
     let path = home()?.join(".local/state/work-graph/wake.json");
@@ -214,6 +220,9 @@ pub fn wake(
         Err(e) => return Err(e.into()),
     }
     let state = read_state(&path)?;
+    // Nudges and start reasons live apart from wake.json, whose entries are start times.
+    let notes = path.with_file_name("wake-nudges.json");
+    let nudges = read_state(&notes)?;
     let nudge_key = format!("{here_text}#nudge");
     let row = &km["run"]["effort"];
     let seen = seconds(&row["coordinator_seen"]);
@@ -243,7 +252,7 @@ pub fn wake(
                 duration(age as i64)
             )));
         }
-        let nudged = &state[&nudge_key];
+        let nudged = &nudges[&nudge_key];
         nudged_at = nudged["at"]
             .as_f64()
             .filter(|_| nudged["session"] == id)
@@ -258,8 +267,8 @@ pub fn wake(
     // The read also sends the notices of the human's moves and the stall alarm.
     let reason = match remote()? {
         Decision::Skip(reason) => {
-            if state.get(&nudge_key).is_some() {
-                update(&path, |s| {
+            if nudges.get(&nudge_key).is_some() {
+                update(&notes, |s| {
                     s.as_object_mut().map(|s| s.remove(&nudge_key));
                 })?;
             }
@@ -278,7 +287,7 @@ pub fn wake(
             let id = text(&agent["orcaSessionId"]);
             match nudge(agent) {
                 Ok(()) => {
-                    update(&path, |s| {
+                    update(&notes, |s| {
                         s[&nudge_key] = json!({"session": id, "at": now});
                     })?;
                     return Ok(Decision::Skip(format!(
@@ -287,7 +296,7 @@ pub fn wake(
                 }
                 // Orca can take a message after the client stopped waiting: count it as sent.
                 Err(e) if e.to_string().contains("timed out") => {
-                    update(&path, |s| {
+                    update(&notes, |s| {
                         s[&nudge_key] = json!({"session": id, "at": now});
                     })?;
                     return Ok(Decision::Skip(format!(
@@ -398,11 +407,212 @@ fn start(
         )));
     }
     starts.push(now);
-    update(path, |s| {
-        s[here] = json!(starts);
-        s[format!("{here}#last")] = json!({"at": now, "reason": reason});
+    update(path, |s| s[here] = json!(starts))?;
+    update(&path.with_file_name("wake-nudges.json"), |s| {
+        // The start time is in wake.json.
+        s[format!("{here}#last")] = json!({"reason": reason});
     })?;
     Ok(Decision::Start(reason))
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Reservation {
+    host: String,
+    at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_unreadable: Option<String>,
+}
+
+impl Reservation {
+    fn pending(&self) -> String {
+        format!("start pending since {}", self.at)
+    }
+
+    fn expired(&self, now: DateTime<Utc>) -> bool {
+        let since = self.last_unreadable.as_deref().unwrap_or(&self.at);
+        DateTime::parse_from_rfc3339(since)
+            .is_ok_and(|since| now - since.with_timezone(&Utc) >= RESERVATION_WINDOW)
+    }
+}
+
+const RESERVATION_WINDOW: chrono::Duration = chrono::Duration::minutes(20);
+
+fn timestamp(seconds: f64) -> Option<DateTime<Utc>> {
+    seconds
+        .is_finite()
+        .then(|| DateTime::from_timestamp_millis((seconds * 1000.).round() as i64))
+        .flatten()
+}
+
+fn plan_path(path: PathBuf) -> Option<PathBuf> {
+    let path = path.canonicalize().ok()?;
+    let files = crate::state::files(&path);
+    (files.join("plan.json").is_file() && files.join("keymap.json").is_file()).then_some(path)
+}
+
+fn saved_reservations(path: &Path) -> Result<Option<BTreeMap<PathBuf, Reservation>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn read_reservations(
+    path: &Path,
+    starts: &Value,
+    now: DateTime<Utc>,
+) -> Result<BTreeMap<PathBuf, Reservation>> {
+    if let Some(reservations) = saved_reservations(path)? {
+        return Ok(reservations);
+    }
+    let starts: BTreeMap<PathBuf, Vec<f64>> = serde_json::from_value(starts.clone())?;
+    Ok(starts
+        .into_iter()
+        .filter_map(|(plan, starts)| {
+            let at = timestamp(starts.into_iter().max_by(f64::total_cmp)?)?;
+            (now - at < RESERVATION_WINDOW).then(|| {
+                (
+                    plan,
+                    Reservation {
+                        host: "orca".into(),
+                        at: at.to_rfc3339(),
+                        last_unreadable: None,
+                    },
+                )
+            })
+        })
+        .collect())
+}
+
+fn hosted_wake(
+    dir: &Path,
+    seconds: f64,
+    remote: impl FnOnce() -> Result<Decision>,
+) -> Result<Decision> {
+    let here = dir.canonicalize()?;
+    let now = timestamp(seconds).ok_or("invalid wake time")?;
+    let wake = home()?.join(".local/state/work-graph/wake.json");
+    let lock = state_lock(&wake)?;
+    lock.lock()?;
+    let mut state = read_state(&wake)?;
+    let path = wake.with_file_name("wake-reservations.json");
+    let mut reservations = read_reservations(&path, &state, now)?;
+    let mut repaired = false;
+    let mut invalid = Vec::new();
+    // A crash can leave a reservation without the second write to wake.json.
+    for (dir, reservation) in &reservations {
+        let Ok(at) = DateTime::parse_from_rfc3339(&reservation.at) else {
+            eprintln!(
+                "wg: warning: ignoring wake reservation for {} with an invalid start time",
+                dir.display()
+            );
+            invalid.push(dir.clone());
+            continue;
+        };
+        let at = at.with_timezone(&Utc);
+        if now - at >= chrono::Duration::hours(1) {
+            continue;
+        }
+        let dir = dir.to_str().ok_or("invalid reserved plan directory")?;
+        let starts = state
+            .as_object_mut()
+            .ok_or("invalid wake state")?
+            .entry(dir)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or("invalid wake start times")?;
+        if !starts
+            .iter()
+            .any(|time| time.as_f64().and_then(timestamp) == Some(at))
+        {
+            starts.push(json!(at.timestamp_millis() as f64 / 1000.));
+            repaired = true;
+        }
+    }
+    for dir in invalid {
+        reservations.remove(&dir);
+    }
+    if repaired {
+        save_state(&wake, &state)?;
+    }
+    let alive: HashSet<_> = match crate::host::coordinator_paths(now) {
+        Ok(paths) => paths.into_iter().filter_map(plan_path).collect(),
+        Err(host) => {
+            for reservation in reservations.values_mut() {
+                reservation.last_unreadable = Some(now.to_rfc3339());
+            }
+            save_state(&path, &json!(reservations))?;
+            let pending = reservations
+                .get(&here)
+                .or_else(|| reservations.values().min_by_key(|entry| &entry.at));
+            return Ok(Decision::Skip(match pending {
+                Some(entry) => format!("{}: {host} cannot be read", entry.pending()),
+                None => format!("{host} cannot be read"),
+            }));
+        }
+    };
+    reservations.retain(|dir, entry| !alive.contains(dir) && !entry.expired(now));
+    save_state(&path, &json!(reservations))?;
+    if alive.contains(&here) {
+        return Ok(Decision::Skip(
+            "a coordinator agent runs in this worktree".into(),
+        ));
+    }
+    if let Some(reservation) = reservations.get(&here) {
+        return Ok(Decision::Skip(reservation.pending()));
+    }
+    if alive.len() + reservations.len() >= 2 {
+        return Ok(Decision::Skip(
+            "coordinators and pending starts fill the machine limit (2)".into(),
+        ));
+    }
+    let mut starts: Vec<f64> = serde_json::from_value(
+        state
+            .get(here.to_str().ok_or("invalid plan directory")?)
+            .cloned()
+            .unwrap_or(json!([])),
+    )?;
+    starts.retain(|time| seconds - time < 3600.);
+    if starts.len() >= 3 {
+        return Ok(Decision::Skip(format!(
+            "{} starts in the last hour (limit 3); start one by hand",
+            starts.len()
+        )));
+    }
+    let decision = remote()?;
+    if matches!(decision, Decision::Start(_)) {
+        reservations.insert(
+            here.clone(),
+            Reservation {
+                host: crate::host::for_caller().name().into(),
+                at: now.to_rfc3339(),
+                last_unreadable: None,
+            },
+        );
+        save_state(&path, &json!(reservations))?;
+        starts.push(seconds);
+        state[here.to_str().ok_or("invalid plan directory")?] = json!(starts);
+        save_state(&wake, &state)?;
+    }
+    Ok(decision)
+}
+
+pub(super) fn clear_wake(dir: &Path) -> Result<()> {
+    let wake = home()?.join(".local/state/work-graph/wake.json");
+    let path = wake.with_file_name("wake-reservations.json");
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let here = dir.canonicalize()?;
+    let lock = state_lock(&wake)?;
+    lock.lock()?;
+    if let Some(mut reservations) = saved_reservations(&path)?
+        && reservations.remove(&here).is_some()
+    {
+        save_state(&path, &json!(reservations))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn duration(seconds: i64) -> String {

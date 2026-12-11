@@ -574,8 +574,9 @@ esac
         .result();
     let why = "the coordinator coord stayed idle 11m after a nudge: ask-merge b EX-2: #7";
     assert_eq!(replaced, (0, format!("start: {why}")));
-    let wake = machine::read_state(&home.join(".local/state/work-graph/wake.json")).unwrap();
-    assert_eq!(wake[format!("{}#last", dir.display())]["reason"], why);
+    let notes =
+        machine::read_state(&home.join(".local/state/work-graph/wake-nudges.json")).unwrap();
+    assert_eq!(notes[format!("{}#last", dir.display())]["reason"], why);
     // The replacement releases the record, and the started coordinator gets time for its first
     // wg next.
     let released = crate::state::load_keymap(&dir).unwrap();

@@ -287,6 +287,7 @@ pub fn load_keymap(dir: &Path) -> io::Result<Value> {
     for field in ["milestones", "nodes"] {
         map.entry(field).or_insert_with(|| json!({}));
     }
+    crate::host::record_keymap(dir, &data);
     Ok(data)
 }
 

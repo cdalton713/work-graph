@@ -72,7 +72,9 @@ pub(super) fn approve(
                 return Err(format!("{k}: issue mapping changed"));
             }
             let before = km.clone();
-            km["run"]["nodes"][k]["approved"] = format!("{date}: {quote}").into();
+            let mut row = crate::host::selected_row(&km, k);
+            row["approved"] = format!("{date}: {quote}").into();
+            crate::host::write_row(&mut km, k, row)?;
             crate::page::save_run_keymap(dir, &lock, p, &mut km)?;
             super::journal(dir, "approve", &before, &km);
         }
@@ -621,14 +623,19 @@ pub(crate) fn move_node(
     } else {
         Some(want)
     };
-    let km = keymap(dir)?;
+    let stored = keymap(dir)?;
+    if ctx.command == "move" {
+        crate::host::check_caller(&stored)?;
+    }
+    let view = crate::host::view(&stored);
+    let km = view.as_ref();
     let entry = &km["nodes"][k];
     let ident = entry["identifier"]
         .as_str()
         .ok_or_else(|| format!("{k}: not loaded"))?;
     let scope = workspace(i, p)?;
     let require = || -> Result<(), String> {
-        if let Some(c) = current_claims(i, p, &km)? {
+        if let Some(c) = current_claims(i, p, km)? {
             let held = c["claims"]
                 .as_array()
                 .and_then(|a| a.iter().find(|v| v["node"] == k))
@@ -647,7 +654,7 @@ pub(crate) fn move_node(
         require()?;
     }
     if want == wait
-        && let Some(c) = current_claims(i, p, &km)?
+        && let Some(c) = current_claims(i, p, km)?
     {
         let mut runner = if c["role"] != "owner"
             && matches!(
@@ -683,7 +690,7 @@ pub(crate) fn move_node(
     }
     let mut notes = vec![];
     if force.is_none() {
-        let (fail, msg) = guard(ctx, &km, n, want, note, issue)?;
+        let (fail, msg) = guard(ctx, km, n, want, note, issue)?;
         if !fail.is_empty() {
             for f in fail {
                 println!("FAIL {f}");
@@ -783,7 +790,8 @@ pub(crate) fn move_node(
     }
     {
         let _lock = PlanLock::acquire(dir, None).map_err(|e| e.to_string())?;
-        if let Err(e) = crate::local::record_status(dir, ctx.command, &km["run"], k, old, want) {
+        if let Err(e) = crate::local::record_status(dir, ctx.command, &stored["run"], k, old, want)
+        {
             eprintln!("warn: journal: {e}");
         }
     }
@@ -803,7 +811,7 @@ pub(crate) fn move_node(
             .join(" + ")
     );
     if matches!(want, "Merged" | "Done" | "Canceled")
-        && super::shared(&km)
+        && super::shared(km)
         && let Err(e) = crate::page::update_claim(i, scope, &km["collab"], k, None)
     {
         eprintln!("warn {k}: could not release claim: {e}");
@@ -855,7 +863,7 @@ pub(crate) fn move_node(
         comment(&mut linear, &entry["id"], &notes.join("\n\n"))?;
     }
     if want == "Done" && n["kind"] == "ship-point" {
-        let all = snapshot(i, p, &km)?;
+        let all = snapshot(i, p, km)?;
         for task in p["nodes"]
             .as_array()
             .into_iter()

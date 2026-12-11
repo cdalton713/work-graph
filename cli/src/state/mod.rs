@@ -367,6 +367,25 @@ pub fn journal_entries(dir: &Path) -> io::Result<(Vec<Value>, usize)> {
         for line in content.lines().filter(|line| !line.trim().is_empty()) {
             let entry = serde_json::from_str::<Value>(line).ok().filter(|v| {
                 let kind = v.get("kind").map_or(Some("run"), Value::as_str);
+                match kind {
+                    Some("hosted-generation") => {
+                        return v["hosts"]
+                            .as_array()
+                            .is_some_and(|hosts| hosts.iter().all(Value::is_string));
+                    }
+                    Some("hosted-baseline") => {
+                        return v["host"].is_string()
+                            && v["nodes"].is_object()
+                            && v["effort"].is_object();
+                    }
+                    Some("hosted") => {
+                        return v["host"].is_string()
+                            && v["key"].is_string()
+                            && v.get("row")
+                                .is_some_and(|row| row.is_null() || row.is_object());
+                    }
+                    _ => {}
+                }
                 matches!(
                     kind,
                     Some("run" | "status" | "claim" | "issue" | "baseline")

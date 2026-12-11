@@ -26,6 +26,9 @@ pub struct Effort<'a> {
 impl<'a> Effort<'a> {
     pub fn read(install: &'a Installation, dir: &'a Path) -> Result<Self> {
         crate::page::refresh_workflow(install, dir, false)?;
+        Self::read_local(install, dir)
+    }
+    pub(super) fn read_local(install: &'a Installation, dir: &'a Path) -> Result<Self> {
         Ok(Self {
             install,
             dir,

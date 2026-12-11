@@ -96,6 +96,7 @@ pub(super) fn names(
     };
     let mut parent = parent.to_owned();
     let mut lower = format!("origin/{parent}");
+    let km = crate::host::view(km);
     let row = &km["run"]["nodes"][key];
     if row["branch"].is_string() {
         parent = field(row, "parent")?.into();

@@ -1034,14 +1034,16 @@ pub(crate) fn save_run_keymap(
         return effort.save_keymap(km);
     }
     let before = effort.keymap()?;
-    if let Some(rows) = km["run"]["nodes"].as_object() {
+    let after_view = crate::host::view(km);
+    let before_view = crate::host::view(&before);
+    if let Some(rows) = after_view["run"]["nodes"].as_object() {
         let mut changes = Vec::new();
         for (key, row) in rows {
             if km["nodes"].get(key).is_none() {
                 continue;
             }
             for field in ["branch", "pr"] {
-                if truthy(&row[field]) && before["run"]["nodes"][key][field] != row[field] {
+                if truthy(&row[field]) && before_view["run"]["nodes"][key][field] != row[field] {
                     changes.push((key.clone(), field, row[field].clone()));
                 }
             }
@@ -1200,11 +1202,34 @@ pub(crate) fn refresh_workflow(
     dir: &Path,
     applying: bool,
 ) -> Result<()> {
-    if !truthy(&crate::state::load_keymap(dir).map_err(|e| e.to_string())?["collab"]) {
+    refresh_workflow_inner(installation, dir, applying, false)
+}
+
+pub(crate) fn refresh_admitted(
+    installation: &crate::linear::Installation,
+    dir: &Path,
+) -> Result<()> {
+    refresh_workflow_inner(installation, dir, false, true)
+}
+
+fn refresh_workflow_inner(
+    installation: &crate::linear::Installation,
+    dir: &Path,
+    applying: bool,
+    admit: bool,
+) -> Result<()> {
+    let keymap = crate::state::load_keymap(dir).map_err(|e| e.to_string())?;
+    if admit {
+        crate::host::check_caller(&keymap)?;
+    }
+    if !truthy(&keymap["collab"]) {
         return Ok(());
     }
     let lock = installation.lock(dir)?;
     let local = lock.read()?;
+    if admit {
+        crate::host::check_caller(&local.keymap)?;
+    }
     let scope = local.plan["effort"]["workspace"]
         .as_str()
         .or_else(|| installation.workspaces().first()?.get("id")?.as_str())

@@ -1,6 +1,7 @@
 //! Agent host selection and capabilities.
 
 mod orca;
+mod storage;
 #[cfg(feature = "testhost")]
 mod testhost;
 
@@ -16,6 +17,8 @@ use std::{
     path::{Path, PathBuf},
     sync::OnceLock,
 };
+pub use storage::{HOST_SUPPORT_SINCE, open_hosts, rows, view, write_row};
+pub(crate) use storage::{check_caller, remove_row, rollback_guard, selected_row};
 
 pub const AGENT_KINDS: [&str; 2] = ["codex", "claude"];
 const MARKER_PATH: &str = ".local/state/work-graph/hosts.json";

@@ -210,12 +210,24 @@ pub(crate) fn install() -> Result<Lines> {
                     Err(error) if error.is::<fetch::Offline>() => {
                         notices.push(("warn".into(), format!("egm: {error}")));
                     }
-                    result => notices.extend(result?),
+                    result => merge_later(&mut notices, result?),
                 }
             }
         }
         Ok(notices)
     })
+}
+
+/// Bundled install and the EGM update each reconcile links, so both report
+/// the same skip. The later pass sees the final state: its line for a subject
+/// (the text before the first ": ", such as `skip grilling (claude)`) replaces
+/// the earlier one.
+fn merge_later(notices: &mut Lines, later: Lines) {
+    fn subject(text: &str) -> &str {
+        text.split_once(": ").map_or(text, |(subject, _)| subject)
+    }
+    notices.retain(|(_, text)| !later.iter().any(|(_, new)| subject(new) == subject(text)));
+    notices.extend(later);
 }
 
 fn install_bundled(store: &Store) -> Result<Lines> {
@@ -287,7 +299,7 @@ pub(crate) fn background(
             vec![]
         };
         if claim()? {
-            notices.extend(check_egm(&store)?);
+            merge_later(&mut notices, check_egm(&store)?);
         }
         Ok(notices)
     })
@@ -476,4 +488,34 @@ pub fn command(mut args: impl Iterator<Item = OsString>) -> Option<ExitCode> {
             ExitCode::FAILURE
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(text: &str) -> (String, String) {
+        ("ok".into(), text.into())
+    }
+
+    #[test]
+    fn a_later_notice_replaces_the_earlier_one_for_the_same_skill_and_agent() {
+        let mut notices = vec![
+            line("skip grilling (claude): user-managed at /home/.claude/skills/grilling."),
+            line("skip grilling (codex): user-managed at /home/.agents/skills/grilling."),
+        ];
+        merge_later(
+            &mut notices,
+            vec![line(
+                "skip grilling (claude): user-managed at /plugins/egm.",
+            )],
+        );
+        assert_eq!(
+            notices,
+            [
+                line("skip grilling (codex): user-managed at /home/.agents/skills/grilling."),
+                line("skip grilling (claude): user-managed at /plugins/egm."),
+            ]
+        );
+    }
 }

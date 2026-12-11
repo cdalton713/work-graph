@@ -774,8 +774,8 @@ bundled skills of that version and reconciles the links.
     link, regular files and folders only, at most 5,000 files.
 4.  Check: each `skills/egm-*/SKILL.md` has a matching `name`, and the
     persona and standard files of A6 exist.
-5.  Make the tree read-only, rename it into place, switch `previous` to the
-    old tree and `current` to the new, then reconcile the links.
+5.  Rename the tree into place and make it read-only. Switch `previous` to
+    the old tree and `current` to the new, then reconcile the links.
 6.  On any failure: delete the scratch tree, keep `current`, and record the
     error in `sources.json`; `wg skills` and `wg update status` show it.
 

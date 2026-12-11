@@ -274,6 +274,39 @@ fn update_keeps_the_previous_tag() {
 }
 
 #[test]
+fn update_prunes_and_uninstall_removes_read_only_egm_trees() {
+    let home = Home::new();
+    let egm = home.store().join("egm");
+    for tag in ["v1", "v2", "v3"] {
+        home.install_tag(tag);
+        assert_eq!(
+            fs::metadata(egm.join(tag)).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+    }
+    assert!(!egm.join("v1").exists());
+    assert_eq!(
+        fs::read_link(egm.join("previous")).unwrap(),
+        Path::new("v2")
+    );
+    home.assert_current("v3");
+
+    let output = home.serve(BTreeMap::new(), &["skills", "--uninstall"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!home.store().exists());
+    for folder in [".claude/skills", ".agents/skills"] {
+        assert!(
+            home.0
+                .path()
+                .join(folder)
+                .join("egm-example")
+                .symlink_metadata()
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn bad_checksum_preserves_current() {
     let home = Home::new();
     home.install_tag("v1");

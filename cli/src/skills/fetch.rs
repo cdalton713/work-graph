@@ -447,13 +447,24 @@ fn install_candidate(
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        make_read_only(stage)?;
-        fs::rename(stage, &destination)?;
+        // macOS can reject a rename of a write-disabled directory.
+        // Move the tree first and make it read-only before switching current.
+        fs::rename(stage, &destination).map_err(|error| {
+            format!(
+                "could not move EGM package from {} to {}: {error}",
+                stage.display(),
+                destination.display()
+            )
+        })?;
+        make_read_only(&destination).map_err(|error| {
+            format!(
+                "could not make EGM package {} read-only: {error}",
+                destination.display()
+            )
+        })?;
         previous.switch(root, scratch.path(), tag, finish)
     })();
-    if stage.exists() {
-        remove_tree(stage)?;
-    } else if result.is_err() && pointer(root, "current")?.as_deref() != Some(tag) {
+    if !stage.exists() && result.is_err() && pointer(root, "current")?.as_deref() != Some(tag) {
         remove_tree(&destination)?;
     }
     result
@@ -479,7 +490,7 @@ pub(super) fn update(
         let (tag, stage) =
             if let Some(tag) = pin.filter(|tag| Some(*tag) == former.previous.as_deref()) {
                 (tag.to_owned(), None)
-            } else if let Some(candidate) = stage_release(&root, scratch.path(), &former, pin)? {
+            } else if let Some(candidate) = stage_release(scratch.path(), &former, pin)? {
                 candidate
             } else {
                 record.write(store, &mut sources, "up to date".into())?;
@@ -525,7 +536,6 @@ pub(super) fn update(
 }
 
 fn stage_release(
-    root: &Path,
     scratch: &Path,
     former: &Selection,
     pin: Option<&str>,
@@ -567,11 +577,9 @@ fn stage_release(
     if former.previous.as_deref() == Some(tag) {
         return Ok(Some((release.tag_name, None)));
     }
-    // Rename within one parent so the read-only package does not need
-    // write access to change its parent directory.
     let stage = tempfile::Builder::new()
         .prefix(SCRATCH_PREFIX)
-        .tempdir_in(root)?;
+        .tempdir_in(scratch)?;
     unpack(
         &client,
         &format!("{upstream}/{repository}"),

@@ -33,6 +33,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import shutil
 import ssl
@@ -827,7 +828,7 @@ def run_case(case, binary, tracer, probe=None, *, contract):
                     # TimeoutExpired keeps bytes, even for text=True.
                     def tail(data):
                         return (data or b"").decode(errors="replace")[-2000:]
-                    raise RuntimeError(f"{case['name']} step {step + 1}{replay}: wg {args[0]} did not exit in {limit:g} s; "
+                    raise RuntimeError(f"{case['name']} step {step + 1}{replay}: wg {shlex.join(args)} did not exit in {limit:g} s; "
                                        f"stdout: {tail(error.stdout)!r}; stderr: {tail(error.stderr)!r}") from None
         assert not service.errors, service.errors
         calls = Counter(tuple(call["argv"][:2]) for trace in traces for call in trace["orca"])
@@ -858,29 +859,37 @@ def probe_timeouts(runs, expected):
     # Concurrent fixture setup competes for CPU with the timed prefix commands.
     # Release the slot once the selected call starts so its stall still overlaps other probes.
     preparing = BoundedSemaphore(4)
+    case_limits = {case["name"]: case.get("limit", 20) for case in read(GOLDEN / "cases.json")}
 
     def observe(task):
         name, binary, step, index, call, ceiling = task
         command = [sys.executable, __file__, "--binary", str(binary), "--probe",
                    name, str(step), str(index), str(ceiling)]
+        where = f"{name} step {step + 1}, Orca call {index + 1}"
+        # Setup (the fixture and the replayed steps) and the measurement each have their own deadline,
+        # so a slow setup cannot cut off a valid measurement.
+        setup = 60 + step * case_limits[name] * PROBE_REPLAY_FACTOR
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as child:
             ready = Path(tmp) / "ready"
             with preparing:
-                deadline = time.monotonic() + ceiling + 110
+                deadline = time.monotonic() + setup
                 process = child.enter_context(subprocess.Popen(
                     command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     env=os.environ | {"WG_TRACE_READY_FILE": str(ready)},
                 ))
                 while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
                     time.sleep(.02)
+            phase, limit = ("setup", setup) if not ready.exists() and process.poll() is None else ("measurement", ceiling + 110)
+            if phase == "measurement":
+                deadline = time.monotonic() + limit
             try:
                 stdout, stderr = process.communicate(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 process.kill()
-                process.communicate()
-                raise
+                _, stderr = process.communicate()
+                raise RuntimeError(f"{where}: the probe {phase} did not finish in {limit} s; stderr: {stderr[-2000:]}") from None
             if process.returncode:
-                raise RuntimeError(f"{name} step {step + 1}, Orca call {index + 1}: {stderr}")
+                raise RuntimeError(f"{where}: {stderr}")
             call["timeout_class"] = stdout.strip()
 
     print(f"Measuring {len(short)} short and {len(long)} long Orca calls", flush=True)

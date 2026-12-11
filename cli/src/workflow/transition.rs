@@ -76,6 +76,12 @@ pub(super) fn approve(
             let host = host.to_owned();
             let mut row = row.clone();
             row["approved"] = format!("{date}: {quote}").into();
+            if km["run"]["effort"]["plan_review_seen"] == "on"
+                && row["graph_seen"].is_string()
+                && row["readiness_seen"].is_string()
+            {
+                row["readiness_approved"] = super::plan_review::approval_digest(&row).into();
+            }
             crate::host::write_row(&mut km, &host, k, row)?;
             crate::page::save_run_keymap(dir, &lock, p, &mut km)?;
             super::journal(dir, "approve", &before, &km);

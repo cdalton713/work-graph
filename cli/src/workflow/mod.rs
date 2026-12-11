@@ -44,7 +44,9 @@ fn status(issue: &Value, human: &str) -> Result<String, String> {
     Ok(name.to_owned())
 }
 
-const ISSUES: &str = "query($ids:[ID!]){issues(first:25,includeArchived:true,filter:{id:{in:$ids}}){nodes{id identifier url sortOrder title team{id} project{id} projectMilestone{id} state{name type} archivedAt labels(first:100){nodes{id name}} relations(first:50,includeArchived:true){nodes{id type relatedIssue{id}} pageInfo{hasNextPage endCursor}}}}}";
+const ISSUE_ROWS: &str = "issues(first:25,includeArchived:true,filter:{id:{in:$ids}}){nodes{id identifier url sortOrder title team{id} project{id} projectMilestone{id} state{name type} archivedAt labels(first:100){nodes{id name}} relations(first:50,includeArchived:true){nodes{id type relatedIssue{id}} pageInfo{hasNextPage endCursor}}}}";
+const DISPATCH_DESIGN: &str =
+    "issue(id:$id){description project{labels(first:50){nodes{name parent{name}}}}}";
 
 pub fn snapshot(
     installation: &Installation,
@@ -59,6 +61,26 @@ pub(crate) fn snapshot_using(
     keymap: &Value,
     connect: impl FnOnce() -> Result<Linear, String>,
 ) -> Result<Snapshot, String> {
+    read_snapshot(installation, keymap, None, connect).map(|(snapshot, _)| snapshot)
+}
+
+pub(crate) fn dispatch_snapshot(
+    installation: &Installation,
+    plan: &Value,
+    keymap: &Value,
+    issue_id: &str,
+) -> Result<(Snapshot, Value), String> {
+    read_snapshot(installation, keymap, Some(issue_id), || {
+        client(installation, plan)
+    })
+}
+
+fn read_snapshot(
+    installation: &Installation,
+    keymap: &Value,
+    design_for: Option<&str>,
+    connect: impl FnOnce() -> Result<Linear, String>,
+) -> Result<(Snapshot, Value), String> {
     let nodes = keymap["nodes"]
         .as_object()
         .filter(|m| !m.is_empty())
@@ -69,8 +91,17 @@ pub(crate) fn snapshot_using(
         .map(|node| node["id"].as_str().ok_or("missing issue id"))
         .collect::<Result<Vec<_>, _>>()?;
     let mut live = BTreeMap::new();
-    for chunk in ids.chunks(25) {
-        let answer = client.request(ISSUES, json!({"ids":chunk}))?;
+    let mut design = Value::Null;
+    let issues = format!("query($ids:[ID!]){{{ISSUE_ROWS}}}");
+    for (index, chunk) in ids.chunks(25).enumerate() {
+        let answer = if let Some(id) = design_for.filter(|_| index == 0) {
+            let query = format!("query($ids:[ID!],$id:String!){{{ISSUE_ROWS} {DISPATCH_DESIGN}}}");
+            let mut answer = client.request(&query, json!({"ids":chunk,"id":id}))?;
+            design = answer["issue"].take();
+            answer
+        } else {
+            client.request(&issues, json!({"ids":chunk}))?
+        };
         for issue in answer["issues"]["nodes"]
             .as_array()
             .ok_or("invalid issues response")?
@@ -88,7 +119,7 @@ pub(crate) fn snapshot_using(
             statuses.insert(key.clone(), status(issue, human)?);
         }
     }
-    Ok(Snapshot { live, statuses })
+    Ok((Snapshot { live, statuses }, design))
 }
 
 pub fn current_claims(
@@ -142,7 +173,8 @@ fn shared(keymap: &Value) -> bool {
     keymap["collab"].as_object().is_some_and(|m| !m.is_empty())
 }
 
-mod levels;
+pub(crate) mod levels;
+pub(crate) mod plan_review;
 
 pub(crate) use settings::agent as write_agent_settings;
 pub(crate) use transition::{Workflow, move_node};

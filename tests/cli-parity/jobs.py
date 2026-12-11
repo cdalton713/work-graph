@@ -120,6 +120,7 @@ print(json.dumps(r))
     project_updates = []
     released = []
     cleanup_claims = []
+    design_reads = []
     reject_receipt = True
     reject_review_move = True
     def post(h):
@@ -133,7 +134,12 @@ print(json.dumps(r))
             if action=="uncertain":return h.reply({})
             return h.reply({"action":action})
         q=data["query"];v=data["variables"]
-        if "issues(first:25" in q:r={"issues":page(i for i in [issue,below_issue] if i["id"] in v["ids"])}
+        if "issues(first:25" in q:
+            r={"issues":page(i for i in [issue,below_issue] if i["id"] in v["ids"])}
+            if "issue(id:$id)" in q:
+                assert v["id"] == issue["id"]
+                design_reads.append("snapshot")
+                r["issue"]={"description":"Research the test case.","project":{"labels":page([])}}
         elif "projectStatuses{" in q:
             status={"id":"planned","type":"planned","createdAt":"group-b"}
             target={"id":"started-b","name":"In Progress","type":"started","createdAt":"group-b"}
@@ -158,7 +164,9 @@ print(json.dumps(r))
                 label_ops.append(("add",inp["addedLabelIds"]))
                 issue["labels"]=page([{"id":"new","name":"agent:codex"}])
             r={"issueUpdate":{"success":True}}
-        elif "description" in q:r={"issue":{"description":"Research the test case."}}
+        elif "description" in q:
+            design_reads.append("standalone")
+            r={"issue":{"description":"Research the test case."}}
         elif "commentCreate(" in q:
             if v["i"]["body"].startswith("Claimed:") and reject_receipt:
                 reject_receipt=False
@@ -204,7 +212,9 @@ print(json.dumps(r))
         with excluded.open("a") as f:f.write("\n/.codex/config.toml\n")
         settings_file.write_text('model = "existing"\n')
         run("dispatch","a","--model","fixture-model","--effort","high")
+        design_reads.clear()
         printed=run("dispatch","a","--worktree",str(work)).stdout.splitlines()
+        assert design_reads == ["snapshot"], design_reads
         argv=shlex.split(next(line for line in printed if line.startswith("  orca ")))
         assert argv[argv.index("--task-title")+1]=="EX-1: Owner's first job"
         assert argv[argv.index("--spec-file")+1]==str((wgd(core)/"specs/a.md").resolve())

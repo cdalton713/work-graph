@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use workflow::levels::Level;
 
 pub(crate) fn send_orca_reply(
     ask: &str,
@@ -46,44 +47,64 @@ pub(crate) fn send_orca_reply(
 fn note(a: &mut Actions, l: &str, s: String) {
     a.lines.push((l.into(), s))
 }
-fn label<'a>(labels: &'a [Value], group: &str, default: &'a str) -> &'a str {
-    labels
+const LEVELS: [(Level, &str, &str, bool); 3] = [
+    (Level::Autonomy, "autonomy_seen", "autonomy", true),
+    (Level::Review, "review_seen", "review", false),
+    (Level::PlanReview, "plan_review_seen", "plan-review", true),
+];
+pub(super) fn quiet_level(field: &str) -> bool {
+    LEVELS
         .iter()
-        .find(|l| {
-            l["parent"]["name"]
-                .as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case(group))
-        })
-        .and_then(|l| l["name"].as_str())
-        .map(|s| s.strip_prefix("review:").unwrap_or(s))
-        .unwrap_or(default)
+        .any(|(_, key, _, quiet)| *quiet && *key == field)
+}
+fn action_levels(e: &mut Effort, labels: &[Value]) {
+    for (level, field, _, _) in LEVELS {
+        e.km["run"]["effort"][field] = level.read(labels).into();
+    }
 }
 fn levels(e: &mut Effort, a: &mut Actions, labels: &[Value], record: bool) -> Result<()> {
     let human = text(&e.install.config.settings()["human"]);
     let mut lines = vec![];
     let mut fields = vec![];
-    for (group, field, verb, default) in [
-        ("autonomy", "autonomy_seen", "autonomy", "standard"),
-        ("review", "review_seen", "review", "thorough"),
-    ] {
-        let value = label(labels, group, default);
+    for (level, field, verb, _) in LEVELS {
+        let value = level.read(labels);
         let old = e.km["run"]["effort"][field].as_str();
         if old != Some(value) {
-            fields.push((field, json!(value)))
+            if matches!(level, Level::PlanReview) {
+                if record {
+                    crate::jobs::lifecycle::Context {
+                        dir: e.dir,
+                        install: e.install,
+                        plan: &e.plan,
+                    }
+                    .save("plan-review", |km| {
+                        workflow::plan_review::set_mode(km, value);
+                        Ok(())
+                    })?;
+                }
+            } else {
+                fields.push((field, json!(value)));
+            }
         }
         let changed = old.is_some_and(|s| s != value);
         let detail = if changed {
-            let (noun, rule) = if group == "autonomy" {
+            let (noun, rule) = if matches!(level, Level::Autonomy) {
                 (
                     "autonomy level",
                     format!("from now on act as references/autonomy.md says for {value}"),
                 )
-            } else {
+            } else if matches!(level, Level::Review) {
                 (
                     "review effort",
                     format!(
                         "from now on review each PR that has not passed its review gate as review-and-merge.md \"Review effort\" says for {value}"
                     ),
+                )
+            } else {
+                (
+                    "plan review",
+                    "report the change in the next status line and follow the review actions"
+                        .into(),
                 )
             };
             format!(
@@ -97,6 +118,9 @@ fn levels(e: &mut Effort, a: &mut Actions, labels: &[Value], record: bool) -> Re
             if changed { "do" } else { "note" }.into(),
             format!("{verb} @effort -: {detail}"),
         ));
+        if changed && matches!(level, Level::PlanReview) {
+            lines.push(("note".into(), format!("plan-review @effort -: {value}")));
+        }
     }
     let paused =
         labels.iter().any(|l| l["name"] == "paused") || e.km["run"]["effort"]["paused"] == "yes";
@@ -120,8 +144,10 @@ fn levels(e: &mut Effort, a: &mut Actions, labels: &[Value], record: bool) -> Re
         fields.push(("resumed", Value::Null));
         a.lines.insert(0,("do".into(),format!("resumed @effort -: {human} resumed this effort on the page; acknowledge it and continue the loop")));
     }
-    if record && !fields.is_empty() {
-        save_fields(e.dir, &fields)?;
+    if record {
+        if !fields.is_empty() {
+            save_fields(e.dir, &fields)?;
+        }
         e.km = crate::state::load_keymap(e.dir)?;
     }
     if a.head != COMPLETE {
@@ -129,6 +155,20 @@ fn levels(e: &mut Effort, a: &mut Actions, labels: &[Value], record: bool) -> Re
         a.lines = lines;
     }
     let row = &e.km["run"]["effort"];
+    if row["plan_review_seen"] == "on" {
+        for kind in ["graph", "readiness"] {
+            if row[format!("{kind}_review_degraded")] == true
+                && let Some(state) = row[format!("{kind}_review_cycle_state")].as_str()
+                && state != "running"
+            {
+                note(
+                    a,
+                    "note",
+                    format!("plan-review @effort -: {kind} review {state} (degraded)"),
+                );
+            }
+        }
+    }
     if matches!(row["health"].as_str(), Some("atRisk" | "offTrack")) {
         note(
             a,
@@ -312,9 +352,8 @@ impl Run<'_> {
             Err(error) => return Ok(self.unavailable(error.to_string())),
         };
         let labels = e.labels()?;
-        let review = label(&labels, "review", "thorough").to_owned();
-        let prior_review = e.km["run"]["effort"]["review_seen"].clone();
-        e.km["run"]["effort"]["review_seen"] = json!(review);
+        let prior_levels = e.km["run"]["effort"].clone();
+        action_levels(&mut e, &labels);
         let mut a = Actions::read(
             &e,
             &snap,
@@ -325,7 +364,7 @@ impl Run<'_> {
                 ReadMode::Next
             },
         )?;
-        e.km["run"]["effort"]["review_seen"] = prior_review;
+        e.km["run"]["effort"] = prior_levels;
         let mut extra = vec![];
         let mut settled = vec![];
         match answers(&e) {
@@ -540,7 +579,15 @@ impl Coordinator for Run<'_> {
                     && !(self.collaborative && matches!(verb, "human" | "answer" | "reply"))
                     && !matches!(
                         verb,
-                        "autonomy" | "review" | "health" | "triage" | "doctor" | "page" | "stale"
+                        "autonomy"
+                            | "review"
+                            | "plan-review"
+                            | "metrics"
+                            | "health"
+                            | "triage"
+                            | "doctor"
+                            | "page"
+                            | "stale"
                     )
                 {
                     hidden += 1;
@@ -667,7 +714,7 @@ pub(super) fn wake_command(dir: &Path) -> Result<u8> {
         Utc::now().timestamp_millis() as f64 / 1000.,
         || {
             let labels = e.labels()?;
-            let autonomy = label(&labels, "autonomy", "standard");
+            let autonomy = Level::Autonomy.read(&labels);
             if autonomy == "supervised" {
                 return Ok(Decision::Skip(format!(
                     "autonomy supervised: {} starts the coordinator",
@@ -698,6 +745,17 @@ pub(super) fn wake_command(dir: &Path) -> Result<u8> {
             {
                 return Ok(Decision::Start(format!("autonomy changed to {autonomy}")));
             }
+            let plan_review = Level::PlanReview.read(&labels);
+            if e.km["run"]["effort"]["plan_review_seen"]
+                .as_str()
+                .unwrap_or("off")
+                != plan_review
+            {
+                return Ok(Decision::Start(format!(
+                    "plan review changed to {plan_review}"
+                )));
+            }
+            action_levels(&mut e, &labels);
             let snap = e.snapshot()?;
             let Ok(current) = workflow::current_claims(e.install, &e.plan, &e.km) else {
                 return Ok(Decision::Skip("nothing to do: claims unavailable".into()));
@@ -737,7 +795,7 @@ impl scheduled::TickServices for Tick<'_> {
         state_path: &Path,
         notify: bool,
     ) -> Result<String> {
-        let e = Effort::read(self.0, dir)?;
+        let mut e = Effort::read(self.0, dir)?;
         if e.km["nodes"].as_object().is_none_or(|n| n.is_empty()) || e.project().is_err() {
             return Ok("skipped: plan is not loaded".into());
         }
@@ -769,7 +827,10 @@ impl scheduled::TickServices for Tick<'_> {
         let outcome = if complete && state[&key]["complete"] == true {
             "skipped: complete".into()
         } else {
-            let a = if complete {
+            let labels = e.labels()?;
+            let before = e.km["run"]["effort"].clone();
+            action_levels(&mut e, &labels);
+            let mut a = if complete {
                 Actions {
                     head: COMPLETE.into(),
                     lines: vec![],
@@ -780,6 +841,8 @@ impl scheduled::TickServices for Tick<'_> {
             } else {
                 Actions::read(&e, &snap, gates, ReadMode::Tick)?
             };
+            e.km["run"]["effort"] = before;
+            levels(&mut e, &mut a, &labels, false)?;
             // Publish reads the keymap first: the alarm's own record must not change it before.
             let published = publish::publish(&e, &a, None, true);
             if notify

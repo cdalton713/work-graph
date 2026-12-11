@@ -86,6 +86,29 @@ test("the project bar keeps one row and gives touch controls room", async ({ pag
   await expect(page.getByRole("option", { name: /Planned project/ })).toBeVisible();
 });
 
+test("project owner can toggle plan review and see when wg has yet to read it", async ({ page }, info) => {
+  const writes: boolean[] = [];
+  await screens.project(page);
+  await page.route("**/api/projects/fixture/plan-review", (route) => {
+    const { on } = route.request().postDataJSON() as { on: boolean };
+    writes.push(on);
+    return route.fulfill({ json: { ok: true, on, queued: 1 } });
+  });
+  const desktop = info.project.name.startsWith("desktop-");
+  const bar = page.locator(".bar");
+  if (!desktop) await bar.getByRole("button", { name: "More", exact: true }).click();
+  const controls = desktop ? bar : page.getByRole("dialog", { name: "Project controls" });
+  const button = controls.getByRole("button", { name: /^Plan review/ });
+  await expect(button).toHaveAttribute("title", /Graph review after the plan loads/);
+  await expect(button).toHaveAttribute("aria-pressed", "false");
+  await button.click();
+  await expect(button).toHaveText("Plan review on, waiting for wg");
+  await expect(button).toHaveAttribute("aria-pressed", "true");
+  await button.click();
+  await expect(button).toHaveText("Plan review off");
+  expect(writes).toEqual([true, false]);
+});
+
 test("a close that the server refuses shows the error and keeps the project open", async ({ page }, info) => {
   test.skip(!info.project.name.startsWith("desktop-"), "The desktop bar shows Close project without the menu.");
   await screens.project(page);

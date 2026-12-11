@@ -243,9 +243,11 @@ class SetupTests(unittest.TestCase):
             self.assertNotIn("teamId", issue[name])
         project = {label["name"]: label for label in self.labels["projectLabels"]}
         self.assertEqual(set(project), {"initiative", "autonomy", "full", "standard", "supervised",
-                                        "review", "review:light", "review:thorough", "review:standard", "paused", "shared"})
+                                        "review", "review:light", "review:thorough", "review:standard", "paused", "shared",
+                                        "plan-review", "plan-review:on"})
         self.assertTrue(all(label["teamId"] == "team" for label in project.values()))
         self.assertEqual(project["review:light"]["parentId"], project["review"]["id"])
+        self.assertEqual(project["plan-review:on"]["parentId"], project["plan-review"]["id"])
         for mutation, names in (
             ("workflowStateCreate", {s["name"] for s in self.states} - {"Triage", "Duplicate"}),
             ("issueLabelCreate", issue),
@@ -357,6 +359,7 @@ AUTONOMY_LINES = wg.autonomy_lines
 wg.autonomy_lines = lambda plan_dir, plan: []
 REVIEW_LINES = wg.review_effort_lines
 wg.review_effort_lines = lambda plan_dir, plan: []
+wg.plan_review_lines = lambda plan_dir: []
 # Likewise the pause label and the answers from the page: CommandTests and AnswerTests use the real ones.
 ANSWER_LINES = wg.answer_lines
 wg.answer_lines = lambda plan_dir: []
@@ -876,7 +879,11 @@ Generated from plan.json by `wg load`. Change plan.json, not this comment."""
             list_issues.assert_not_called()
             status, _ = self.call(wg.status, self.d, self.p, None)
             ready, _ = self.call(wg.ready, self.d, self.p, False)
-        self.assertEqual(wg.load_keymap(self.d), legacy)
+        loaded = wg.load_keymap(self.d)
+        self.assertIn("graph_phases", loaded.pop("run")["effort"])
+        for entry in loaded["nodes"].values():
+            self.assertEqual(set(entry.pop("digest")), {"structure", "text"})
+        self.assertEqual(loaded, legacy)
         self.assertIn("a\tCD-1\tTodo", status)
         self.assertIn("a\tCD-1\ttask", ready)
 
@@ -6095,6 +6102,13 @@ class ReviewEffortTests(DirTests):
         self.assertEqual({k: v for k, v in labels.items() if k.startswith("review_")},
                          {"review_group": "review", "review_prefix": "review:",
                           "review_levels": ["thorough", "standard", "light"], "review_default": "thorough"})
+
+    def test_plan_review_level_and_canonical_digest(self):
+        labels = [{"name": "plan-review:on", "parent": {"name": "Plan-review"}}]
+        self.assertIs(wg.plan_review_label(labels), labels[0])
+        self.assertIsNone(wg.review_label_level(labels[0]["name"]))
+        self.assertEqual(wg.plan_review_digest({"z": "Café", "a": [2, 1]}),
+                         hashlib.sha256(b'{"a": [2, 1], "z": "Caf\\u00e9"}').hexdigest())
 
 
 def utc_text(epoch):

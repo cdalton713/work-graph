@@ -67,6 +67,24 @@ elif sys.argv[1:3]==['worktree','rm']:
     key=sys.argv[4].removeprefix('id:')
     f.write_text(json.dumps([r for r in json.loads(f.read_text()) if r['id']!=key]))
     print('{"result":{}}')
+elif sys.argv[1:3]==['agent','installed']:
+    print('{"ok":true,"result":{"agents":[{"id":"claude"},{"id":"codex"}]}}')
+elif sys.argv[1:3]==['orchestration','worker-start']:
+    spec=Path(sys.argv[sys.argv.index('--spec-file')+1])
+    assert spec.read_text().startswith("WG-PLAN-REVIEW ")
+    recorded = f.parent / ".wg" / "fixture-review-start"
+    if spec.stem == "plan-review-graph-1" and not recorded.exists():
+        recorded.touch()
+        print(json.dumps({"ok": False, "error": {"message": "receipt lost", "data": {
+            "recovery": {"orchestrationRequestId": "replay-graph"}
+        }}}))
+    elif spec.stem == "plan-review-readiness-1-text":
+        print(json.dumps({"ok": False, "error": {"message": "receipt unconfirmed"}}))
+    else:
+        if spec.stem == "plan-review-graph-1" and recorded.read_text() == "":
+            assert sys.argv[sys.argv.index("--retry-request") + 1] == "replay-graph"
+            recorded.write_text("replayed")
+        print(json.dumps({'ok': True, 'result': {'dispatchId': spec.stem}}))
 else:
     sys.exit(1)
 """)
@@ -148,9 +166,19 @@ else:
             data = {"issues": page([dict(issues[uid], relations=page(
                 {"id": a+b, "type": "blocks", "relatedIssue": {"id": b}}
                 for a, b in links if a == uid)) for uid in v["ids"]])}
+            if "issue(id:$id)" in q:
+                data["issue"] = {"description": issues[v["id"]].get("description", "Test the change."),
+                                 "project": {"labels": page(groups[uid] for uid in active_labels)}}
+        elif "issue(id:" in q and "description" in q:
+            data = {"issue": {"description": issues[v["id"]].get("description", "Test the change."),
+                              "project": {"labels": page(groups[uid] for uid in active_labels)}}}
+        elif "issues(first:$limit," in q:
+            data = {"issues": page({"id": uid, "description": issues[uid].get("description", "Test the change.")} for uid in v["ids"])}
         elif "commentCreate(" in q:
             comments.append(v["i"]["body"])
             data = {"commentCreate": {"success": True, "comment": {"id": str(len(comments))}}}
+        elif "commentUpdate(" in q:
+            data = {"commentUpdate": {"success": True, "comment": {"id": v["id"]}}}
         elif "issueRelationCreate(" in q:
             pair = (v["i"]["issueId"], v["i"]["relatedIssueId"])
             assert pair not in links
@@ -245,7 +273,8 @@ else:
         (wgd(work) / "keymap.json").write_text(json.dumps(km))
         for verb, default, levels in [
                 ("autonomy", "standard", ["full", "supervised", "standard"]),
-                ("review-effort", "thorough", ["light", "standard", "thorough"])]:
+                ("review-effort", "thorough", ["light", "standard", "thorough"]),
+                ("plan-review", "off", ["on", "off"])]:
             title = verb.replace("-", " ")
             assert run(verb) == f"{title} {default}\n"
             for level in levels:
@@ -303,8 +332,306 @@ else:
             _, summary, warnings = outcomes.pop()
             assert archives == ["1"] and summary.endswith(": EX-1\n")
             assert "refused to archive EX-2" in warnings and "fixture archive interruption" in warnings
+            refused.clear()
+            archive_error = None
             (wgd(work) / "keymap.json").write_bytes(original)
             (wgd(work) / "journal.jsonl").write_bytes(saved_journal)
+            before = len(outcomes)
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                            "commit", "--no-verify", "--allow-empty", "-qm", "Fixture"], cwd=work, check=True)
+            subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=work, check=True)
+            (wgd(work) / "PLAN.md").write_text("# Fixture\n")
+            keymap_path = wgd(work) / "keymap.json"
+            km = json.loads(original)
+            km["run"]["effort"]["wave"] = "a"
+            km["run"]["nodes"]["a"] = {}
+            issue = issues[km["nodes"]["a"]["id"]]
+            issue["state"] = {"name": "Ready", "type": "unstarted"}
+            issue["labels"] = page([])
+            keymap_path.write_text(json.dumps(km))
+            run("plan-review", "on")
+            # The page changes labels before the coordinator reads them with wg next.
+            standard_label = next(uid for uid, label in groups.items() if label["name"] == "standard")
+            supervised_label = next(uid for uid, label in groups.items() if label["name"] == "supervised")
+            active_labels.remove(standard_label)
+            active_labels.add(supervised_label)
+            km = json.loads(keymap_path.read_bytes())
+            km["run"]["effort"].update(plan_review_seen="off", autonomy_seen="standard")
+            keymap_path.write_text(json.dumps(km))
+            before_starts = list(mutations)
+            run("plan-review", "start", "graph", "--run", code=1)
+            pending = json.loads(keymap_path.read_bytes())["run"]["effort"]
+            assert pending["graph_review_retry_request"] == "replay-graph"
+            assert "reviewer_jobs" not in pending
+            assert pending["plan_review_seen"] == "off" and pending["autonomy_seen"] == "standard"
+            run("plan-review", "reset-start", "graph", "graph", code=2)
+            assert "no unconfirmed reviewer start to reset" in outcomes[-1][2]
+            run("plan-review", "start", "graph", "--run")
+            assert before_starts == mutations, mutations
+            graph = json.loads(keymap_path.read_bytes())["run"]["effort"]
+            assert graph["graph_review_dispatch"] == "plan-review-graph-1"
+            assert graph["reviewer_jobs"] == 1
+            assert "graph_review_retry_request" not in graph
+            denied = run("dispatch", "a", code=1)
+            assert "plan-reviewer @effort: graph review" in denied, denied
+            scope = graph["graph_review_scope"]
+            report = wgd(work) / "evidence" / "plan-review" / "graph-1.json"
+            content = {"kind": "graph", "part": "graph", "round": 1, "scope": scope, "covered": scope, "findings": []}
+            args = ("result", "graph", "--dispatch", graph["graph_review_dispatch"], "--report", str(report))
+            report.write_text(json.dumps(content))
+            run("plan-review", *args[:3], "wrong-dispatch", *args[4:], code=2)
+            assert "does not match a running dispatch" in outcomes[-1][2]
+            report.write_text(json.dumps(content | {"covered": scope[1:]}))
+            run("plan-review", *args, code=2)
+            assert "does not cover" in outcomes[-1][2]
+            report.write_text(json.dumps(content))
+            spec = wgd(work) / "specs" / "plan-review-graph-1.md"
+            body = spec.read_bytes()
+            spec.write_bytes(body + b"changed")
+            run("plan-review", *args, code=2)
+            assert "spec changed" in outcomes[-1][2]
+            spec.write_bytes(body)
+            changed = work / "extra"
+            changed.write_text("reviewer changed the checkout")
+            run("plan-review", *args, code=2)
+            assert "worktree or plan changed" in outcomes[-1][2]
+            changed.unlink()
+            (wgd(work) / "PLAN.md").write_text("# Revised fixture\n")
+            run("plan-review", *args, code=2)
+            assert "worktree or plan changed" in outcomes[-1][2]
+            run("load", "--apply")
+            run("plan-review", *args)
+            effort = json.loads(keymap_path.read_bytes())["run"]["effort"]
+            assert effort["graph_review_state"] == "clean"
+            assert effort["plan_review_seen"] == "off" and effort["autonomy_seen"] == "standard"
+            active_labels.remove(supervised_label)
+            active_labels.add(standard_label)
+            run("plan-review")
+            denied = run("dispatch", "a", code=1)
+            assert "readiness-review @effort" in denied, denied
+            before_starts = list(mutations)
+            run("plan-review", "start", "readiness", "--run", code=1)
+            run("started", "@effort", "part=text", "dispatch=manually-recorded")
+            assert before_starts == mutations, mutations
+            for attempt in ("retry", "fallback"):
+                current = json.loads(keymap_path.read_bytes())
+                current["run"]["effort"]["readiness_text_started_at"] = "2000-01-01T00:00:00Z"
+                keymap_path.write_text(json.dumps(current))
+                run("plan-review", "start", "readiness", "--run", f"--{attempt}")
+            assert before_starts == mutations, mutations
+            for part, suffix in [("code", ""), ("text", "-text")]:
+                path = report.with_name(f"readiness-1{suffix}.json")
+                path.write_text(json.dumps({"kind": "readiness", "part": part, "round": 1,
+                                            "scope": ["a"], "covered": ["a"], "findings": []}))
+                attempt = "-fallback" if part == "text" else ""
+                run("plan-review", "result", "readiness", "--dispatch", f"plan-review-readiness-1{suffix}{attempt}", "--report", str(path))
+                current = json.loads(keymap_path.read_bytes())["run"]
+                assert bool(current["nodes"]["a"].get("readiness_seen")) == (part == "text")
+            assert current["effort"]["readiness_review_state"] == "clean"
+            assert current["effort"]["reviewer_jobs"] == 5
+            assert current["effort"]["reviewer_retries"] == current["effort"]["reviewer_fallbacks"] == 1
+            assert current["nodes"]["a"]["readiness_review_state"] == "clean (degraded)"
+            assert "readiness review: clean (degraded)" in run("status")
+            plan_path = wgd(work) / "plan.json"
+            previous_plan = plan_path.read_bytes()
+            next_plan = json.loads(previous_plan)
+            next(n for n in next_plan["nodes"] if n["key"] == "a")["acceptance"] = "Changed acceptance"
+            plan_path.write_text(json.dumps(next_plan))
+            assert "plan inputs changed" in run("dispatch", "a", code=1)
+            plan_path.write_bytes(previous_plan)
+            run("autonomy", "supervised")
+            assert "approve the graph and readiness review" in run("dispatch", "a", code=1)
+            run("autonomy", "standard")
+            issue["description"] = "Changed after the review."
+            assert "the description changed after the readiness review" in run("dispatch", "a", code=1)
+            assert "readiness_seen" not in json.loads(keymap_path.read_bytes())["run"]["nodes"]["a"]
+
+            def graph_report(findings, code=0):
+                effort = json.loads(keymap_path.read_bytes())["run"]["effort"]
+                round_num = effort["graph_review_round"]
+                scope = effort["graph_review_scope"]
+                path = report.with_name(f"graph-{round_num}.json")
+                path.write_text(json.dumps({"kind": "graph", "part": "graph", "round": round_num,
+                                            "scope": scope, "covered": scope, "findings": findings}))
+                run("plan-review", "result", "graph", "--dispatch", effort["graph_review_dispatch"], "--report", str(path), code=code)
+                return json.loads(keymap_path.read_bytes())["run"]["effort"]
+
+            def expire_graph():
+                km = json.loads(keymap_path.read_bytes())
+                km["run"]["effort"]["graph_review_started_at"] = "2000-01-01T00:00:00Z"
+                keymap_path.write_text(json.dumps(km))
+
+            def finding(name, round1=None, verdict=None):
+                return {"id": name, "nodes": ["a"], "severity": "blocking", "type": "edge",
+                        "finding": "Check the edge", "fix": "Clarify the dependency",
+                        "round1_id": round1, "verdict": verdict}
+
+            next_plan = json.loads(previous_plan)
+            next_plan["phases"][0]["soak"] = "1h"
+            plan_path.write_text(json.dumps(next_plan))
+            run("load", "--apply")
+            run("plan-review", "start", "graph")
+            km = json.loads(keymap_path.read_bytes())
+            snapshot = km["run"]["effort"]["graph_review_snapshot"]
+            km["run"]["effort"]["graph_review_step"] = "start"
+            keymap_path.write_text(json.dumps(km))
+            run("plan-review", "start", "graph", "--run", code=2)
+            assert "no known outcome" in outcomes[-1][2]
+            (work / "reset-note").touch()
+            run("plan-review", "reset-start", "graph", "graph")
+            reset = json.loads(keymap_path.read_bytes())["run"]["effort"]
+            assert (reset["graph_review_step"], reset["graph_review_attempt"]) == ("spec", "first")
+            assert reset["graph_review_snapshot"]["status"] != snapshot["status"]
+            run("plan-review", "start", "graph", "--run")
+            (work / "retry-note").touch()
+            first = graph_report([], code=2)
+            assert "worktree or plan changed" in outcomes[-1][2]
+            expire_graph()
+            run("plan-review", "start", "graph", "--run", "--retry")
+            retry = json.loads(keymap_path.read_bytes())["run"]["effort"]
+            assert retry["graph_review_snapshot"]["status"] != first["graph_review_snapshot"]["status"]
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                            "commit", "--no-verify", "--allow-empty", "-qm", "Changed head"], cwd=work, check=True)
+            graph_report([], code=2)
+            assert "worktree or plan changed" in outcomes[-1][2]
+            expire_graph()
+            active_labels.remove(standard_label)
+            active_labels.add(supervised_label)
+            run("plan-review", "start", "graph", "--run", "--fallback", code=2)
+            assert "no reviewer is eligible" in outcomes[-1][2]
+            assert json.loads(keymap_path.read_bytes())["run"]["effort"]["autonomy_seen"] == "standard"
+            active_labels.remove(supervised_label)
+            active_labels.add(standard_label)
+            run("plan-review", "start", "graph", "--run", "--fallback")
+            effort = graph_report([finding(name) for name in ("fix", "contest", "escalate")])
+            assert effort["graph_review_snapshot"]["head"] != retry["graph_review_snapshot"]["head"]
+            assert effort["graph_review_degraded"] is True
+            cycle = effort["graph_review_cycle"]
+            ids = {name: f"graph-{cycle}-graph-{name}" for name in ("fix", "contest", "escalate")}
+            run("plan-review", "settle", ids["escalate"], "escalate", "--note", "Get a decision", code=2)
+            assert "add and load a decision node" in outcomes[-1][2]
+            next_plan["nodes"].append({"key": "choice", "kind": "decision", "phase": "1", "title": "Choose the dependency"})
+            next_plan["edges"].append({"from": "a", "to": "choice"})
+            plan_path.write_text(json.dumps(next_plan))
+            run("load", "--apply")
+            for name, reason in (("fix", "Added the dependency"), ("contest", "The existing chain suffices"),
+                                 ("escalate", "The decision node records the choice")):
+                run("plan-review", "settle", ids[name], name, "--note", reason)
+            run("plan-review", "start", "graph", "--run")
+            effort = graph_report([finding("still-open", ids["fix"], "still open"),
+                                   finding("resolved", ids["contest"], "contest holds")])
+            assert effort["graph_review_scope"] == ["a"]
+            run("plan-review", "settle", ids["fix"], "contest", "--note", "Contest again", code=2)
+            assert "round 2 findings must be fixed or escalated" in outcomes[-1][2]
+            run("plan-review", "settle", ids["fix"], "fix", "--note", "Verified the correction")
+            capped = json.loads(keymap_path.read_bytes())["run"]
+            assert capped["effort"]["graph_review_state"] == "capped"
+            assert capped["effort"]["graph_review_degraded"] is True
+            assert capped["nodes"]["a"]["graph_review_state"] == "capped (degraded)"
+            run("plan-review", "start", "graph", "--run")
+            effort = graph_report([finding("decision")])
+            run("plan-review", "settle", f"graph-{effort['graph_review_cycle']}-graph-decision", "escalate",
+                "--note", "Let the loaded decision block it")
+            assert json.loads(keymap_path.read_bytes())["run"]["effort"]["graph_review_state"] == "escalated"
+
+            next_plan["phases"][0]["soak"] = "2h"
+            plan_path.write_text(json.dumps(next_plan))
+            run("load", "--apply")
+            run("plan-review", "start", "graph", "--run")
+            next_plan["nodes"].append({"key": "new", "kind": "task", "phase": "1", "lane": "core",
+                                       "title": "New task", "acceptance": "A task added during review"})
+            next_plan["edges"].append({"from": "merge", "to": "new"})
+            plan_path.write_text(json.dumps(next_plan))
+            run("load", "--apply")
+            loaded = json.loads(keymap_path.read_bytes())
+            assert "new" not in loaded["run"]["effort"]["graph_review_scope"]
+            loaded["run"]["effort"]["wave"] = "a,new"
+            keymap_path.write_text(json.dumps(loaded))
+            new_issue = issues[loaded["nodes"]["new"]["id"]]
+            new_issue["state"] = {"name": "Ready", "type": "unstarted"}
+            new_issue["labels"] = page([])
+            denied = run("dispatch", "new", code=1)
+            assert "plan-reviewer @effort: graph review" in denied, denied
+
+            run("plan-review", "off")
+            assert "readiness_review_state" not in json.loads(keymap_path.read_bytes())["run"]["effort"]
+            herdr = wgd(work) / "herdr"
+            herdr.write_text(f"#!{sys.executable}\n" + """import json, sys
+from pathlib import Path
+
+root = Path.cwd().resolve()
+state = root / '.wg/herdr-fixture.json'
+command = sys.argv[3:5]
+args = sys.argv[5:]
+result = {}
+if command == ['worktree', 'list']:
+    result = {'source': {'repo_key': 'repo'}, 'worktrees': [{'path': str(root),
+              'is_linked_worktree': True, 'open_workspace_id': 'workspace'}]}
+elif command == ['tab', 'list']:
+    result['tabs'] = [{'label': json.loads(state.read_text())['name'], 'tab_id': 'tab',
+                      'number': 2, 'pane_count': 1}] if state.exists() else []
+elif command == ['tab', 'create']:
+    name = args[args.index('--label') + 1]
+    cwd = Path(args[args.index('--cwd') + 1])
+    assert cwd == root / '.wg/reviewers' / name
+    worker = json.loads((cwd / '.wg/worker.json').read_text())
+    assert worker['dispatch'] == name and worker['host'] == 'herdr'
+    assert len(list((cwd / '.wg/mail/in').glob('*.json'))) == 1
+    state.write_text(json.dumps({'name': name, 'cwd': str(cwd)}))
+    result = {'tab': {'tab_id': 'tab'}, 'root_pane': {'pane_id': 'pane'}}
+elif command == ['pane', 'list']:
+    result['panes'] = [{'tab_id': 'tab', 'pane_id': 'pane'}]
+elif command == ['pane', 'process-info']:
+    cwd = json.loads(state.read_text())['cwd']
+    result['process_info'] = {'shell_pid': 1, 'foreground_process_group_id': 1,
+                              'foreground_processes': [{'pid': 1, 'cwd': cwd}]}
+elif command in (['agent', 'get'], ['agent', 'list']):
+    saved = json.loads(state.read_text()) if state.exists() else {}
+    agent = dict(saved, pane_id='pane', agent_status='working')
+    if command[1] == 'list':
+        result['agents'] = [agent] if saved.get('started') else []
+    elif saved.get('started'):
+        assert args[0] == saved['name']
+        if not saved.get('checked'):
+            state.write_text(json.dumps(dict(saved, checked=True)))
+            agent.update(agent_status='unknown', launch_pending=True)
+        result['agent'] = agent
+    else:
+        print(json.dumps({'error': {'code': 'agent_not_found', 'message': 'No agent'}}), file=sys.stderr)
+        sys.exit(1)
+elif command == ['agent', 'start']:
+    saved = json.loads(state.read_text())
+    assert not saved.get('started') and args[:3] == [saved['name'], '--kind', 'claude']
+    assert args[-1].startswith('WG-PLAN-REVIEW\\n') and 'wg mail read' in args[-1]
+    state.write_text(json.dumps(dict(saved, started=True)))
+    result['agent'] = dict(saved, pane_id='pane', agent_status='unknown', launch_pending=True)
+else:
+    raise AssertionError(command)
+print(json.dumps({'result': result}))
+""")
+            herdr.chmod(0o755)
+            claude = wgd(work) / "claude"
+            claude.write_text("#!/bin/sh\nexit 0\n")
+            claude.chmod(0o755)
+            env.update(HOME=str(wgd(work)), HERDR_ENV="1", HERDR_CLI_COMMAND=str(herdr),
+                       CLAUDE_CONFIG_DIR=str(wgd(work)), PATH=str(wgd(work)) + os.pathsep + os.defpath)
+            run("plan-review", "on")
+            before_herdr = list(mutations)
+            printed = run("plan-review", "start", "graph")
+            assert "start graph --run" in printed
+            run("plan-review", "start", "graph", "--run", code=2)
+            assert "startup is pending" in outcomes[-1][2], outcomes[-1]
+            reserved = json.loads(keymap_path.read_bytes())["run"]["effort"]["graph_review_mail_start"]
+            assert f"started @effort dispatch={reserved}" in run("plan-review", "start", "graph", "--run")
+            assert before_herdr == mutations
+            assert graph_report([])["graph_review_state"] == "clean"
+            run("plan-review", "off")
+            if (wgd(work) / "journal.1.jsonl").exists():
+                (wgd(work) / "journal.1.jsonl").unlink()
+            keymap_path.write_bytes(original)
+            plan_path.write_bytes(previous_plan)
+            (wgd(work) / "journal.jsonl").write_bytes(saved_journal)
+            del outcomes[before:]
     def stable(value):
         if isinstance(value, dict):
             return {k: stable(v) for k, v in value.items() if k != "time"}

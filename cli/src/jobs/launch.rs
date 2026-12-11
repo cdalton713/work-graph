@@ -1,11 +1,7 @@
 use super::lifecycle::{Context, field, held, receipt, record};
 use super::*;
-use crate::{
-    host::{
-        DispatchCommands, FollowUp, LaneCommands, StartKind, StartRequest, WorkerCommand,
-        for_caller,
-    },
-    workflow::Snapshot,
+use crate::host::{
+    DispatchCommands, FollowUp, LaneCommands, StartKind, StartRequest, WorkerCommand, for_caller,
 };
 use serde_json::json;
 use std::{fs, io::Write};
@@ -115,11 +111,6 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<fs::File, String> {
     dir.lock().map_err(|e| e.to_string())?;
     Ok(dir)
 }
-fn snapshot(ctx: &Context) -> Result<(Value, Snapshot), String> {
-    let km = ctx.admitted_keymap()?;
-    let snap = crate::workflow::snapshot(ctx.install, ctx.plan, &km)?;
-    Ok((km, snap))
-}
 fn print_started(k: &str, row: &Value, job: &str) {
     if job == "dispatch" {
         println!(
@@ -200,8 +191,61 @@ pub(crate) fn start_args(row: &Value, spec: &Path, title: &str) -> Result<Vec<St
     Ok(args)
 }
 
-fn refused_start(ctx: &Context, k: &str, cmd: &str, step: &str) -> Result<(), String> {
-    ctx.change(k, cmd, |r| {
+#[derive(Clone, Copy)]
+pub(crate) enum JobRow<'a> {
+    Node(&'a str),
+    Effort(&'a str),
+}
+impl<'a> From<&'a str> for JobRow<'a> {
+    fn from(key: &'a str) -> Self {
+        Self::Node(key)
+    }
+}
+impl JobRow<'_> {
+    pub(crate) fn read(self, effort: &Value) -> Value {
+        let Self::Effort(prefix) = self else {
+            return Value::Null;
+        };
+        Value::Object(
+            effort
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, value)| {
+                    Some((key.strip_prefix(prefix)?.to_owned(), value.clone()))
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn change(
+        self,
+        ctx: &Context,
+        cmd: &str,
+        edit: impl FnOnce(&mut Value) -> Result<(), String>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Node(key) => ctx.change(key, cmd, edit),
+            Self::Effort(prefix) => ctx.save(cmd, |km| {
+                let effort = &mut km["run"]["effort"];
+                let mut row = self.read(effort);
+                edit(&mut row)?;
+                let fields = effort.as_object_mut().ok_or("invalid effort row")?;
+                fields.retain(|key, _| !key.starts_with(prefix));
+                fields.extend(
+                    row.as_object()
+                        .unwrap()
+                        .iter()
+                        .map(|(key, value)| (format!("{prefix}{key}"), value.clone())),
+                );
+                Ok(())
+            }),
+        }
+    }
+}
+
+fn refused_start(ctx: &Context, target: JobRow<'_>, cmd: &str, step: &str) -> Result<(), String> {
+    target.change(ctx, cmd, |r| {
         if step == "start" {
             r["step"] = "spec".into();
         } else {
@@ -212,17 +256,22 @@ fn refused_start(ctx: &Context, k: &str, cmd: &str, step: &str) -> Result<(), St
     })
 }
 
-pub(crate) fn launch(
+pub(crate) fn launch<'a>(
     ctx: &Context,
-    k: &str,
+    target: impl Into<JobRow<'a>>,
     cmd: &str,
     step: &str,
     row: &Value,
     mut args: Vec<String>,
 ) -> Result<u8, String> {
+    let target = target.into();
+    let k = match target {
+        JobRow::Node(key) => key,
+        JobRow::Effort(_) => "@effort",
+    };
     let replay = row["retry_request"].as_str();
     pending(k, row, step)?;
-    ctx.change(k, cmd, |r| {
+    target.change(ctx, cmd, |r| {
         r["step"] = step.into();
         Ok(())
     })?;
@@ -234,7 +283,7 @@ pub(crate) fn launch(
         Ok(result) => result,
         Err(e) => {
             if replay.is_none() {
-                refused_start(ctx, k, cmd, step)?;
+                refused_start(ctx, target, cmd, step)?;
             }
             println!("FAIL {step}: orca did not run: {e}");
             return Ok(1);
@@ -244,7 +293,7 @@ pub(crate) fn launch(
     if !result.status.success() || answer["ok"] == false || !answer["result"].is_object() {
         let err = &answer["error"];
         if let Some(id) = err["data"]["recovery"]["orchestrationRequestId"].as_str() {
-            ctx.change(k, cmd, |r| {
+            target.change(ctx, cmd, |r| {
                 r["retry_request"] = id.into();
                 Ok(())
             })?;
@@ -253,7 +302,7 @@ pub(crate) fn launch(
             && answer["ok"] == false
             && err["code"].as_str().is_some_and(|c| !c.is_empty())
         {
-            refused_start(ctx, k, cmd, step)?;
+            refused_start(ctx, target, cmd, step)?;
         }
         println!(
             "FAIL {step}: {}",
@@ -275,6 +324,10 @@ pub(crate) fn launch(
         })
         .ok_or("Orca gave no dispatchId")?;
     let fields = json!({"dispatch":dispatch,"task":r["taskId"].as_str().or(row["task"].as_str()),"run_id":r["runId"],"worktree":r["workspace"]});
+    if let JobRow::Effort(prefix) = target {
+        record_review_start(ctx, prefix, dispatch)?;
+        return Ok(0);
+    }
     match record(ctx, k, cmd, &fields) {
         Ok(row) => {
             print_started(k, &row, field(&row, "job")?);
@@ -288,6 +341,45 @@ pub(crate) fn launch(
             Ok(1)
         }
     }
+}
+pub(crate) fn record_review_start(
+    ctx: &Context,
+    prefix: &str,
+    dispatch: &str,
+) -> Result<(), String> {
+    ctx.save("plan-review", |km| {
+        let row = &mut km["run"]["effort"];
+        if !matches!(
+            row[format!("{prefix}step")].as_str(),
+            Some("start" | "spec")
+        ) {
+            return Err("no reviewer start awaits a receipt".into());
+        }
+        row[format!("{prefix}dispatch")] = dispatch.into();
+        row[format!("{prefix}state")] = "running".into();
+        row[format!("{prefix}step")] = "receipt".into();
+        row[format!("{prefix}started_at")] = chrono::Utc::now().to_rfc3339().into();
+        let fields = row.as_object_mut().unwrap();
+        for key in ["retry_request", "mail_start", "start_host"] {
+            fields.remove(&format!("{prefix}{key}"));
+        }
+        let attempt = row[format!("{prefix}attempt")].as_str().unwrap_or_default();
+        let count = match attempt {
+            "retry" => Some("reviewer_retries"),
+            "fallback" => Some("reviewer_fallbacks"),
+            _ => None,
+        };
+        for key in std::iter::once("reviewer_jobs").chain(count) {
+            row[key] = row[key]
+                .as_u64()
+                .unwrap_or_default()
+                .saturating_add(1)
+                .into();
+        }
+        Ok(())
+    })?;
+    println!("started @effort dispatch={dispatch}");
+    Ok(())
 }
 fn with_dispatch_lease(
     ctx: &Context,
@@ -332,21 +424,20 @@ pub(super) fn dispatch(
         return Ok(1);
     }
     if let Err(problem) = ctx.node(k) {
-        snapshot(ctx)?;
+        crate::workflow::snapshot(ctx.install, ctx.plan, &ctx.admitted_keymap()?)?;
         return Err(problem);
     }
     let _lock = job_lock(ctx)?;
-    let (stored, snap) = snapshot(ctx)?;
+    let stored = ctx.admitted_keymap()?;
+    let id = field(&stored["nodes"][k], "id")?;
+    let (snap, design) = crate::workflow::dispatch_snapshot(ctx.install, ctx.plan, &stored, id)?;
     let km = crate::host::view(&stored);
     let node = ctx.node(k)?;
     if !matches!(node["kind"].as_str(), Some("task" | "spike")) || node["role"] == "integration" {
         return Err(format!("{k}: only a task or a spike gets a worker"));
     }
     let entry = &km["nodes"][k];
-    let issue = snap
-        .live
-        .get(field(entry, "id")?)
-        .ok_or("issue not found")?;
+    let issue = snap.live.get(id).ok_or("issue not found")?;
     let row = &km["run"]["nodes"][k];
     let mine =
         row["job"] == "dispatch" && matches!(row["state"].as_str(), Some("creating" | "starting"));
@@ -428,6 +519,16 @@ pub(super) fn dispatch(
                 return Ok(1);
             }
         }
+    }
+    if !design.is_object() {
+        return Err("missing dispatch issue design".into());
+    }
+    if let Err(error) = crate::workflow::plan_review::dispatch_gate(ctx, &km, k, entry, &design) {
+        if error.starts_with("FAIL ") {
+            println!("{error}");
+            return Ok(1);
+        }
+        return Err(error);
     }
     if path.is_some() {
         ctx.lease(&km, k)?;
@@ -549,7 +650,7 @@ pub(super) fn dispatch(
         if !retry {
             apply_worker_settings(ctx, &row);
         }
-        let spec = spec(ctx, k, entry, issue, &row, None, !retry)?;
+        let spec = spec(ctx, k, entry, issue, &row, None, (!retry, Some(&design)))?;
         let title = format!("{}: {}", field(entry, "identifier")?, field(node, "title")?);
         let host = for_caller();
         let request = StartRequest::new(&row, &spec, &title, StartKind::Dispatch)?;
@@ -581,7 +682,7 @@ fn spec(
     issue: &Value,
     row: &Value,
     follow: Option<(&str, &str, &str, bool)>,
-    write: bool,
+    (write, design): (bool, Option<&Value>),
 ) -> Result<PathBuf, String> {
     let dir = ctx.dir.canonicalize().map_err(|e| e.to_string())?;
     let folder = crate::state::files(&dir).join("specs");
@@ -668,15 +769,19 @@ fn spec(
         task = format!("Ask and finish with the commands of your worker protocol.\n\n{task}");
     }
     if follow.is_none() || follow.is_some_and(|f| f.3) {
-        let design = ctx.request(
-            "query($id:String!){issue(id:$id){description}}",
-            json!({"id":entry["id"]}),
-        )?;
-        let description = design["issue"]["description"].as_str().unwrap_or("");
-        let notes =
-            regex::Regex::new(r"(?ms)^\+\+\+ Agent notes\n\nwork-graph node .*?^\+\+\+[ \t]*$")
-                .unwrap();
-        let description = notes.replace_all(description, "");
+        let fetched;
+        let design = if let Some(design) = design {
+            design
+        } else {
+            fetched = ctx.request(
+                "query($id:String!){issue(id:$id){description}}",
+                json!({"id":entry["id"]}),
+            )?["issue"]
+                .take();
+            &fetched
+        };
+        let description = design["description"].as_str().unwrap_or("");
+        let description = crate::workflow::plan_review::clean_description(description);
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
         let mut body = format!(
             "Written by `wg dispatch` at {now}: a copy of Linear issue `{ident}` and of the node `{k}` of plan.json. The issue stays the record.\n\n{task}\n\n## Design\n\n{}\n\n## Node card",
@@ -726,7 +831,7 @@ fn spec(
     }
     Ok(path)
 }
-fn write_spec(path: &Path, body: &str) -> Result<(), String> {
+pub(crate) fn write_spec(path: &Path, body: &str) -> Result<(), String> {
     let parent = path.parent().ok_or("missing spec directory")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
@@ -1095,7 +1200,7 @@ pub(super) fn claim(
         &issue,
         &row,
         Some((job, work.as_deref().unwrap_or(""), &restack, fresh)),
-        !row["retry_request"].is_string(),
+        (!row["retry_request"].is_string(), None),
     )?;
     let title = format!("{}: {}", field(entry, "identifier")?, field(node, "title")?);
     let subject;

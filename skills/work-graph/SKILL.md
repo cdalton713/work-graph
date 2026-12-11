@@ -30,7 +30,7 @@ Load `stax` and `orchestration` when a step names their commands. Read `<cmd> --
 - `wg load --apply` sets the manual sort order of each issue in the plan's team to the run order. Never drag issues by hand in a work-graph project; the next load resets them.
 - Every status change is a `wg` command (also for ENG nodes), in the same step as its work: `wg done` at each `worker_done`, `wg move` at each merge and each answer, before you start the next node. A status behind the work makes `wg next` and the page wrong. When `wg` refuses a false status (`Merged` with an open PR, a `Done` `ops` node with no evidence), fix the cause that it prints. Use `wg move … --force "<reason>"` only on the human's word. A move to `Merged` or `Done` also removes the node's Orca worktree (jobs.md "Worktree cleanup").
 - `wg dispatch` and `wg claim` add a claim, and `wg done` removes it. Workers move only their own issue, and only to `Needs <human>`. The coordinator makes the moves to `In Review`, `Ready to Merge`, and `Merged` with `wg done` and `wg move`, because `wg` checks each one.
-- Reviews never stop other work. A lane node stacks on the node below it as soon as that node is code done, while the wave review of the node below runs. A wave moves on at code done. The only review gate is the merge request of the reviewed PR.
+- A lane node stacks on the node below it as soon as that node is code done, while the wave review of the node below runs. A wave moves on at code done. With plan-review mode on, the graph review and the readiness review also hold dispatch for the nodes they cover. The PR review gates its merge request.
 - Never ask the human to approve a graph, a design, a wave, or a first PR, unless the level is `supervised`. Their request for the effort is the go: plan, refine, dispatch, review, and report your choices. Only merges, deploys, `ops` nodes (except `"by": "coordinator"`), and `decision` nodes are theirs; at level `full`, fewer are. When each open line is `wait human`, say once what you wait for, and do nothing in their place.
 - Orca liveness decides if a worker is dead, never a claim label. Reuse a worktree only after Orca shows its last worker exited.
 - Update the `PLAN.md` flowchart in the same step as each graph change. `PLAN.md` has no log: history goes to Linear comments.
@@ -70,7 +70,7 @@ Set `effort.initiative` (graph.md "Initiatives"). Write `<plan-dir>/.wg/PLAN.md`
 - 2+ PRs in a phase: a merge-point branch (ordering.md).
 - Put each deploy, backfill run, flag flip, and prod check in the graph as an `ops` node, and each soak length in the phase table. Give an `ops` node `"by": "coordinator"` when the repository's own rules make that step the agent's (for example, the agent checks its own deploy); otherwise it is the human's (`do ask`).
 
-Show the human the flowchart and the phase table, and go on to step 2 (at level `supervised`, wait for their approval first). Change the graph when they comment.
+Show the human the flowchart and phase table. At `supervised`, follow [the approval rules](references/autonomy.md).
 
 Done when: every phase has a target, a merge point, and a ship point, every `task` has a lane, and no edge joins two lanes inside one phase.
 
@@ -89,19 +89,23 @@ wg ready <plan-dir> --apply         # first nodes move to Ready
 
 On a `FAIL base` or `FAIL trunk` line: stop, and follow setup.md "Stax trunk and targets" (also `wg explain load`).
 
+For graph review, see [plan review](references/plan-review.md).
+
 Done when: `wg check` and `wg preflight <plan-dir>` exit 0, a second `wg load <plan-dir>` prints `no changes to nodes`, no `missing` or `not in plan.json` relation, and no `orphan` line (remove stale ones with `wg load <plan-dir> --apply --prune`), and the project link is in `PLAN.md`.
 <!-- /explain -->
 
 <!-- explain: wave -->
 ### 3. Pick and refine the next wave
 
-`wg next` prints `wave: pick the next wave from <keys>` when each node of the last wave is code done; their reviews can still run. Pick the wave: the keys of the next nodes to run, all pre-merge or all post-merge. Record them with `wg run set <plan-dir> @effort wave=<k1,k2>`. Refine only these nodes.
+`wg next` prints `wave: pick the next wave from <keys>` once the current wave is code done. Record the next pre-merge or post-merge nodes with `wg run set <plan-dir> @effort wave=<k1,k2>`. Refine those nodes.
 
 1. Unknowns → a `spike`. Open questions → a `decision` that blocks the affected nodes; resolve it with the human through `grilling`.
 2. A node too big for one PR → split it ([references/graph.md](references/graph.md#split-a-node)).
 3. Write `acceptance`, `owns`, and `shares` in `plan.json` ([references/ordering.md](references/ordering.md#file-ownership)), and the design in the issue description. Run `wg load <plan-dir> --apply` again: it updates the issue's node card comment (acceptance, owns, shares). Then dispatch; do not ask the human to approve the design (at level `supervised`, wait for their approval of the wave first).
 
 Done when: every `task` of the wave fits one PR and has acceptance and `owns`, `wg owns overlap <plan-dir> <wave keys>` exits 0, and `wg next` prints `dispatch` for each wave node that has no blocker inside the wave.
+
+For readiness review, see [plan review](references/plan-review.md).
 <!-- /explain -->
 
 ### 4. Run and review the wave

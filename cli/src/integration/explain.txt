@@ -31,6 +31,13 @@ answer        the human answered on the page
 relay         send the human's reply to the worker yourself
 replied       wg next sent the human's reply to the worker
 autonomy      the autonomy level, or a change of it
+plan-review   the plan-review level, or a change of it
+graph-review  start a fresh graph reviewer
+readiness-review  start fresh code and text reviewers for the wave
+plan-reviewer  wait for a plan reviewer
+plan-finding  settle a blocking plan finding
+plan-review-retry  retry a reviewer after its time limit
+plan-review-fallback  start a reviewer of the coordinator's agent
 paused        the human paused the effort
 resumed       the human resumed the effort
 agents        the human set the agents of the effort on the page

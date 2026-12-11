@@ -27,6 +27,12 @@ Each bold term of the skill has the one meaning below.
 
 ## Node kinds
 
+The **graph review** checks the plan's edges and phases after a graph
+change. The **readiness review** checks the text and code for each wave
+node before it starts. A **digest** is the SHA-256 hash of the review
+input. `wg` records structure and text digests for each node and a digest
+for each phase.
+
 | Kind | Label | Done by |
 |---|---|---|
 | `task` | – | A worker: one branch, one PR |

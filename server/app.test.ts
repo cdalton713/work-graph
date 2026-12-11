@@ -32,6 +32,7 @@ const rules: Rules = { port: 4747, tailnet: null };
 const local = { host: "127.0.0.1:4747" };
 const write = { ...local, origin: "http://127.0.0.1:4747", "content-type": "application/json" };
 let dist: string;
+const testApps: ReturnType<typeof createApp>[] = [];
 
 it("uses defaults for blank link settings and accepts valid limits", () => {
   expect(linkSettings({ WG_LINK_MAX_AGE: " ", WG_LINK_PONG_MS: "" }))
@@ -57,11 +58,18 @@ beforeAll(async () => {
   // gql tries a failed query again after a delay: the tests do not wait for it.
   setTransport({ sleep: async () => {} });
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  for (const page of testApps.splice(0)) page.link.stop();
+  vi.unstubAllGlobals();
+});
 
 // The one workspace of most tests. Its key is read when the app is made, as the server reads its config.
 const workWorkspace = () => ({ id: "work", name: "Work", team: "CD", key: process.env.LINEAR_API_KEY ?? "", teamLabels: true });
-const app = (linkToken?: string) => createApp(rules, { team: "CD", dist, workspaces: [workWorkspace()], linkToken });
+const app = (linkToken?: string) => {
+  const page = createApp(rules, { team: "CD", dist, workspaces: [workWorkspace()], linkToken });
+  testApps.push(page);
+  return page;
+};
 /** An issue that the page may change: in a project of the served team, with no node card. */
 const mine = { team: { key: "CD" }, project: { id: "p1" }, description: "", labels: { nodes: [] }, comments: { nodes: [] } };
 /** A fetch stub that answers each Linear call with `data`, and records the GraphQL variables. */
@@ -171,8 +179,8 @@ describe("api", () => {
     expect(await response.json()).toEqual({
       workspaces: [{ id: "work", name: "Work" }],
       projects: [
-        { id: "p1", name: "A", url: "u", status: "Started", statusType: "started", initiative: "Tooling", autonomy: "full", review: "light", paused: true, shared: false, workspace: "work", workspaceName: "Work" },
-        { id: "p2", name: "B", url: "u", status: "", statusType: "", initiative: null, autonomy: null, review: null, paused: false, shared: false, workspace: "work", workspaceName: "Work" },
+        { id: "p1", name: "A", url: "u", status: "Started", statusType: "started", initiative: "Tooling", autonomy: "full", review: "light", planReview: false, paused: true, shared: false, workspace: "work", workspaceName: "Work" },
+        { id: "p2", name: "B", url: "u", status: "", statusType: "", initiative: null, autonomy: null, review: null, planReview: false, paused: false, shared: false, workspace: "work", workspaceName: "Work" },
       ],
     });
   });
@@ -265,7 +273,7 @@ describe("api", () => {
         { id: "work", name: "Work" },
         { id: "home", name: "Home", error: "Home is unavailable. Reload to try again." },
       ],
-      projects: [{ id: "work-project", name: "Work", url: "u", status: "", statusType: "", initiative: null, autonomy: null, review: null, paused: false, shared: false, workspace: "work", workspaceName: "Work" }],
+      projects: [{ id: "work-project", name: "Work", url: "u", status: "", statusType: "", initiative: null, autonomy: null, review: null, planReview: false, paused: false, shared: false, workspace: "work", workspaceName: "Work" }],
     });
   });
   it("loads project issues across pages without mixing workspace graph caches", async () => {
@@ -729,6 +737,44 @@ describe("review effort", () => {
     const response = await post(app(), "full");
     expect(response.status).toBe(400);
     expect(calls).toEqual([]);
+  });
+});
+
+describe("plan review", () => {
+  it("sets and clears the label and wakes the coordinator", async () => {
+    const mutations: string[] = [];
+    let assigned = false;
+    vi.stubEnv("LINEAR_API_KEY", "test-key");
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      const { query, variables } = JSON.parse(init.body as string);
+      let data: unknown;
+      if (query.includes("project(id")) {
+        data = { project: { id: "p1", teams: { nodes: [{ key: "CD" }] }, labels: { nodes: assigned ? [{ id: "on", parent: { id: "group" } }] : [] } }, teams: { nodes: [{ id: "team" }] } };
+      } else if (query.includes("projectLabels(")) {
+        data = { projectLabels: { nodes: [{ id: "group", name: "Plan-review", isGroup: true },
+          { id: "on", name: "plan-review:on", parent: { id: "group" } }] } };
+      } else {
+        expect(variables).toEqual({ id: "p1", l: "on" });
+        assigned = query.includes("projectAddLabel");
+        const mutation = assigned ? "projectAddLabel" : "projectRemoveLabel";
+        mutations.push(mutation);
+        data = { [mutation]: { success: true } };
+      }
+      return { ok: true, json: async () => ({ data }) };
+    }));
+    const a = app();
+    const post = (on: unknown) => a.request("/api/projects/p1/plan-review", { method: "POST", headers: write, body: JSON.stringify({ on }) });
+    expect((await post("on")).status).toBe(400);
+    for (const on of [true, false]) {
+      const result = await post(on);
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({ ok: true, on });
+    }
+    expect(mutations).toEqual(["projectAddLabel", "projectRemoveLabel"]);
+    const sent: string[] = [];
+    const connection = await a.link.hub.joinCoordinator({ send: (text) => sent.push(text), close: () => {} }, { workspace: "work", id: "p1" });
+    await connection.receive(JSON.stringify({ v: 1, type: "hello", payload: { session: "s" } }));
+    expect(JSON.parse(sent[0])).toMatchObject({ type: "command", payload: { name: "next" } });
   });
 });
 

@@ -100,15 +100,17 @@
         ]
       }
     ],
-    "stdout": "phase 1: 1 task, 0 code done, 0 reviewed, 0 merged\nnote autonomy @effort -: standard\nnote review @effort -: thorough\nnote replied a EX-1: Reply for <TMP>/sample-core\nwait worker a EX-1: job=work dispatch=<ID1>\nnote page https://page.invalid/?project=Example\n",
+    "stdout": "phase 1: 1 task, 0 code done, 0 reviewed, 0 merged\nnote autonomy @effort -: standard\nnote review @effort -: thorough\nnote plan-review @effort -: off\nnote replied a EX-1: Reply for <TMP>/sample-core\nwait worker a EX-1: job=work dispatch=<ID1>\nnote page https://page.invalid/?project=Example\n",
     "stderr": "wg: added .wg/ to <TMP>/sample-core/.gitignore\nwarn next: the request for all PRs failed, so each PR is read alone: fixture repository lookup unavailable\n",
     "files": {
       "<TMP>/sample-core/.gitignore": ".wg/\n",
-      "<TMP>/sample-core/.wg/keymap.json": "{\n  \"project\": {\n    \"id\": \"project\"\n  },\n  \"milestones\": {\n    \"1\": \"milestone\"\n  },\n  \"nodes\": {\n    \"a\": {\n      \"id\": \"issue-a\",\n      \"identifier\": \"EX-1\"\n    },\n    \"merge\": {\n      \"id\": \"issue-merge\",\n      \"identifier\": \"EX-2\"\n    },\n    \"ship\": {\n      \"id\": \"issue-ship\",\n      \"identifier\": \"EX-3\"\n    }\n  },\n  \"extra\": {\n    \"keep\": true\n  },\n  \"run\": {\n    \"effort\": {\n      \"autonomy_seen\": \"standard\",\n      \"review_seen\": \"thorough\",\n      \"paused_seen\": \"no\"\n    },\n    \"nodes\": {\n      \"a\": {\n        \"branch\": \"wg/sample-child\",\n        \"parent\": \"main\",\n        \"lower\": \"main\",\n        \"pr\": \"1\",\n        \"dispatch\": \"<ID1>\",\n        \"agent\": \"codex\",\n        \"path\": \"<TMP>/work\",\n        \"worktree\": \"<ID4>\",\n        \"state\": \"running\",\n        \"job\": \"work\",\n        \"run_id\": \"<ID2>\"\n      }\n    }\n  }\n}\n"
+      "<TMP>/sample-core/.wg/journal.jsonl": "{\"changes\": {}, \"command\": \"plan-review\", \"key\": \"@baseline\", \"kind\": \"baseline\", \"run\": {\"effort\": {\"plan_review_seen\": \"off\"}, \"nodes\": {\"a\": {\"agent\": \"codex\", \"branch\": \"wg/sample-child\", \"dispatch\": \"<ID1>\", \"job\": \"work\", \"lower\": \"main\", \"parent\": \"main\", \"path\": \"<TMP>/work\", \"pr\": \"1\", \"run_id\": \"<ID2>\", \"state\": \"running\", \"worktree\": \"<ID4>\"}}}, \"time\": \"<TIME>\"}\n{\"changes\": {\"plan_review_seen\": [null, \"off\"]}, \"command\": \"plan-review\", \"key\": \"@effort\", \"kind\": \"run\", \"time\": \"<TIME>\"}\n",
+      "<TMP>/sample-core/.wg/keymap.json": "{\n  \"project\": {\n    \"id\": \"project\"\n  },\n  \"milestones\": {\n    \"1\": \"milestone\"\n  },\n  \"nodes\": {\n    \"a\": {\n      \"id\": \"issue-a\",\n      \"identifier\": \"EX-1\"\n    },\n    \"merge\": {\n      \"id\": \"issue-merge\",\n      \"identifier\": \"EX-2\"\n    },\n    \"ship\": {\n      \"id\": \"issue-ship\",\n      \"identifier\": \"EX-3\"\n    }\n  },\n  \"extra\": {\n    \"keep\": true\n  },\n  \"run\": {\n    \"effort\": {\n      \"plan_review_seen\": \"off\",\n      \"autonomy_seen\": \"standard\",\n      \"review_seen\": \"thorough\",\n      \"paused_seen\": \"no\"\n    },\n    \"nodes\": {\n      \"a\": {\n        \"branch\": \"wg/sample-child\",\n        \"parent\": \"main\",\n        \"lower\": \"main\",\n        \"pr\": \"1\",\n        \"dispatch\": \"<ID1>\",\n        \"agent\": \"codex\",\n        \"path\": \"<TMP>/work\",\n        \"worktree\": \"<ID4>\",\n        \"state\": \"running\",\n        \"job\": \"work\",\n        \"run_id\": \"<ID2>\"\n      }\n    }\n  }\n}\n"
     },
     "run": {
       "<TMP>/sample-core": {
         "effort": {
+          "plan_review_seen": "off",
           "autonomy_seen": "standard",
           "review_seen": "thorough",
           "paused_seen": "no"

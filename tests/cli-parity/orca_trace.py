@@ -14,12 +14,19 @@ calls. All runs compare the other fields with the checked-in snapshots.
 A case with "reference": false and a "reason" changed on purpose after BASE: it
 is compared with its checked-in record, without system calls. The run fails
 when BASE holds that change, so a re-pin records the case again at BASE.
+
+For an intentional candidate change, build the candidate and the pinned
+BASE as CI does. Pass --update-candidate --strace --reference-binary and
+name each affected --case. Review the output, file and syscall changes.
+This records syscall changes relative to BASE for pinned cases and preserves
+the BASE pin.
 """
 
 import argparse
 import base64
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import difflib
 import hashlib
 import json
@@ -33,6 +40,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from threading import BoundedSemaphore
 import time
 from unittest.mock import patch
 
@@ -342,6 +350,9 @@ class Service:
             data = {"issueRelationCreate": {"success": True}}
         elif "issues(first:25" in query:
             data = {"issues": page(i for i in issues if i["id"] in v["ids"])}
+            if "issue(id:$id)" in query:
+                issue = next(i for i in issues if i["id"] == v["id"])
+                data["issue"] = {"description": issue["description"], "project": {"labels": project["labels"]}}
         elif "issues(first:" in query and "project(" not in query:
             data = {"issues": page([])}
         elif "projectStatuses{" in query:
@@ -411,6 +422,8 @@ def measure_timeout(root, command, env, cwd, index, ceiling):
             while time.monotonic() < deadline:
                 if marker.exists():
                     pid, started = read(marker)
+                    if ready := os.environ.get("WG_TRACE_READY_FILE"):
+                        Path(ready).touch()
                     break
                 assert wg.poll() is None, "wg exited before the selected Orca call"
                 time.sleep(.02)
@@ -829,14 +842,33 @@ def probe_timeouts(runs, expected):
                 else:
                     long.append((name, binary, step, index, call, LONG_PROBE_CEILING))
 
+    # Concurrent fixture setup competes for CPU with the timed prefix commands.
+    # Release the slot once the selected call starts so its stall still overlaps other probes.
+    preparing = BoundedSemaphore(4)
+
     def observe(task):
         name, binary, step, index, call, ceiling = task
         command = [sys.executable, __file__, "--binary", str(binary), "--probe",
                    name, str(step), str(index), str(ceiling)]
-        result = subprocess.run(command, text=True, capture_output=True, timeout=ceiling + 110)
-        if result.returncode:
-            raise RuntimeError(f"{name} step {step + 1}, Orca call {index + 1}: {result.stderr}")
-        call["timeout_class"] = result.stdout.strip()
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as child:
+            ready = Path(tmp) / "ready"
+            with preparing:
+                deadline = time.monotonic() + ceiling + 110
+                process = child.enter_context(subprocess.Popen(
+                    command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=os.environ | {"WG_TRACE_READY_FILE": str(ready)},
+                ))
+                while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(.02)
+            try:
+                stdout, stderr = process.communicate(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+            if process.returncode:
+                raise RuntimeError(f"{name} step {step + 1}, Orca call {index + 1}: {stderr}")
+            call["timeout_class"] = stdout.strip()
 
     print(f"Measuring {len(short)} short and {len(long)} long Orca calls", flush=True)
     if long:
@@ -901,6 +933,16 @@ def difference(expected, actual, name):
     before, after = (json.dumps(value, indent=2, ensure_ascii=False).splitlines(True)
                      for value in (expected, actual))
     return list(difflib.unified_diff(before, after, fromfile=name, tofile="actual"))
+
+
+def syscall_delta(before, after):
+    """Record exact insertions and removals, independent of unchanged call positions."""
+    def events(groups):
+        return [event for group in groups for event in ["<process>", *group]]
+
+    before, after = events(before), events(after)
+    return [[before[a:b], after[c:d]] for tag, a, b, c, d in
+            difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes() if tag != "equal"]
 
 
 def comparison_self_test(contract):
@@ -1005,6 +1047,9 @@ def syscall_self_test():
         assert difference(expected, trace(read_marker), "host marker read")
         assert difference(expected, trace('execve("/Applications/Orca/bin/orca", ["orca"], 0x0) = 0\n'),
                           "absolute program")
+        marker_delta = syscall_delta(expected, trace(read_marker))
+        assert marker_delta == [[[], ['openat ["<TMP>/home/.local/state/work-graph/hosts.json"] O_RDONLY ENOENT']]]
+        assert syscall_delta(expected, trace(read_marker * 2)) != marker_delta
 
         refresh = [expected[0] + ['openat ["/dev/null"] O_RDONLY O_CLOEXEC ok',
                                   'openat ["/dev/null"] O_WRONLY O_CLOEXEC ok',
@@ -1031,11 +1076,14 @@ def main():
     parser.add_argument("--managed-reference-binary", type=Path)
     parser.add_argument("--strace", action="store_true")
     parser.add_argument("--update", action="store_true", help="record the pinned PR 1 baseline")
+    parser.add_argument("--update-candidate", action="store_true", help="record intentional changes to selected cases")
     parser.add_argument("--case", action="append", help="run only the named case (repeatable)")
     parser.add_argument("--probe", nargs=4, metavar=("CASE", "STEP", "CALL", "CEILING"), help=argparse.SUPPRESS)
     options = parser.parse_args()
     if not options.binary:
         parser.error("provide --binary or install wg on PATH")
+    if options.update_candidate and (options.update or not options.case or not options.reference_binary or not options.strace):
+        parser.error("--update-candidate requires --case, --reference-binary and --strace")
     if options.update:
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=HERE, text=True).strip()
         if head != (GOLDEN / "BASE").read_text().strip():
@@ -1089,18 +1137,36 @@ def main():
                         trace["strace"] = old["strace"]
             write(target, actual)
             continue
-        if not tracer or cases[name].get("reference") is False:
-            # A case that changed on purpose after BASE has no BASE system calls to match.
-            for step in (*expected, *actual):
+        pinned = cases[name].get("reference") is not False
+        # A case that changed on purpose after BASE has no BASE system calls to match.
+        if not pinned:
+            for step in actual:
                 step.pop("strace", None)
+            if options.update_candidate:
+                write(target, actual)
+                continue
         reference = options.managed_reference_binary if cases[name].get("managed") else options.reference_binary
-        if cases[name].get("reference") is False:
-            reference = None
-        if reference:
+        baseline = expected
+        if reference and pinned:
             baseline = run_case(cases[name], reference.resolve(strict=True), tracer, contract=reference_contract)
             if len(expected) != len(baseline):
                 raise AssertionError(f"{name}: BASE and the checked-in record have different command counts")
-            for step, recorded in zip(expected, baseline):
+        if options.update_candidate:
+            for step, old, recorded in zip(actual, expected, baseline, strict=True):
+                delta = syscall_delta(recorded["strace"], step["strace"])
+                step["strace"] = old["strace"]
+                if delta:
+                    step["strace_delta"] = delta
+            write(target, actual)
+            continue
+        for step, recorded, observed in zip(expected, baseline, actual, strict=True):
+            if not tracer or not pinned:
+                step.pop("strace", None)
+                step.pop("strace_delta", None)
+            elif "strace_delta" in step:
+                observed["strace_delta"] = syscall_delta(recorded["strace"], observed.pop("strace"))
+                step.pop("strace")
+            else:
                 step["strace"] = recorded["strace"]
         diff = difference(expected, actual, name)
         if diff:

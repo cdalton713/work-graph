@@ -22,6 +22,7 @@ import { CopyButton, Hint, Lamp, LazyBoundary, LoadError, Picker, Sheet } from "
 import { REVIEWED, boardOrder, buildGraph, flowEdges, isCanceled, parseStatus, projectGroups, reduceEdges, shapeKey, statusTiming, type GNode, type Signal, toggleReviewed } from "./lib/graph";
 import { AUTONOMY_DEFAULT, AUTONOMY_HINTS, AUTONOMY_LEVELS, type AutonomyLevel } from "./lib/autonomy";
 import { REVIEW_DEFAULT, REVIEW_HINTS, REVIEW_LEVELS, type ReviewEffort } from "./lib/review";
+import { PLAN_REVIEW_HELP } from "./lib/planReview";
 import { type HeldGraph, budgetWarnings, mergeDirectory, pollGraph, staleBanner, versionText } from "./lib/health";
 import { agentsFresh, agentsWaiting, canCommandCoordinator, liveJob, presenceText } from "./lib/link";
 import { type OverviewData, PROJECT_LAMP, movesWithAgents, movesWithAsks, readProjectStates, summaryKey } from "./lib/overview";
@@ -588,6 +589,21 @@ export function App({ createProjects, openSettings, overviewWorkspace = site.def
     }
   };
   const review = project?.review ?? REVIEW_DEFAULT;
+  const [planReviewBusy, setPlanReviewBusy] = useState(false);
+  const togglePlanReview = async () => {
+    if (!project || planReviewBusy) return;
+    const target = project;
+    setPlanReviewBusy(true);
+    try {
+      const { on } = await api.planReview(target.id, !target.planReview, target.workspace);
+      setDirectory((list) => list && { ...list, projects: list.projects.map((p) =>
+        p.id === target.id && p.workspace === target.workspace ? { ...p, planReview: on } : p) });
+    } catch (error) {
+      setError(`plan review: ${(error as Error).message}`);
+    } finally {
+      setPlanReviewBusy(false);
+    }
+  };
 
   const words = ownerWords();
   // Share with the viewer: the project label `shared` is the record. The link opens the project on the viewer of
@@ -900,6 +916,20 @@ export function App({ createProjects, openSettings, overviewWorkspace = site.def
       <span className={`bar-review review-${review}`}>{reviewBusy ? "Review…" : <>Review <b>{review}</b></>}</span><span className="caret">▾</span>
     </Picker>
   );
+  const planReviewOn = project?.planReview === true;
+  const planReviewWaiting = planReviewOn &&
+    !effort?.lines?.some(({ level, text }) => level === "note" && text === "plan-review @effort -: on");
+  let planReviewState = planReviewOn ? "on" : "off";
+  if (planReviewBusy) planReviewState = "…";
+  else if (planReviewWaiting) planReviewState = "on, waiting for wg";
+  const planReviewControl = !sharedRole && !viewer && activeProject && (
+    <button type="button" className={`toggle bar-plan-review${planReviewOn ? " is-on" : ""}`}
+      aria-pressed={planReviewOn} disabled={planReviewBusy}
+      title={planReviewWaiting ? `Plan review ${planReviewState}. ${PLAN_REVIEW_HELP}` : PLAN_REVIEW_HELP}
+      onClick={() => void togglePlanReview()}>
+      Plan review <b>{planReviewState}</b>
+    </button>
+  );
   const shareControl = (dismiss?: () => void) => {
     if (viewer || sharedRole || !project) return null;
     if (service && openKey) return (
@@ -979,6 +1009,7 @@ export function App({ createProjects, openSettings, overviewWorkspace = site.def
           {agentsControl()}
           {autonomyPicker}
           {reviewPicker}
+          {planReviewControl}
           {shareControl()}
           {setupButton()}
         </>}
@@ -1020,6 +1051,10 @@ export function App({ createProjects, openSettings, overviewWorkspace = site.def
             {reviewPicker && <div className="bar-menu-field">
               {reviewPicker}
               <p>{reviewHelp}</p>
+            </div>}
+            {planReviewControl && <div className="bar-menu-field">
+              {planReviewControl}
+              <p>{PLAN_REVIEW_HELP}</p>
             </div>}
             {narrow && viewPicker}
             {full && <>

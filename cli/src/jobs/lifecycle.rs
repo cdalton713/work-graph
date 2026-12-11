@@ -303,8 +303,10 @@ pub(super) fn record(ctx: &Context, k: &str, cmd: &str, fields: &Value) -> Resul
     receipt(ctx, k, cmd)
 }
 pub(super) fn started(ctx: &Context, k: &str, args: &[String]) -> Result<u8, String> {
-    ctx.lease(&ctx.km()?, k)?;
-    ctx.node(k)?;
+    if k != "@effort" {
+        ctx.lease(&ctx.km()?, k)?;
+        ctx.node(k)?;
+    }
     let _job_lock = launch::job_lock(ctx)?;
     let mut fields = json!({});
     let valid = regex::Regex::new("^[a-z][a-z0-9_]*$").unwrap();
@@ -314,6 +316,17 @@ pub(super) fn started(ctx: &Context, k: &str, args: &[String]) -> Result<u8, Str
             .filter(|(f, _)| valid.is_match(f))
             .ok_or_else(|| format!("invalid run field: {}", a.split('=').next().unwrap()))?;
         fields[f] = v.into();
+    }
+    if k == "@effort" {
+        crate::host::check_caller(&ctx.km()?)?;
+        let prefix = match fields["part"].as_str() {
+            Some("graph") => "graph_review_",
+            Some("code") => "readiness_review_",
+            Some("text") => "readiness_text_",
+            _ => return Err("wg started @effort needs part=graph|code|text".into()),
+        };
+        launch::record_review_start(ctx, prefix, field(&fields, "dispatch")?)?;
+        return Ok(0);
     }
     let row = record(ctx, k, "started", &fields)?;
     println!(

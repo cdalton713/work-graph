@@ -21,6 +21,7 @@ pub(in crate::host) fn start(
     let command = match request.kind {
         StartKind::Dispatch => "dispatch",
         StartKind::Claim => "claim",
+        StartKind::Review { prefix, .. } => return start_review(host, ctx, request, prefix),
     };
     let row = request.row;
     let dir = canonical(Path::new(field(row, "path")?))?;
@@ -81,6 +82,58 @@ pub(in crate::host) fn start(
     Ok(0)
 }
 
+fn start_review(
+    host: &(impl Host + ?Sized),
+    ctx: &Context<'_>,
+    request: &StartRequest<'_>,
+    prefix: &str,
+) -> Result<u8> {
+    use crate::jobs::launch::{JobRow, record_review_start};
+
+    let row = request.row;
+    if row["step"] != "spec" {
+        return Err("reconcile the reviewer start on its original host".into());
+    }
+    let dispatch = row["mail_start"]
+        .as_str()
+        .map_or_else(|| host.agent_name("reviewer", ""), str::to_owned);
+    let effort = canonical(ctx.dir)?;
+    let path = crate::state::files_for_write(&effort)
+        .map_err(|e| e.to_string())?
+        .join("reviewers")
+        .join(&dispatch);
+    JobRow::Effort(prefix).change(ctx, "plan-review", |row| {
+        row["mail_start"] = json!(dispatch);
+        row["start_host"] = json!(host.name());
+        Ok(())
+    })?;
+    std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    stage(
+        &path,
+        &Worker {
+            version: 1,
+            host: host.name().into(),
+            effort: effort.clone(),
+            node: "@reviewer".into(),
+            dispatch: dispatch.clone(),
+            job: None,
+        },
+        request.spec,
+    )?;
+    let binding = host.mail_binding(&json!({"path":effort}), &dispatch)?;
+    host.trust_worker(field(row, "agent")?, &path)?;
+    start_agent_with_prompt(
+        host,
+        binding,
+        row,
+        &path,
+        request.title,
+        &format!("WG-PLAN-REVIEW\n{FIRST_PROMPT}"),
+    )?;
+    record_review_start(ctx, prefix, &dispatch)?;
+    Ok(0)
+}
+
 fn set_step(ctx: &Context<'_>, key: &str, command: &str, step: &str) -> Result<()> {
     ctx.change(key, command, |row| {
         row["step"] = step.into();
@@ -100,12 +153,23 @@ pub(in crate::host) fn stage(dir: &Path, worker: &Worker, spec: &Path) -> Result
 
 pub(in crate::host) fn start_agent(
     host: &(impl Host + ?Sized),
-    mut binding: Value,
+    binding: Value,
     row: &Value,
     dir: &Path,
     title: &str,
 ) -> Result<Value> {
-    configure_start(&mut binding, row, dir, title, FIRST_PROMPT)?;
+    start_agent_with_prompt(host, binding, row, dir, title, FIRST_PROMPT)
+}
+
+fn start_agent_with_prompt(
+    host: &(impl Host + ?Sized),
+    mut binding: Value,
+    row: &Value,
+    dir: &Path,
+    title: &str,
+    prompt: &str,
+) -> Result<Value> {
+    configure_start(&mut binding, row, dir, title, prompt)?;
     let result = host
         .start_agent(&binding)
         .into_result()

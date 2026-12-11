@@ -2,7 +2,7 @@ import { afterEach, aroundEach, beforeEach, describe, expect, it, vi } from "vit
 import { readFileSync } from "node:fs";
 import {
   CHANGED_PAGES, INITIATIVE_GROUP, LinearError, MAX_PARALLEL, boardRead, updateIssue, addComment, addReviewUrls, changedProjects, changedSince, gql, initiativeOf, linearBudget, listProjects, loadGraph,
-  createLinearCache, delay, isMutation, linearCache, mapLimit, pullRequestsOf, setTransport,
+  createLinearCache, delay, isMutation, linearCache, mapLimit, pullRequestsOf, setPlanReview, setTransport,
 } from "./linear.ts";
 import { createSite } from "../src/lib/site.ts";
 import { requestSite } from "./site.ts";
@@ -19,6 +19,28 @@ it("requires a workspace, a tenant and a site before reaching Linear", async () 
   await expect(linearWorkspace.exit(() => gql(query))).rejects.toThrow("needs a workspace");
   await expect(linearCache.exit(() => gql(query))).rejects.toThrow("needs a tenant");
   await expect(requestSite.exit(() => gql(query))).rejects.toThrow("needs a site");
+});
+
+it("keeps an unlabelled project off without creating a project label group", async () => {
+  vi.stubEnv("LINEAR_API_KEY", "test-key");
+  const requests: string[] = [];
+  setTransport({ fetch: async (_url, init) => {
+    const { query } = JSON.parse(init!.body as string);
+    requests.push(query);
+    const data = query.includes("projectLabels(") ? { projectLabels: { nodes: [] } } : {
+      project: { id: "p", teams: { nodes: [{ key: "WG" }] }, labels: { nodes: [] } },
+      teams: { nodes: [{ id: "team" }] },
+    };
+    return Response.json({ data });
+  } });
+  try {
+    await setPlanReview("p", false, "WG", true);
+    expect(requests).toHaveLength(2);
+    expect(requests.every((query) => query.startsWith("query"))).toBe(true);
+  } finally {
+    setTransport();
+    vi.unstubAllEnvs();
+  }
 });
 
 const pr = (n: number, extra: Record<string, unknown> = {}) => ({ url: `https://github.com/o/r/pull/${n}`, title: `PR ${n}`, sourceType: "github", metadata: { title: `t${n}`, status: "draft", ...extra } });

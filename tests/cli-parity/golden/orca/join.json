@@ -111,7 +111,7 @@
         ]
       }
     ],
-    "stdout": "Joined <TMP>/sample-core\nThe owner keeps merge points, ship points, and deploys.\nok plan: valid\nok tools: git, gh, st\nok linear: EX workflow and agent labels\nok trunk: phase 1 targets main: stax trunk\nphase 1: 1 task, 0 code done, 0 reviewed, 0 merged\nnote autonomy @effort -: standard\nnote review @effort -: thorough\ndo wave: pick the next wave from a\nwait owner merge\nwait owner ship\nnote page https://page.invalid/?project=Example\n",
+    "stdout": "Joined <TMP>/sample-core\nThe owner keeps merge points, ship points, and deploys.\nok plan: valid\nok tools: git, gh, st\nok linear: EX workflow and agent labels\nok trunk: phase 1 targets main: stax trunk\nphase 1: 1 task, 0 code done, 0 reviewed, 0 merged\nnote autonomy @effort -: standard\nnote review @effort -: thorough\nnote plan-review @effort -: off\ndo wave: pick the next wave from a\nwait owner merge\nwait owner ship\nnote page https://page.invalid/?project=Example\n",
     "stderr": "wg: added .wg/ to <TMP>/sample-core/.gitignore\n",
     "files": {
       "<TMP>/sample-core/.git": "gitdir: <TMP>/work/.git/worktrees/sample-core\n",

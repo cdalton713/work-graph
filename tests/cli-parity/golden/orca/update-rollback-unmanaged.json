@@ -8,7 +8,7 @@
     "orca": [],
     "processes": [],
     "stdout": "",
-    "stderr": "usage: wg [-h]\n          {check,share,pull,preflight,base,status,load,ready,next,watch,wake,health,autostart,approve,dispatch,claim,started,done,move,cleanup,archive,run,log,usage,evidence,autonomy,review-effort,verify,owns,explain,doctor,setup,config,contract,tick,agents,login,logout,join,leave,ui,update}\n          ...\nwg: error: argument command: invalid choice: 'update' (run 'wg --help' for the commands)\n",
+    "stderr": "usage: wg [-h]\n          {check,share,pull,preflight,base,status,load,ready,next,watch,wake,health,autostart,approve,dispatch,claim,started,done,move,cleanup,archive,run,log,usage,evidence,autonomy,review-effort,plan-review,verify,owns,explain,doctor,setup,config,contract,tick,agents,login,logout,join,leave,ui,update,skills}\n          ...\nwg: error: argument command: invalid choice: 'update' (run 'wg --help' for the commands)\n",
     "files": {},
     "run": {
       "<TMP>/sample-core": {

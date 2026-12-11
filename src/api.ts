@@ -311,6 +311,8 @@ export const api = {
   /** Set the review effort of the project; the coordinator gets it at once. */
   reviewEffort: (projectId: string, level: ReviewEffort, workspace?: string) =>
     call<{ ok: boolean; level: ReviewEffort; queued: number }>(`projects/${projectId}/review-effort`, { method: "POST", body: JSON.stringify({ level }) }, workspace),
+  planReview: (projectId: string, on: boolean, workspace?: string) =>
+    call<{ ok: boolean; on: boolean; queued: number }>(`projects/${projectId}/plan-review`, { method: "POST", body: JSON.stringify({ on }) }, workspace),
   /** Share the project with the read-only viewer, or stop that (the project label `shared`). */
   share: (projectId: string, shared: boolean, workspace?: string) =>
     call<{ ok: boolean; shared: boolean }>(`projects/${projectId}/share`, { method: "POST", body: JSON.stringify({ shared }) }, workspace),

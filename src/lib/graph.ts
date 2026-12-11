@@ -9,7 +9,14 @@ const CARD_FOOTERS = [
   "No acceptance or files in plan.json.",
 ];
 const KINDS: Kind[] = ["task", "spike", "decision", "ops", "merge-point", "ship-point"];
-const CARD_FIELDS = ["key", "kind", "phase", "lane", "role", "branch", "pr", "review", "merge_review", "state", "job", "started_at", "soak_until", "code_done", "wave", "next"] as const;
+const CARD_FIELDS = ["key", "kind", "phase", "lane", "role", "branch", "pr", "review", "merge_review", "state", "job", "started_at", "soak_until", "code_done", "wave", "next", "graph_review_state", "readiness_review_state"] as const;
+
+export function planReviewStates(card: Card | null): string[] {
+  return [
+    card?.graph_review_state && `Graph review: ${card.graph_review_state}`,
+    card?.readiness_review_state && `Readiness review: ${card.readiness_review_state}`,
+  ].filter((state): state is string => !!state);
+}
 
 /** Reads the wg data block. A card written before the block existed still gives its header fields. */
 export function parseCard(body: string | null | undefined): Card | null {

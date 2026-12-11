@@ -212,7 +212,8 @@ fn changes_effort(entry: &Value) -> bool {
             fields.keys().any(|f| {
                 !(f.starts_with("health")
                     || f.starts_with("page_contract")
-                    || matches!(f.as_str(), "paused_seen" | "autonomy_seen")
+                    || f == "paused_seen"
+                    || super::live_loop::quiet_level(f)
                     || ["notified_", "notify_failed_"].iter().any(|p| {
                         f.strip_prefix(p)
                             .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))

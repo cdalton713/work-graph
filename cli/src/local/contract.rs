@@ -169,7 +169,8 @@ fn setup() -> Value {
         "workspace_issue_labels":["answered"],
         "workspace_label_groups":{"agent":["agent:codex","agent:claude","agent:coordinator"]},
         "project_label_groups":{
-            "initiative":[], "autonomy":AUTONOMY, "review":REVIEW.map(|s|format!("review:{s}"))
+            "initiative":[], "autonomy":AUTONOMY, "review":REVIEW.map(|s|format!("review:{s}")),
+            "plan-review":["plan-review:on"]
         },
         "project_labels":["paused","shared"]
     })
@@ -197,7 +198,9 @@ pub(super) fn generate() -> String {
         "project_labels":{
             "initiative_group":"initiative","autonomy_group":"autonomy","autonomy_levels":AUTONOMY,
             "autonomy_default":"standard","review_group":"review","review_prefix":"review:",
-            "review_levels":REVIEW,"review_default":"thorough","paused":"paused"
+            "review_levels":REVIEW,"review_default":"thorough","paused":"paused",
+            "plan_review_group":"plan-review","plan_review_prefix":"plan-review:",
+            "plan_review_levels":["on"],"plan_review_default":"off"
         },
         "card":{
             "prefix":card::PREFIX,"footers":[card::FOOTER,"No acceptance or files in plan.json."],
@@ -205,7 +208,8 @@ pub(super) fn generate() -> String {
         },
         "status_doc":{
             "title":"work-graph status","fields":["status","wave","lines","at","ran","wait_interval","contract","agents"],
-            "note_verbs":{"metrics":super::metrics::NOTE_FIELDS}
+            "note_verbs":{"metrics":super::metrics::NOTE_FIELDS,"plan-review":["on","off"]},
+            "plan_review_verbs":["plan-review","graph-review","readiness-review","plan-reviewer","plan-finding","plan-review-retry","plan-review-fallback"]
         },
         "statuses":STATUSES,"satisfied":edges(),
         "link":{

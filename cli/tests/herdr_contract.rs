@@ -116,6 +116,7 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
     for (scenario, launches, cancel) in [
         ("lost", 1, 0),
         ("trust", 2, 1),
+        ("trust-overwritten", 1, 0),
         ("other-dialog", 1, 0),
         ("codex", 1, 0),
         ("codex-dialog", 2, 2),
@@ -148,6 +149,25 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
                 )
                 .unwrap();
             }
+            "trust-overwritten" => {
+                fs::write(
+                    &config,
+                    json!({
+                        "fixture": {"flags": [true, false]},
+                        "projects": {
+                            worktree.to_str().unwrap(): {"fixture": "keep"},
+                            "/fixture/other": {"hasTrustDialogAccepted": false, "fixture": 7}
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                fs::write(
+                    worktree.join("orca.yaml"),
+                    "scripts:\n  setup: touch setup-ran\n",
+                )
+                .unwrap();
+            }
             "setup-failure" => fs::write(
                 worktree.join("orca.yaml"),
                 "scripts:\n  setup: |\n    echo setup-fixture\n    exit 7\n",
@@ -170,6 +190,13 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
         if scenario == "malformed-config" {
             assert_eq!(calls_to("tab", "create"), 0);
             assert!(!worktree.join("setup-ran").exists());
+        }
+        if scenario == "trust-overwritten" {
+            let mut expected: Value = serde_json::from_slice(before.as_ref().unwrap()).unwrap();
+            expected["projects"][worktree.to_str().unwrap()]["hasTrustDialogAccepted"] =
+                json!(true);
+            let actual: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+            assert_eq!(actual, expected);
         }
         if matches!(
             scenario,

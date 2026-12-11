@@ -91,6 +91,10 @@ if COMMAND == ["tab", "create"]:
     elif not SCENARIO.startswith("codex"):
         config = json.loads((HOME / ".claude.json").read_text())
         assert config["projects"][CWD]["hasTrustDialogAccepted"] is True
+        if SCENARIO == "trust-overwritten":
+            assert (Path(CWD) / "setup-ran").exists()
+            del config["projects"][CWD]["hasTrustDialogAccepted"]
+            (HOME / ".claude.json").write_text(json.dumps(config))
     state["tab"] = True
     save()
     if SCENARIO == "lost":

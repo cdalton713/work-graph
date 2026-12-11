@@ -99,7 +99,10 @@ pub(super) fn start(request: &Value) -> Result<Value> {
         None | Some(Value::Null) => Vec::new(),
         Some(args) => serde_json::from_value(args.clone()).map_err(Error::unavailable)?,
     };
-    let trust_args = trust_args.map_or_else(prepare_trust, Ok)?;
+    // A running Claude can overwrite its config while the setup script or tab starts.
+    let trust_args = trust_args
+        .filter(|_| kind != "claude" || binding.machine.is_some())
+        .map_or_else(prepare_trust, Ok)?;
     let launch = |trust_args: &[String]| {
         let mut command = vec![
             "agent",

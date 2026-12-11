@@ -32,6 +32,7 @@ const rules: Rules = { port: 4747, tailnet: null };
 const local = { host: "127.0.0.1:4747" };
 const write = { ...local, origin: "http://127.0.0.1:4747", "content-type": "application/json" };
 let dist: string;
+const testApps: ReturnType<typeof createApp>[] = [];
 
 it("uses defaults for blank link settings and accepts valid limits", () => {
   expect(linkSettings({ WG_LINK_MAX_AGE: " ", WG_LINK_PONG_MS: "" }))
@@ -57,11 +58,18 @@ beforeAll(async () => {
   // gql tries a failed query again after a delay: the tests do not wait for it.
   setTransport({ sleep: async () => {} });
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  for (const page of testApps.splice(0)) page.link.stop();
+  vi.unstubAllGlobals();
+});
 
 // The one workspace of most tests. Its key is read when the app is made, as the server reads its config.
 const workWorkspace = () => ({ id: "work", name: "Work", team: "CD", key: process.env.LINEAR_API_KEY ?? "", teamLabels: true });
-const app = (linkToken?: string) => createApp(rules, { team: "CD", dist, workspaces: [workWorkspace()], linkToken });
+const app = (linkToken?: string) => {
+  const page = createApp(rules, { team: "CD", dist, workspaces: [workWorkspace()], linkToken });
+  testApps.push(page);
+  return page;
+};
 /** An issue that the page may change: in a project of the served team, with no node card. */
 const mine = { team: { key: "CD" }, project: { id: "p1" }, description: "", labels: { nodes: [] }, comments: { nodes: [] } };
 /** A fetch stub that answers each Linear call with `data`, and records the GraphQL variables. */
@@ -755,22 +763,18 @@ describe("plan review", () => {
       return { ok: true, json: async () => ({ data }) };
     }));
     const a = app();
-    try {
-      const post = (on: unknown) => a.request("/api/projects/p1/plan-review", { method: "POST", headers: write, body: JSON.stringify({ on }) });
-      expect((await post("on")).status).toBe(400);
-      for (const on of [true, false]) {
-        const result = await post(on);
-        expect(result.status).toBe(200);
-        expect(await result.json()).toMatchObject({ ok: true, on });
-      }
-      expect(mutations).toEqual(["projectAddLabel", "projectRemoveLabel"]);
-      const sent: string[] = [];
-      const connection = await a.link.hub.joinCoordinator({ send: (text) => sent.push(text), close: () => {} }, { workspace: "work", id: "p1" });
-      await connection.receive(JSON.stringify({ v: 1, type: "hello", payload: { session: "s" } }));
-      expect(JSON.parse(sent[0])).toMatchObject({ type: "command", payload: { name: "next" } });
-    } finally {
-      a.link.stop();
+    const post = (on: unknown) => a.request("/api/projects/p1/plan-review", { method: "POST", headers: write, body: JSON.stringify({ on }) });
+    expect((await post("on")).status).toBe(400);
+    for (const on of [true, false]) {
+      const result = await post(on);
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({ ok: true, on });
     }
+    expect(mutations).toEqual(["projectAddLabel", "projectRemoveLabel"]);
+    const sent: string[] = [];
+    const connection = await a.link.hub.joinCoordinator({ send: (text) => sent.push(text), close: () => {} }, { workspace: "work", id: "p1" });
+    await connection.receive(JSON.stringify({ v: 1, type: "hello", payload: { session: "s" } }));
+    expect(JSON.parse(sent[0])).toMatchObject({ type: "command", payload: { name: "next" } });
   });
 });
 

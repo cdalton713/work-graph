@@ -5433,6 +5433,11 @@ class NotifyTests(unittest.TestCase):
 
 
 class ContractTests(unittest.TestCase):
+    def test_status_contract_names_the_metrics_note_fields(self):
+        self.assertEqual(wg.contract()["status_doc"]["note_verbs"]["metrics"],
+                         ["nodes", "asks", "pr_rounds", "pr_blocking", "plan_blocking", "plan_notes",
+                          "reviewer_jobs", "reviewer_minutes", "reviewer_tokens"])
+
     def test_v3_exposes_heartbeat_fields_and_tests_both_edge_cases(self):
         contract = wg.contract()
         self.assertEqual(contract["version"], 3)
@@ -5503,6 +5508,18 @@ class PublishTests(unittest.TestCase):
         self.assertEqual((b.get("wave"), b.get("next")), (None, "wait below"))
         self.assertNotIn("started_at", a)
         self.assertEqual(b["started_at"], "2026-01-01T00:00:00Z")
+
+    def test_the_status_document_publishes_local_metrics(self):
+        keymap = wg.load_keymap(self.d)
+        keymap["run"]["effort"]["reviewer_tokens"] = "127"
+        wg.save_keymap(self.d, keymap)
+        with patch.object(wg, "effort_usage", side_effect=AssertionError("transcript read")):
+            calls = self.publish()
+        document = next(v["i"]["content"] for name, v in calls if name == "mutation documentCreate")
+        block = json.loads(re.search(r"```json\n(.*)\n```", document).group(1))
+        self.assertIn({"level": "note",
+                       "text": "metrics @effort -: nodes=0 asks=0 pr_rounds=0 pr_blocking=0 plan_blocking=0 "
+                               "plan_notes=0 reviewer_jobs=0 reviewer_minutes=0 reviewer_tokens=127"}, block["lines"])
 
     def test_first_heartbeat_keeps_the_timestamp_from_a_v1_document(self):
         self.publish()
@@ -7955,6 +7972,12 @@ class ExplainTests(unittest.TestCase):
         self.assertIn("(references/jobs.md)\n## Follow-up jobs", both)
         self.assertEqual(both.count("(references/jobs.md)"), 1)
 
+    def test_review_explains_how_to_record_wave_findings(self):
+        text = wg.explain_text("review")
+        self.assertIn("review=clean review_blocking=0", text)
+        self.assertEqual(text.count("review_blocking=<n>"), 2)
+        self.assertIn("Keep the recorded count from the review round.", text)
+
     def test_the_command_lists_explains_and_refuses_an_unknown_verb(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(wg.main(["wg", "explain"]), 0)
@@ -8032,6 +8055,54 @@ class JournalTests(DirTests):
     def lines(self, baseline=False):
         entries = [json.loads(line) for line in (wgd(self.d) / "journal.jsonl").read_text().splitlines()]
         return [e for e in entries if baseline or e["kind"] != "baseline"]
+
+    def test_status_metrics_counts_only_waits_during_a_worker_dispatch(self):
+        self.keymap(rows={"a": {"review_blocking": "3"}})
+        journal = wgd(self.d) / "journal.jsonl"
+        journal.unlink(missing_ok=True)
+        at = "2026-01-01T00:00:00"
+        self.entry(at, "a", {"dispatch": (None, "d1"), "state": (None, "running")})
+        self.entry(at, "a", {"status": ("In Progress", wg.WAIT_STATUS)}, "status", "move")
+        self.entry(at, "a", {"dispatch": ("d1", None), "state": ("running", None)})
+        journal.rename(wgd(self.d) / "journal.1.jsonl")
+        self.entry(at, "a", {"status": ("In Review", wg.WAIT_STATUS)}, "status", "move")
+        self.entry(at, "a", {"review_round": (None, "1")})
+        with patch.object(wg, "gql", side_effect=AssertionError("Linear read")), \
+             patch.object(wg, "effort_usage", return_value=[]):
+            out, _ = self.call(wg.main, ["wg", "status", str(self.d), "--metrics"])
+        self.assertIn("nodes=1 asks=1 pr_rounds=1 pr_blocking=3 plan_blocking=0 plan_notes=0 "
+                      "reviewer_jobs=0 reviewer_minutes=0 reviewer_tokens=0\n", out)
+
+    def test_status_metrics_sums_the_blocking_count_of_each_review_round(self):
+        for first, second, expected in (("3", "0", 3), ("2", "2", 4)):
+            with self.subTest(first=first, second=second):
+                self.keymap()
+                folder = wgd(self.d)
+                (folder / "journal.jsonl").unlink(missing_ok=True)
+                (folder / "journal.1.jsonl").unlink(missing_ok=True)
+                with patch.object(wg, "sync_card", return_value=False):
+                    for fields in (["review_round=1", "review_blocking=1"], [f"review_blocking={first}"]):
+                        self.call(wg.main, ["wg", "run", "set", str(self.d), "a", *fields])
+                    (folder / "journal.jsonl").rename(folder / "journal.1.jsonl")
+                    for fields in (["review_round=2"], [f"review_blocking={second}"]):
+                        self.call(wg.main, ["wg", "run", "set", str(self.d), "a", *fields])
+                with patch.object(wg, "effort_usage", return_value=[]):
+                    out, _ = self.call(wg.main, ["wg", "status", str(self.d), "--metrics"])
+                    with patch.object(wg, "sync_card", return_value=False):
+                        self.call(wg.main, ["wg", "run", "set", str(self.d), "a", "review_blocking="])
+                    after, _ = self.call(wg.main, ["wg", "status", str(self.d), "--metrics"])
+                self.assertIn(f"pr_rounds=2 pr_blocking={expected} ", out)
+                self.assertEqual(after, out)
+
+    def test_status_metrics_reports_findings_cost_and_pruned_results(self):
+        case = json.loads((Path(__file__).resolve().parents[1] / "fixture/status-metrics.json").read_text())
+        km = self.keymap()
+        km["run"] = {"effort": case["effort"], "nodes": {}}
+        wg.save_keymap(self.d, km)
+        (wgd(self.d) / "journal.jsonl").write_text(json.dumps(case["journal"]) + "\n")
+        with patch.object(wg, "effort_usage", return_value=[]):
+            out, _ = self.call(wg.main, ["wg", "status", str(self.d), "--metrics"])
+        self.assertEqual(out.splitlines(), case["stdout"])
 
     def test_run_set_journals_each_changed_field_but_no_secret_and_no_same_value(self):
         self.keymap(rows={"a": {"pr": "7", "review": "requested"}})
@@ -8377,6 +8448,16 @@ class UsageTests(DirTests):
         roles = {s["session"]: s["role"] for s in self.usage()["sessions"]}
         self.assertEqual(roles, {"human": "other", "coord": "coordinator", "skill": "coordinator",
                                  "rollout-cx": "coordinator", "rollout-cy": "other"})
+
+    def test_a_plan_review_marker_takes_precedence_over_the_worker_preamble(self):
+        self.claude(self.d, "review", f"{wg.USAGE_WORKER}\n\nWG-PLAN-REVIEW graph 1",
+                    [("r1", "2026-01-01T10:00:00Z", 1, 2, 3, 4)], ran="wg next .")
+        self.codex(self.d, "unmarked", "What does WG-PLAN-REVIEW do?",
+                   [("2026-01-01T10:00:00Z", 10, 0, 1, 10)])
+        got = self.usage()
+        self.assertEqual(got["roles"]["reviewer"]["sessions"], 1)
+        self.assertEqual({s["session"]: s["role"] for s in got["sessions"]},
+                         {"review": "reviewer", "rollout-unmarked": "other"})
 
     def test_a_usage_value_that_is_not_a_number_is_skipped(self):
         self.claude(self.d, "bad", "x", [("b1", "2026-01-01T10:00:00Z", "bad", 0, 0, 1),

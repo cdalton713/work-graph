@@ -1,0 +1,24 @@
+{
+  "effort": {
+    "reviewer_jobs": "4",
+    "reviewer_minutes": 21,
+    "reviewer_retries": "2",
+    "reviewer_fallbacks": 1,
+    "reviewer_tokens": "135",
+    "plan_finding_a": { "kind": "graph", "severity": "blocking", "type": "scope", "state": "fix" },
+    "plan_finding_b": { "kind": "graph", "severity": "note", "type": "scope" },
+    "plan_finding_c": { "kind": "readiness", "severity": "note", "type": 5, "state": "" }
+  },
+  "journal": {
+    "time": "2026-01-01T00:00:00Z", "kind": "run", "command": "load --apply --prune", "key": "pruned",
+    "changes": { "review_blocking": ["4", null], "review_round": ["1", null] }
+  },
+  "stdout": [
+    "Example",
+    "nodes=0 asks=0 pr_rounds=0 pr_blocking=4 plan_blocking=1 plan_notes=2 reviewer_jobs=4 reviewer_minutes=21 reviewer_tokens=135",
+    "reviewer_retries=2 reviewer_fallbacks=1",
+    "graph blocking scope fix: 1",
+    "graph note scope -: 1",
+    "readiness note - -: 1"
+  ]
+}

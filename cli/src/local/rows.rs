@@ -140,6 +140,12 @@ fn set(
     let o = row
         .as_object_mut()
         .ok_or_else(|| invalid("run row must be an object"))?;
+    if let Some(round) = fields.get("review_round")
+        && round != ""
+        && o.get("review_round") != Some(round)
+    {
+        o.shift_remove("review_blocking");
+    }
     for (f, v) in fields.as_object().unwrap() {
         if v == "" {
             o.shift_remove(f);

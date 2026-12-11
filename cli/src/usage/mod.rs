@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::{path::Path, process::ExitCode, sync::LazyLock};
 
 const WORKER: &str = "You are working inside Orca, a multi-agent IDE. You are a dispatched worker.";
+const ROLES: [&str; 4] = ["coordinator", "worker", "reviewer", "other"];
 static UTILITY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(chat|session|conversation|thread|tab)(?:'s)? (name|title)\b|\bbranch name\b|\bcommit message\b|^\s*reply with ok\b").unwrap()
 });
@@ -68,7 +69,12 @@ impl Session {
 
     fn row(self, agent: &str, file: &Path, key: &Option<String>) -> Value {
         let first = self.first_message.as_deref().unwrap_or("").trim_start();
-        let role = if first.starts_with(WORKER) {
+        let role = if first
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("WG-PLAN-REVIEW"))
+        {
+            "reviewer"
+        } else if first.starts_with(WORKER) {
             "worker"
         } else if key.is_none()
             && self.coordinating
@@ -217,7 +223,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         .transpose()?;
     let rows = discovery::sessions(path, start).map_err(|e| e.to_string())?;
     let mut roles = json!({});
-    for role in ["coordinator", "worker", "other"] {
+    for role in ROLES {
         roles[role] = sum(rows.iter().filter(|r| r["role"] == role));
     }
     let total = sum(rows.iter());
@@ -231,4 +237,15 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         table::print(&rows, &roles, &total, all);
     }
     Ok(())
+}
+
+pub(crate) fn reviewer_tokens(dir: &Path) -> std::io::Result<Option<u64>> {
+    let rows = discovery::sessions(dir, None)?;
+    let mut reviewers = rows.iter().filter(|r| r["role"] == "reviewer").peekable();
+    Ok(reviewers.peek().is_some().then(|| {
+        reviewers
+            .flat_map(|row| [row["input"].as_u64(), row["output"].as_u64()])
+            .flatten()
+            .fold(0, u64::saturating_add)
+    }))
 }

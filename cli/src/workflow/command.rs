@@ -61,6 +61,9 @@ enum Verb {
         dir: PathBuf,
         #[arg(long)]
         phase: Option<String>,
+        /// Show effort counters from local records.
+        #[arg(long, conflicts_with = "phase")]
+        metrics: bool,
     },
 }
 
@@ -95,6 +98,18 @@ fn execute(verb: Verb) -> Result<u8, String> {
         | Verb::Archive { dir, .. }
         | Verb::Status { dir, .. } => dir,
     };
+    if matches!(verb, Verb::Status { metrics: true, .. }) {
+        let plan = installation
+            .config
+            .load_plan(dir)
+            .map_err(|e| e.to_string())?;
+        let km = crate::state::load_keymap(dir).map_err(|e| e.to_string())?;
+        let human = installation.config.settings()["human"]
+            .as_str()
+            .unwrap_or("Human");
+        crate::local::metrics::Metrics::read(dir, &plan, &km["run"], human)?.print(dir, &plan)?;
+        return Ok(0);
+    }
     crate::page::refresh_workflow(
         &installation,
         dir,
@@ -160,7 +175,7 @@ fn execute(verb: Verb) -> Result<u8, String> {
             )
         }
         Verb::Archive { apply, .. } => archive(&mut client(&installation, &plan)?, apply, true),
-        Verb::Status { ref dir, phase } => {
+        Verb::Status { ref dir, phase, .. } => {
             let km = crate::state::load_keymap(dir).map_err(|e| e.to_string())?;
             let snap = if km["nodes"].as_object().is_some_and(|m| m.is_empty()) {
                 Snapshot {

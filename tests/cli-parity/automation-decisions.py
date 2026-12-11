@@ -617,6 +617,24 @@ def publication(f):
     assert any("receipt-id" in line["text"] for line in actual[1]["lines"])
     assert any("do ask-merge: #7" in card for card in actual[2])
 
+    f.km["run"]["effort"]["reviewer_tokens"] = "127"
+    journal = wgd(f.dir) / "journal.1.jsonl"
+    journal.mkdir()
+    try:
+        for binary in (REFERENCE, CANDIDATE):
+            f.docs.clear()
+            proc, _ = f.execute(binary, ["next", str(f.dir), "--all"])
+            assert proc.stderr.count("warn metrics:") == 1, proc.stderr
+            assert len(f.docs) == 1, (proc.stderr, f.docs)
+            doc = json.loads(f.docs[0].split("```json\n")[1].split("\n```")[0])
+            assert doc["lines"][-1] == {
+                "level": "note",
+                "text": "metrics @effort -: nodes=0 asks=0 pr_rounds=0 pr_blocking=0 plan_blocking=0 "
+                        "plan_notes=0 reviewer_jobs=0 reviewer_minutes=0 reviewer_tokens=0",
+            }, doc
+    finally:
+        journal.rmdir()
+
 
 def collaboration(f):
     f.reset()

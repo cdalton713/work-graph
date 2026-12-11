@@ -261,7 +261,20 @@
       "wait_interval",
       "contract",
       "agents"
-    ]
+    ],
+    "note_verbs": {
+      "metrics": [
+        "nodes",
+        "asks",
+        "pr_rounds",
+        "pr_blocking",
+        "plan_blocking",
+        "plan_notes",
+        "reviewer_jobs",
+        "reviewer_minutes",
+        "reviewer_tokens"
+      ]
+    }
   },
   "statuses": [
     "Todo",

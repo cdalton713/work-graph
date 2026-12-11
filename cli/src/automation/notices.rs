@@ -186,7 +186,12 @@ pub(super) fn asks(e: &Effort) -> Vec<Value> {
                             .map(|s| format!("The worker stopped: {s}"))
                     })
                     .unwrap_or_default();
-                asks.push(json!({"id":m["id"],"key":key,"issue":e.km["nodes"][key]["identifier"],"from":text(&m["from"]),"at":m["createdAt"].as_str().unwrap_or(text(&m["at"])),"run":run,"kind":m["type"],"body":body}));
+                // Orca names the time `created_at`; older versions used `createdAt`.
+                let at = ["created_at", "createdAt", "at"]
+                    .iter()
+                    .find_map(|k| m[*k].as_str())
+                    .unwrap_or_default();
+                asks.push(json!({"id":m["id"],"key":key,"issue":e.km["nodes"][key]["identifier"],"from":text(&m["from"]),"at":at,"run":run,"kind":m["type"],"body":body}));
             }
         }
     }
@@ -376,7 +381,7 @@ const REMIND_AFTER: i64 = 15 * 60;
 static IDENTIFIER: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^[A-Za-z][A-Za-z0-9_]*-[0-9]+$").unwrap());
 static URGENT: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"(?i)\b(regression|production|incident)\b").unwrap());
+    LazyLock::new(|| regex::Regex::new(r"(?i)\b(production|incident)\b").unwrap());
 
 fn remaining(deadline: Instant) -> Result<Duration> {
     Ok(deadline
@@ -492,11 +497,20 @@ pub(super) fn reminders(entries: &Entries, asks: &[Value]) -> Reminders {
         let ask = asks
             .iter()
             .find(|a| *id == signature(&format!("ask:{}", text(&a["id"]))));
+        // Marking a PR ready and merging it are two moves with the same page notice kind.
+        let action = if msg.contains(" ask-ready ") || msg.contains(": mark PR #") {
+            "ready"
+        } else {
+            kind
+        };
         let key = match ask {
             Some(_) => id.clone(),
-            None => signature(&format!("{issue}:{kind}")),
+            None => signature(&format!("{issue}:{action}")),
         };
-        let onset = ask.and_then(|a| a["at"].as_str()).map(str::to_owned);
+        let onset = ask
+            .and_then(|a| a["at"].as_str())
+            .filter(|at| epoch(&json!(at)).is_some())
+            .map(str::to_owned);
         out.entry(key)
             .or_insert_with(|| (msg.clone(), issue.clone(), kind, onset));
     }
@@ -519,6 +533,7 @@ pub(super) fn due_reminders(
     for (id, (.., onset)) in moves {
         let at = row["human_since"]
             .get(id)
+            .filter(|at| epoch(at).is_some())
             .cloned()
             .or_else(|| onset.clone().map(Value::from))
             .unwrap_or_else(|| json!(stamp));
@@ -588,9 +603,11 @@ fn remind(
     };
     let human = text(&settings["human"]);
     let effort = text(&e.plan["effort"]["name"]);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Each channel gets its share of the 5 seconds, so a slow one does not starve the others.
+    let share = Duration::from_secs(5) / due.len().max(1) as u32;
     for (n, ids) in due {
         let channel = &channels[n];
+        let deadline = Instant::now() + share;
         let mut done = 0;
         let result = if channel["type"] == "page" {
             let page = ids
@@ -670,8 +687,32 @@ pub(super) fn stall(e: &Effort, lines: &[(String, String)], now: DateTime<Utc>) 
         .flatten()
         .filter(|c| c["type"] != "page")
         .peekable();
-    // With no channel but the page, the warning line above is the one report.
-    if channels.peek().is_some() && !broadcast(e, channels, &title, &summary, &key) {
+    let mut sent = channels.peek().is_none() || broadcast(e, channels, &title, &summary, &key);
+    // A page channel gets a notice on the issue of the first `do` line.
+    let first = lines
+        .iter()
+        .find(|(l, _)| l == "do")
+        .map(|(_, t)| t.as_str());
+    let issue = first
+        .and_then(|t| t.split_whitespace().nth(2))
+        .map(|s| s.trim_end_matches(':').to_owned())
+        .filter(|s| IDENTIFIER.is_match(s));
+    if let Some(issue) = issue {
+        let entries = Entries::from([(key.clone(), (summary.clone(), issue, "wait"))]);
+        for c in settings["notify"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["type"] == "page")
+        {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            match page_notices(e, c, std::slice::from_ref(&key), &entries, deadline, &mut 0) {
+                Ok(()) => sent = true,
+                Err(err) => eprintln!("warn notify: page: {err}"),
+            }
+        }
+    }
+    if !sent {
         save_fields(e.dir, &[("stall_alarm", Value::Null)])?;
     }
     Ok(())

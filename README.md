@@ -393,15 +393,15 @@ Each channel of `notify` is one of these:
 A channel with `"only": "reminders"` (a webhook or a command) gets only the reminders and the stall alarms below.
 
 **Reminders.** An entry that stays for 15 minutes gets one reminder through each channel, also from `wg wake`
-while the coordinator is idle: a page notice, or one message for each entry with its own `{key}`. An entry is its
-issue and kind, so a merge that moves from `ask-merge` to `wait human` stays one entry; a worker question counts
+while the coordinator is idle: a page notice, or one message for each entry with its own `{key}`, each channel with its share of the 5 seconds. An entry is its
+issue and action, so a merge that moves from `ask-merge` to `wait human` stays one entry; a worker question counts
 from the time it was asked. `human_since` of `@effort` holds when each entry began, and `reminded_<n>` the entries
 that channel `<n>` got; a channel that failed tries again at a later run. In the quiet hours, a reminder waits until
-they end, except for an entry that names a regression, production, or an incident.
+they end, except for an entry that names production or an incident.
 
 **Stall alarm.** When an effort has `do` lines and the journal has no state change for 30 minutes, `wg wake` and
-`wg tick` send one alarm through the channels other than `page`, also while the coordinator works. With only a
-`page` channel, the alarm is one `warn stall:` line. `stall_alarm` of
+`wg tick` send one alarm, also while the coordinator works: a message through each channel other than `page`, and a
+page notice on the issue of the first `do` line. `stall_alarm` of
 `@effort` holds the time of the last change that was reported, so a stall gets one alarm. A `wait worker`,
 `wait reviewer`, or `wait review` line on an agent that ended, or that is over its time limit, is a `do` line
 (`collect` or `stalled`; `skills/work-graph/references/recovery.md` "Agent waits").

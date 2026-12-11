@@ -22,16 +22,18 @@ pub(crate) fn orca_probe(dispatch: &str) -> Result<Option<Value>> {
     }
 }
 
-/// The time of the last journal entry of `key` that set `field` to `value` (any value when `None`).
-fn set_at(journal: &[Value], key: &str, field: &str, value: Option<&str>) -> Option<i64> {
+/// The position and time of the last journal entry of `key` that set `field` to `value` (any
+/// value when `None`). The position keeps the order of entries in the same second.
+fn set_at(journal: &[Value], key: &str, field: &str, value: Option<&str>) -> Option<(usize, i64)> {
     journal
         .iter()
-        .filter(|e| e["key"] == key)
-        .filter(|e| {
+        .enumerate()
+        .filter(|(_, e)| e["key"] == key)
+        .filter(|(_, e)| {
             let new = &e["changes"][field][1];
             !new.is_null() && value.is_none_or(|v| new == v)
         })
-        .filter_map(|e| epoch(&e["time"]))
+        .filter_map(|(i, e)| Some((i, epoch(&e["time"])?)))
         .next_back()
 }
 
@@ -123,17 +125,20 @@ pub(crate) fn check(
                 "worker" => (row["dispatch"].as_str(), epoch(&row["started_at"])),
                 "reviewer" => {
                     let id = row["review_dispatch"].as_str();
-                    (id, set_at(&entries, key, "review_dispatch", id))
+                    (
+                        id,
+                        set_at(&entries, key, "review_dispatch", id).map(|(_, t)| t),
+                    )
                 }
                 _ => {
                     // A new request records `merge_review` or counts `thorough_count` again; a
                     // dispatch counts only when it was recorded for the current request.
-                    let since = set_at(&entries, key, "merge_review", Some("requested"))
+                    let request = set_at(&entries, key, "merge_review", Some("requested"))
                         .max(set_at(&entries, key, "thorough_count", None));
                     let id = row["merge_review_dispatch"].as_str();
                     let current = set_at(&entries, key, "merge_review_dispatch", id)
-                        .is_some_and(|at| since.is_none_or(|since| at >= since));
-                    (id.filter(|_| current), since)
+                        .is_some_and(|(at, _)| request.is_none_or(|(since, _)| at >= since));
+                    (id.filter(|_| current), request.map(|(_, t)| t))
                 }
             };
         let age = since.map(|t| (now - t).max(0));
@@ -272,6 +277,27 @@ mod tests {
             found[0].1,
             "review a EX-1: #7: the thorough review is requested (age 30m, no agent recorded)"
         );
+    }
+
+    #[test]
+    fn a_dispatch_before_the_request_in_the_same_second_is_old() {
+        let km = json!({"run":{"nodes":{"a":{"merge_review":"requested","merge_review_dispatch":"ctx_old"}}}});
+        let at = "2026-12-10T09:00:00Z";
+        let journal = [
+            json!({"key":"a","time":at,"changes":{"merge_review_dispatch":[null,"ctx_old"]}}),
+            json!({"key":"a","time":at,"changes":{"merge_review":["clean","requested"]}}),
+        ];
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-10T09:10:00Z")
+            .unwrap()
+            .timestamp();
+        let mut found = lines(&[(
+            "wait",
+            "review a EX-1: #7: the thorough review is requested",
+        )]);
+        check(&mut found, &km, || journal.to_vec(), now, &mut |_| {
+            panic!("the old dispatch is not read")
+        });
+        assert_eq!(found[0].0, "wait");
     }
 
     #[test]

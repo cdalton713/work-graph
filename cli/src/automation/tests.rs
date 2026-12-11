@@ -575,9 +575,12 @@ esac
     assert_eq!(replaced, (0, format!("start: {why}")));
     let wake = machine::read_state(&home.join(".local/state/work-graph/wake.json")).unwrap();
     assert_eq!(wake[format!("{}#last", dir.display())]["reason"], why);
-    // The started coordinator gets time for its first wg next.
+    // The replacement releases the record, and the started coordinator gets time for its first
+    // wg next.
+    let released = crate::state::load_keymap(&dir).unwrap();
+    assert!(released["run"]["effort"]["coordinator_session"].is_null());
     assert_eq!(
-        precheck::wake(&dir, &km, now + 720., start, |_| panic!())
+        precheck::wake(&dir, &released, now + 720., start, |_| panic!())
             .unwrap()
             .result(),
         (
@@ -661,6 +664,14 @@ fn human_moves_get_one_reminder_per_channel_after_15_minutes_outside_quiet_hours
             .keys()
             .collect::<Vec<_>>()
     );
+    // Marking the PR ready is another move than merging it.
+    let ready = [("do".to_string(), "ask-ready b EX-2: #7".to_string())];
+    assert_ne!(
+        moves.keys().collect::<Vec<_>>(),
+        notices::reminders(&notices::human_entries(&ready, &[]), &[])
+            .keys()
+            .collect::<Vec<_>>()
+    );
     let settings = json!({"quiet_hours":{"from":"21:00","to":"07:00","zone":"Europe/Berlin"}});
     let mut row = json!({});
     // 2026-12-10 12:00 in Berlin (11:00Z).
@@ -691,7 +702,8 @@ fn human_moves_get_one_reminder_per_channel_after_15_minutes_outside_quiet_hours
     let late = night + chrono::Duration::minutes(30);
     assert!(notices::due_reminders(&mut row, &moves, 1, &settings, late).is_empty());
     assert!(notices::quiet(&settings, late));
-    assert!(notices::urgent("ask p9 EX-9: production regression"));
+    assert!(notices::urgent("ask p9 EX-9: production outage"));
+    assert!(!notices::urgent("ask p9 EX-9: regression test cleanup"));
     let morning = Utc.with_ymd_and_hms(2026, 12, 11, 6, 5, 0).unwrap();
     assert_eq!(
         notices::due_reminders(&mut row, &moves, 1, &settings, morning).len(),

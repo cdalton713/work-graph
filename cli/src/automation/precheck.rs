@@ -53,8 +53,8 @@ fn seconds(value: &Value) -> Option<f64> {
 
 /// Record the Orca session that runs `wg next` in the plan worktree as the effort's coordinator.
 /// The status check runs `wg next` from its own worktree with `--no-publish`. A session takes
-/// over the record only while the recorded one does not work, so a reviewer that runs `wg next`
-/// in the core worktree cannot take it from a working coordinator.
+/// over the record only when Orca no longer lists the recorded one, so a reviewer that runs
+/// `wg next` in the core worktree cannot take it from the coordinator.
 pub fn record_coordinator(dir: &Path, now: DateTime<Utc>) -> Result<()> {
     let Some(session) = std::env::var("ORCA_AGENT_SESSION_ID")
         .ok()
@@ -73,9 +73,10 @@ pub fn record_coordinator(dir: &Path, now: DateTime<Utc>) -> Result<()> {
         if seconds(&row["coordinator_seen"]).is_some_and(|t| now.timestamp() as f64 - t < 60.) {
             return Ok(());
         }
-    } else if row["coordinator_session"].is_string()
-        && coordinator(&km, &agents(false)?).is_some_and(|a| a["state"] == "working")
+    } else if row["coordinator_session"].is_string() && coordinator(&km, &agents(false)?).is_some()
     {
+        // The recorded coordinator is still open in Orca; `wg wake` releases the record when it
+        // replaces it.
         return Ok(());
     }
     save_fields(
@@ -94,12 +95,6 @@ pub fn record_coordinator(dir: &Path, now: DateTime<Utc>) -> Result<()> {
 fn coordinator<'a>(km: &Value, alive: &'a [Value]) -> Option<&'a Value> {
     let session = km["run"]["effort"]["coordinator_session"].as_str()?;
     alive.iter().find(|a| a["orcaSessionId"] == session)
-}
-
-/// Whether the recorded coordinator of the effort works now.
-pub(super) fn coordinator_working(km: &Value) -> Result<bool> {
-    let alive = agents(false)?;
-    Ok(coordinator(km, &alive).is_some_and(|a| a["state"] == "working"))
 }
 
 /// Wake an idle coordinator: Orca delivers the message as its next turn. A chat agent takes its
@@ -227,16 +222,26 @@ pub fn wake(
         }
         Decision::Start(reason) => reason,
     };
-    // The read takes time: a coordinator that ran wg next meanwhile made progress.
-    if let Some(agent) = current {
-        let fresh = crate::state::load_keymap(dir)?;
-        if fresh["run"]["effort"]["coordinator_session"] != agent["orcaSessionId"]
-            || seconds(&fresh["run"]["effort"]["coordinator_seen"]) != seen
-        {
-            return Ok(Decision::Skip(
-                "the coordinator ran wg next during this check".into(),
-            ));
-        }
+    // The read takes time: a coordinator that ran wg next or began to work meanwhile is not
+    // started again.
+    let fresh = crate::state::load_keymap(dir)?;
+    if fresh["run"]["effort"]["coordinator_session"] != row["coordinator_session"]
+        || seconds(&fresh["run"]["effort"]["coordinator_seen"]) != seen
+    {
+        return Ok(Decision::Skip(
+            "a coordinator ran wg next during this check".into(),
+        ));
+    }
+    if let Some(agent) = agents(false)
+        .ok()
+        .and_then(|alive| coordinator(&fresh, &alive).cloned())
+        .filter(|a| a["state"] != "done")
+    {
+        return Ok(Decision::Skip(format!(
+            "the coordinator {} is {} now",
+            text(&agent["orcaSessionId"]),
+            text(&agent["state"])
+        )));
     }
     let reason = match (current, nudged_at) {
         (None, _) => reason,
@@ -256,6 +261,15 @@ pub fn wake(
                         "nudged the idle coordinator {id}: {reason}"
                     )));
                 }
+                // Orca can take a message after the client stopped waiting: count it as sent.
+                Err(e) if e.to_string().contains("timed out") => {
+                    update(&path, |s| {
+                        s[&nudge_key] = json!({"session": id, "at": now});
+                    })?;
+                    return Ok(Decision::Skip(format!(
+                        "the nudge to the idle coordinator {id} got no answer; it counts as sent"
+                    )));
+                }
                 Err(e) => format!(
                     "the nudge to the idle coordinator {id} failed ({}): {reason}",
                     e.to_string().chars().take(120).collect::<String>()
@@ -263,7 +277,18 @@ pub fn wake(
             }
         }
     };
-    start(&here_text, km, &alive, now, &path, &state, reason)
+    let decision = start(&here_text, km, &alive, now, &path, &state, reason)?;
+    if current.is_some() && matches!(decision, Decision::Start(_)) {
+        // The fresh coordinator records itself at its first wg next.
+        save_fields(
+            dir,
+            &[
+                ("coordinator_session", Value::Null),
+                ("coordinator_seen", Value::Null),
+            ],
+        )?;
+    }
+    Ok(decision)
 }
 
 /// Whether the journal has no change for the stall time and that stall got no alarm yet.

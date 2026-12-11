@@ -713,21 +713,22 @@ impl scheduled::TickServices for Tick<'_> {
             } else {
                 Actions::read(&e, &snap, gates, ReadMode::Tick)?
             };
+            if notify
+                && !complete
+                && let Err(err) = notices::stall(&e, &a.lines, Utc::now())
+            {
+                eprintln!("warn stall: {err}");
+            }
             if let Some(skip) = publish::publish(&e, &a, None, true)? {
                 format!("skipped: {skip}")
             } else {
                 let mut record = state.get(&key).cloned().unwrap_or(json!({}));
                 record["complete"] = json!(complete);
-                if notify && !complete {
-                    if let Err(err) = notices::notify(&e, &a.lines, &notices::asks(&e)) {
-                        eprintln!("warn notify: {err}");
-                    }
-                    if a.lines.iter().any(|(l, _)| l == "do")
-                        && !precheck::coordinator_working(&e.km).unwrap_or(true)
-                        && let Err(err) = notices::stall(&e, &a.lines, Utc::now())
-                    {
-                        eprintln!("warn stall: {err}");
-                    }
+                if notify
+                    && !complete
+                    && let Err(err) = notices::notify(&e, &a.lines, &notices::asks(&e))
+                {
+                    eprintln!("warn notify: {err}");
                 }
                 let members = a.members.into_iter().collect();
                 scheduled::deliver_members(

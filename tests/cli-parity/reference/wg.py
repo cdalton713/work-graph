@@ -2914,14 +2914,32 @@ def plan_review_gate(plan, km, rows, key=None):
         mapped = km["nodes"].get(k, {}).get("digest") or current["nodes"].get(k, {}).get("digest", {})
         return not mapped or rows.get(k, {}).get(field) != mapped.get(digest)
 
+    def fresh_scope(kind):
+        if kind == "readiness":
+            return {k for k in effort.get("wave", "").split(",") if k in nodes
+                    and nodes[k]["kind"] in ("task", "spike") and not rows.get(k, {}).get("dispatch")
+                    and changed(k, "text", "readiness_seen")}
+        delta = {k for k in nodes if changed(k, "structure", "graph_seen")}
+        scope = set(delta)
+        for edge in plan["edges"]:
+            if edge["from"] in delta or edge["to"] in delta:
+                scope.update((edge["from"], edge["to"]))
+        phases = {str(nodes[k]["phase"]) for k in scope if nodes[k]["kind"] in ("merge-point", "ship-point", "ops")}
+        phases.update(entry.split(":")[0] for entry in loaded["graph_phases"].split(",")
+                      if entry not in effort.get("graph_phases_seen", "").split(","))
+        edges = set(map(tuple, loaded["graph_edges"])) ^ set(map(tuple, effort.get("graph_edges_seen", [])))
+        phases.update(phase for edge in edges for phase in edge[2:])
+        scope.update(k for k, node in nodes.items() if str(node["phase"]) in phases)
+        return scope
+
     for kind in ("graph", "readiness") if key is not None else ("graph",):
         prefix = f"{kind}_review_"
         state = effort.get(prefix + "state")
         round_number = effort.get(prefix + "round", 1)
         active = {i: f for i, f in findings.items() if f["kind"] == kind}
-        if effort.get(prefix + "cycle_state") == "running" and state != "reported":
-            if key is not None and key not in effort.get(prefix + "scope", []):
-                continue
+        changed_keys = fresh_scope(kind)
+        running = effort.get(prefix + "cycle_state") == "running" and state != "reported"
+        if running and (key is None or key in changed_keys or key in effort.get(prefix + "scope", [])):
             detail = f"{kind} review round {round_number}"
             waiting = None
             for part in (prefix, "readiness_text_") if kind == "readiness" else (prefix,):
@@ -2944,25 +2962,10 @@ def plan_review_gate(plan, km, rows, key=None):
             scope = ({k for f in active.values() for k in f["nodes"]}
                      if round_number == 1 and all(f["state"] != "open" for f in active.values()) else set())
             round_number = 2
-        elif kind == "graph":
-            round_number = 1
-            delta = {k for k in nodes if changed(k, "structure", "graph_seen")}
-            scope = set(delta)
-            for edge in plan["edges"]:
-                if edge["from"] in delta or edge["to"] in delta:
-                    scope.update((edge["from"], edge["to"]))
-            phases = {str(nodes[k]["phase"]) for k in scope if nodes[k]["kind"] in ("merge-point", "ship-point", "ops")}
-            phases.update(entry.split(":")[0] for entry in loaded["graph_phases"].split(",")
-                          if entry not in effort.get("graph_phases_seen", "").split(","))
-            edges = set(map(tuple, loaded["graph_edges"])) ^ set(map(tuple, effort.get("graph_edges_seen", [])))
-            phases.update(phase for edge in edges for phase in edge[2:])
-            scope.update(k for k, node in nodes.items() if str(node["phase"]) in phases)
         else:
             round_number = 1
-            scope = {k for k in effort.get("wave", "").split(",") if k in nodes
-                     and nodes[k]["kind"] in ("task", "spike") and not rows.get(k, {}).get("dispatch")
-                     and changed(k, "text", "readiness_seen")}
-        if scope and (key is None or key in scope):
+            scope = changed_keys
+        if not running and scope and (key is None or key in scope):
             reviewer = resolve_agent(plan, "reviewer").get("agent")
             writer = resolve_agent(plan, "coordinator").get("agent", "codex")
             agent = reviewer or writer
@@ -2971,6 +2974,8 @@ def plan_review_gate(plan, km, rows, key=None):
         ids = [i for i, finding in active.items() if key in finding["nodes"]]
         if ids:
             return ("do", f"plan-finding {key} {km['nodes'][key]['identifier']}: {','.join(ids)}")
+        if key in changed_keys and state == "reported":
+            return ("wait", f"plan-reviewer @effort: {kind} review round {effort.get(prefix + 'round', 1)} awaits completion")
     if key is not None and effort.get("autonomy_seen") == "supervised":
         row = rows.get(key, {})
         approval = plan_review_digest([row.get(k) for k in ("graph_seen", "readiness_seen", "readiness_description")])

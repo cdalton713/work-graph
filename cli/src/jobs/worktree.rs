@@ -144,10 +144,18 @@ pub(super) fn orca() -> Command {
     Command::new(std::env::var_os("ORCA_CLI_COMMAND").unwrap_or_else(|| "orca".into()))
 }
 pub(crate) fn request(args: &[&str]) -> Result<Value, String> {
+    request_result(args).and_then(|result| {
+        if result.is_object() {
+            Ok(result)
+        } else {
+            Err("invalid Orca response".into())
+        }
+    })
+}
+pub(crate) fn request_result(args: &[&str]) -> Result<Value, String> {
     let v: Value = serde_json::from_str(&output(orca().args(args).arg("--json"))?)
         .map_err(|e| e.to_string())?;
     v.get("result")
-        .filter(|r| r.is_object())
         .cloned()
         .ok_or_else(|| "invalid Orca response".into())
 }

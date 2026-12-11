@@ -131,6 +131,8 @@ class Services:
         self.cards = []
         self.triage_error = False
         self.moves = []
+        self.autonomy_label = None
+        self.plan_review_on = None
 
     def node(self, key, status="Ready", kind="task", labels=(), lane=None, **row):
         node = {"key": key, "kind": kind, "title": key, "phase": "1"}
@@ -242,7 +244,7 @@ class Services:
                     "labels": page(
                         [
                             {
-                                "name": effort.get("autonomy_seen", "standard"),
+                                "name": self.autonomy_label or effort.get("autonomy_seen", "standard"),
                                 "parent": {"name": "autonomy"},
                             },
                             {
@@ -251,7 +253,8 @@ class Services:
                                 "parent": {"name": "review"},
                             },
                         ] + ([{"name": "plan-review:on", "parent": {"name": "plan-review"}}]
-                             if effort.get("plan_review_seen") == "on" else [])
+                             if (self.plan_review_on if self.plan_review_on is not None
+                                 else effort.get("plan_review_seen") == "on") else [])
                     )
                 }
             }
@@ -704,6 +707,43 @@ def plan_review_decisions(f):
     f.km["run"]["effort"].update(plan_review_seen="on", wave="a")
     actual, _ = f.compare(expected=["do graph-review @effort round 1: 2 nodes, agent claude"])
     assert "do dispatch a" not in actual.stdout
+    f.node("b", "Ready")
+    f.km["run"]["effort"].update(wave="a,b", graph_review_cycle_state="running", graph_review_state="running",
+                               graph_review_scope=["a"], graph_review_started_at="2999-01-01T00:00:00Z",
+                               graph_review_dispatch="graph-worker")
+    actual, _ = f.compare(expected=["wait plan-reviewer @effort: graph review round 1, dispatch graph-worker"])
+    assert "do dispatch b" not in actual.stdout
+    assert "do readiness-review" not in actual.stdout
+    f.km["run"]["effort"].update(graph_review_cycle_state="reported", graph_review_state="reported",
+                               plan_finding_example={"kind": "graph", "severity": "blocking", "state": "fix", "nodes": ["a"]})
+    actual, _ = f.compare(expected=[
+        "do graph-review @effort round 2: 1 nodes, agent claude",
+        "wait plan-reviewer @effort: graph review round 1 awaits completion",
+    ])
+    assert "do dispatch b" not in actual.stdout
+    f.plan_review_on = False
+    actual, _ = f.execute(CANDIDATE, ["next", str(f.dir), "--all", "--no-publish"])
+    assert "do dispatch b" in actual.stdout
+    f.km = json.loads((wgd(f.dir) / "keymap.json").read_text())
+    f.node("older", "In Progress", job="dispatch", state="running", dispatch="old-worker")
+    f.plan_review_on = True
+    actual, _ = f.execute(CANDIDATE, ["next", str(f.dir), "--all", "--no-publish"])
+    assert "set the plan review to on (was off)" in actual.stdout
+    assert "do graph-review @effort round 1" in actual.stdout
+    assert "wait worker older EX-older: job=dispatch dispatch=old-worker" in actual.stdout
+
+
+def tick_keeps_the_coordinator_level_change(f):
+    f.reset()
+    f.node("ship", "Todo", "ship-point")
+    f.km["run"]["effort"]["autonomy_seen"] = "standard"
+    f.autonomy_label = "full"
+    f.execute(CANDIDATE, ["tick", "--root", str(f.root), "--channel", "none"])
+    ticked = json.loads((wgd(f.dir) / "keymap.json").read_text())
+    assert ticked["run"]["effort"]["autonomy_seen"] == "standard"
+    f.km = ticked
+    actual, _ = f.execute(CANDIDATE, ["next", str(f.dir), "--all", "--no-publish"])
+    assert "do autonomy @effort -: Operator set the autonomy level to full (was standard)" in actual.stdout
 
 
 with (
@@ -728,3 +768,4 @@ with (
     publication(f)
     collaboration(f)
     plan_review_decisions(f)
+    tick_keeps_the_coordinator_level_change(f)

@@ -72,7 +72,19 @@ elif sys.argv[1:3]==['agent','installed']:
 elif sys.argv[1:3]==['orchestration','worker-start']:
     spec=Path(sys.argv[sys.argv.index('--spec-file')+1])
     assert spec.read_text().startswith("WG-PLAN-REVIEW ")
-    print(json.dumps({'ok': True, 'result': {'dispatchId': spec.stem}}))
+    recorded = f.parent / ".wg" / "fixture-review-start"
+    if spec.stem == "plan-review-graph-1" and not recorded.exists():
+        recorded.touch()
+        print(json.dumps({"ok": False, "error": {"message": "receipt lost", "data": {
+            "recovery": {"orchestrationRequestId": "replay-graph"}
+        }}}))
+    elif spec.stem == "plan-review-readiness-1-text":
+        print(json.dumps({"ok": False, "error": {"message": "receipt unconfirmed"}}))
+    else:
+        if spec.stem == "plan-review-graph-1" and recorded.read_text() == "":
+            assert sys.argv[sys.argv.index("--retry-request") + 1] == "replay-graph"
+            recorded.write_text("replayed")
+        print(json.dumps({'ok': True, 'result': {'dispatchId': spec.stem}}))
 else:
     sys.exit(1)
 """)
@@ -131,6 +143,9 @@ else:
             data = {"project": {"projectMilestones": page([{"id": "m", "name": "Build"}])}}
         elif "issue(id:" in q and "comments(first:" in q:
             data = {"issue": {"comments": page([])}}
+        elif "issue(id:" in q and "description" in q:
+            data = {"issue": {"description": issues[v["id"]].get("description", "Test the change."),
+                              "project": {"labels": page(groups[uid] for uid in active_labels)}}}
         elif "projectCreate(" in q:
             data = {"projectCreate": {"project": {"id": "p", "url": "https://example.invalid/p"}}}
         elif "projectMilestoneCreate(" in q:
@@ -155,7 +170,7 @@ else:
                 {"id": a+b, "type": "blocks", "relatedIssue": {"id": b}}
                 for a, b in links if a == uid)) for uid in v["ids"]])}
         elif "issues(first:$limit," in q:
-            data = {"issues": page({"id": uid, "description": "Test the change."} for uid in v["ids"])}
+            data = {"issues": page({"id": uid, "description": issues[uid].get("description", "Test the change.")} for uid in v["ids"])}
         elif "commentCreate(" in q:
             comments.append(v["i"]["body"])
             data = {"commentCreate": {"success": True, "comment": {"id": str(len(comments))}}}
@@ -314,6 +329,8 @@ else:
             _, summary, warnings = outcomes.pop()
             assert archives == ["1"] and summary.endswith(": EX-1\n")
             assert "refused to archive EX-2" in warnings and "fixture archive interruption" in warnings
+            refused.clear()
+            archive_error = None
             (wgd(work) / "keymap.json").write_bytes(original)
             (wgd(work) / "journal.jsonl").write_bytes(saved_journal)
             before = len(outcomes)
@@ -324,13 +341,25 @@ else:
             keymap_path = wgd(work) / "keymap.json"
             km = json.loads(original)
             km["run"]["effort"]["wave"] = "a"
-            km["run"]["nodes"]["a"].pop("dispatch", None)
+            km["run"]["nodes"]["a"] = {}
+            issue = issues[km["nodes"]["a"]["id"]]
+            issue["state"] = {"name": "Ready", "type": "unstarted"}
+            issue["labels"] = page([])
             keymap_path.write_text(json.dumps(km))
             run("plan-review", "on")
+            before_starts = list(mutations)
+            run("plan-review", "start", "graph", "--run", code=1)
+            pending = json.loads(keymap_path.read_bytes())["run"]["effort"]
+            assert pending["graph_review_retry_request"] == "replay-graph"
+            assert "reviewer_jobs" not in pending
             run("plan-review", "start", "graph", "--run")
+            assert before_starts == mutations, mutations
             graph = json.loads(keymap_path.read_bytes())["run"]["effort"]
             assert graph["graph_review_dispatch"] == "plan-review-graph-1"
             assert graph["reviewer_jobs"] == 1
+            assert "graph_review_retry_request" not in graph
+            denied = run("dispatch", "a", code=1)
+            assert "plan-reviewer @effort: graph review" in denied, denied
             scope = graph["graph_review_scope"]
             report = wgd(work) / "evidence" / "plan-review" / "graph-1.json"
             content = {"kind": "graph", "part": "graph", "round": 1, "scope": scope, "covered": scope, "findings": []}
@@ -353,23 +382,122 @@ else:
             run("plan-review", *args, code=2)
             assert "worktree or plan changed" in outcomes[-1][2]
             changed.unlink()
+            (wgd(work) / "PLAN.md").write_text("# Revised fixture\n")
+            run("plan-review", *args, code=2)
+            assert "worktree or plan changed" in outcomes[-1][2]
+            run("load", "--apply")
             run("plan-review", *args)
             assert json.loads(keymap_path.read_bytes())["run"]["effort"]["graph_review_state"] == "clean"
-            run("plan-review", "start", "readiness", "--run")
+            denied = run("dispatch", "a", code=1)
+            assert "readiness-review @effort" in denied, denied
+            before_starts = list(mutations)
+            run("plan-review", "start", "readiness", "--run", code=1)
+            run("started", "@effort", "part=text", "dispatch=manually-recorded")
+            assert before_starts == mutations, mutations
+            for attempt in ("retry", "fallback"):
+                current = json.loads(keymap_path.read_bytes())
+                current["run"]["effort"]["readiness_text_started_at"] = "2000-01-01T00:00:00Z"
+                keymap_path.write_text(json.dumps(current))
+                run("plan-review", "start", "readiness", "--run", f"--{attempt}")
+            assert before_starts == mutations, mutations
             for part, suffix in [("code", ""), ("text", "-text")]:
                 path = report.with_name(f"readiness-1{suffix}.json")
                 path.write_text(json.dumps({"kind": "readiness", "part": part, "round": 1,
                                             "scope": ["a"], "covered": ["a"], "findings": []}))
-                run("plan-review", "result", "readiness", "--dispatch", f"plan-review-readiness-1{suffix}", "--report", str(path))
+                attempt = "-fallback" if part == "text" else ""
+                run("plan-review", "result", "readiness", "--dispatch", f"plan-review-readiness-1{suffix}{attempt}", "--report", str(path))
                 current = json.loads(keymap_path.read_bytes())["run"]
                 assert bool(current["nodes"]["a"].get("readiness_seen")) == (part == "text")
             assert current["effort"]["readiness_review_state"] == "clean"
-            assert current["effort"]["reviewer_jobs"] == 3
+            assert current["effort"]["reviewer_jobs"] == 5
+            assert current["effort"]["reviewer_retries"] == current["effort"]["reviewer_fallbacks"] == 1
+            assert current["nodes"]["a"]["readiness_review_state"] == "clean (degraded)"
+            assert "readiness review: clean (degraded)" in run("status")
+            plan_path = wgd(work) / "plan.json"
+            previous_plan = plan_path.read_bytes()
+            next_plan = json.loads(previous_plan)
+            next(n for n in next_plan["nodes"] if n["key"] == "a")["acceptance"] = "Changed acceptance"
+            plan_path.write_text(json.dumps(next_plan))
+            assert "plan inputs changed" in run("dispatch", "a", code=1)
+            plan_path.write_bytes(previous_plan)
+            run("autonomy", "supervised")
+            assert "approve the graph and readiness review" in run("dispatch", "a", code=1)
+            run("autonomy", "standard")
+            issue["description"] = "Changed after the review."
+            assert "the description changed after the readiness review" in run("dispatch", "a", code=1)
+            assert "readiness_seen" not in json.loads(keymap_path.read_bytes())["run"]["nodes"]["a"]
+
+            def graph_report(findings):
+                effort = json.loads(keymap_path.read_bytes())["run"]["effort"]
+                round_num = effort["graph_review_round"]
+                scope = effort["graph_review_scope"]
+                path = report.with_name(f"graph-{round_num}.json")
+                path.write_text(json.dumps({"kind": "graph", "part": "graph", "round": round_num,
+                                            "scope": scope, "covered": scope, "findings": findings}))
+                run("plan-review", "result", "graph", "--dispatch", effort["graph_review_dispatch"], "--report", str(path))
+                return json.loads(keymap_path.read_bytes())["run"]["effort"]
+
+            def finding(name, round1=None, verdict=None):
+                return {"id": name, "nodes": ["a"], "severity": "blocking", "type": "edge",
+                        "finding": "Check the edge", "fix": "Clarify the dependency",
+                        "round1_id": round1, "verdict": verdict}
+
+            next_plan = json.loads(previous_plan)
+            next_plan["phases"][0]["soak"] = "1h"
+            plan_path.write_text(json.dumps(next_plan))
+            run("load", "--apply")
+            run("plan-review", "start", "graph", "--run")
+            effort = graph_report([finding(name) for name in ("fix", "contest", "escalate")])
+            cycle = effort["graph_review_cycle"]
+            ids = {name: f"graph-{cycle}-graph-{name}" for name in ("fix", "contest", "escalate")}
+            run("plan-review", "settle", ids["escalate"], "escalate", "--note", "Get a decision", code=2)
+            assert "add and load a decision node" in outcomes[-1][2]
+            next_plan["nodes"].append({"key": "choice", "kind": "decision", "phase": "1", "title": "Choose the dependency"})
+            next_plan["edges"].append({"from": "a", "to": "choice"})
+            plan_path.write_text(json.dumps(next_plan))
+            run("load", "--apply")
+            for name, reason in (("fix", "Added the dependency"), ("contest", "The existing chain suffices"),
+                                 ("escalate", "The decision node records the choice")):
+                run("plan-review", "settle", ids[name], name, "--note", reason)
+            run("plan-review", "start", "graph", "--run")
+            effort = graph_report([finding("still-open", ids["fix"], "still open"),
+                                   finding("resolved", ids["contest"], "contest holds")])
+            assert effort["graph_review_scope"] == ["a"]
+            run("plan-review", "settle", ids["fix"], "contest", "--note", "Contest again", code=2)
+            assert "round 2 findings must be fixed or escalated" in outcomes[-1][2]
+            run("plan-review", "settle", ids["fix"], "fix", "--note", "Verified the correction")
+            assert json.loads(keymap_path.read_bytes())["run"]["effort"]["graph_review_state"] == "capped"
+            run("plan-review", "start", "graph", "--run")
+            effort = graph_report([finding("decision")])
+            run("plan-review", "settle", f"graph-{effort['graph_review_cycle']}-graph-decision", "escalate",
+                "--note", "Let the loaded decision block it")
+            assert json.loads(keymap_path.read_bytes())["run"]["effort"]["graph_review_state"] == "escalated"
+
+            next_plan["phases"][0]["soak"] = "2h"
+            plan_path.write_text(json.dumps(next_plan))
+            run("load", "--apply")
+            run("plan-review", "start", "graph", "--run")
+            next_plan["nodes"].append({"key": "new", "kind": "task", "phase": "1", "lane": "core",
+                                       "title": "New task", "acceptance": "A task added during review"})
+            next_plan["edges"].append({"from": "merge", "to": "new"})
+            plan_path.write_text(json.dumps(next_plan))
+            run("load", "--apply")
+            loaded = json.loads(keymap_path.read_bytes())
+            assert "new" not in loaded["run"]["effort"]["graph_review_scope"]
+            loaded["run"]["effort"]["wave"] = "a,new"
+            keymap_path.write_text(json.dumps(loaded))
+            new_issue = issues[loaded["nodes"]["new"]["id"]]
+            new_issue["state"] = {"name": "Ready", "type": "unstarted"}
+            new_issue["labels"] = page([])
+            denied = run("dispatch", "new", code=1)
+            assert "plan-reviewer @effort: graph review" in denied, denied
+
             run("plan-review", "off")
             assert "readiness_review_state" not in json.loads(keymap_path.read_bytes())["run"]["effort"]
             if (wgd(work) / "journal.1.jsonl").exists():
                 (wgd(work) / "journal.1.jsonl").unlink()
             keymap_path.write_bytes(original)
+            plan_path.write_bytes(previous_plan)
             (wgd(work) / "journal.jsonl").write_bytes(saved_journal)
             del outcomes[before:]
     def stable(value):

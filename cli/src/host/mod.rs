@@ -119,6 +119,10 @@ pub struct Workspace {
 pub enum StartKind {
     Dispatch,
     Claim,
+    Review {
+        prefix: &'static str,
+        part: &'static str,
+    },
 }
 
 pub struct StartRequest<'a> {
@@ -241,6 +245,9 @@ pub trait Host {
         fill::workers::follow_up(self, ctx, key, request)
     }
     fn stop_worker(&self, _row: &Value) -> Outcome<()> {
+        not_used(self)
+    }
+    fn installed_agents(&self) -> Outcome<Vec<String>> {
         not_used(self)
     }
     fn printed_dispatch(&self, _request: &DispatchCommands<'_>) -> String {

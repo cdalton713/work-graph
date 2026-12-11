@@ -842,7 +842,7 @@ impl scheduled::TickServices for Tick<'_> {
                 Actions::read(&e, &snap, gates, ReadMode::Tick)?
             };
             e.km["run"]["effort"] = before;
-            levels(&mut e, &mut a, &labels, true)?;
+            levels(&mut e, &mut a, &labels, false)?;
             // Publish reads the keymap first: the alarm's own record must not change it before.
             let published = publish::publish(&e, &a, None, true);
             if notify

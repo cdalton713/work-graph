@@ -1,5 +1,6 @@
 //! Durable graph and readiness review gates.
 use super::{levels::Level, *};
+use crate::host::{StartKind, StartRequest, WorkerCommand, for_caller};
 use crate::jobs::{launch, lifecycle::Context};
 use clap::{Subcommand, ValueEnum};
 use serde::Deserialize;
@@ -299,29 +300,40 @@ fn names(finding: &Value, key: &str) -> bool {
 }
 
 fn pending_scope(plan: &Value, km: &Value, kind: Kind) -> BTreeSet<String> {
-    let row = &km["run"]["effort"];
+    reported_scope(&km["run"]["effort"], kind).unwrap_or_else(|| changed_scope(plan, km, kind))
+}
+
+fn reported_scope(row: &Value, kind: Kind) -> Option<BTreeSet<String>> {
+    if row[field(kind.prefix(), "state")] != "reported" {
+        return None;
+    }
+    let blockers: Vec<_> = findings(row)
+        .map(|(_, f)| f)
+        .filter(|f| f["kind"] == kind.name() && holds(f))
+        .collect();
+    if round(row, kind) != 1 || blockers.iter().any(|f| f["state"] == "open") {
+        return Some(BTreeSet::new());
+    }
+    Some(
+        blockers
+            .into_iter()
+            .flat_map(|f| array(&f["nodes"]))
+            .map(|v| text(v).to_owned())
+            .collect(),
+    )
+}
+
+fn review_running(row: &Value, kind: Kind) -> bool {
     let prefix = kind.prefix();
+    row[field(prefix, "cycle_state")] == "running" && row[field(prefix, "state")] != "reported"
+}
+
+fn changed_scope(plan: &Value, km: &Value, kind: Kind) -> BTreeSet<String> {
+    let row = &km["run"]["effort"];
     let graph = nodes(plan);
     let changed = |key: &str, node: &Value| {
         km["run"]["nodes"][key][kind.seen()] != current_digest(plan, km, node, kind)
     };
-    if row[field(prefix, "state")] == "reported" && round(row, kind) == 1 {
-        let blockers = findings(row)
-            .map(|(_, f)| f)
-            .filter(|f| f["kind"] == kind.name() && holds(f))
-            .collect::<Vec<_>>();
-        if blockers.iter().any(|f| f["state"] == "open") {
-            return BTreeSet::new();
-        }
-        return blockers
-            .into_iter()
-            .flat_map(|f| array(&f["nodes"]))
-            .map(|v| text(v).to_owned())
-            .collect();
-    }
-    if row[field(prefix, "state")] == "reported" {
-        return BTreeSet::new();
-    }
     if kind == Kind::Readiness {
         return text(&row["wave"])
             .split(',')
@@ -434,8 +446,13 @@ fn reviewer(
     }
     let mut degraded = false;
     if !settings["agent"].is_string() {
-        let (agent, is_degraded) = reviewer_agent(writer, launch::agent_installed)
-            .ok_or("the coordinator has no supported agent")?;
+        let installed = for_caller()
+            .installed_agents()
+            .into_result()
+            .unwrap_or_default();
+        let (agent, is_degraded) =
+            reviewer_agent(writer, |name| installed.iter().any(|id| id == name))
+                .ok_or("the coordinator has no supported agent")?;
         settings["agent"] = agent.into();
         degraded = is_degraded;
     }
@@ -508,6 +525,7 @@ fn running_line(row: &Value, kind: Kind, config: &Value) -> (&'static str, Strin
 
 pub(crate) struct Gate {
     scopes: [BTreeSet<String>; 2],
+    changed: [BTreeSet<String>; 2],
     agent: String,
 }
 
@@ -517,19 +535,30 @@ impl Gate {
         plan: &Value,
         km: &Value,
     ) -> Result<Option<Self>, String> {
-        if km["run"]["effort"]["plan_review_seen"] != "on" {
+        let effort = &km["run"]["effort"];
+        if effort["plan_review_seen"] != "on" {
             return Ok(None);
         }
-        let scopes = [
-            pending_scope(plan, km, Kind::Graph),
-            pending_scope(plan, km, Kind::Readiness),
-        ];
+        let kinds = [Kind::Graph, Kind::Readiness];
+        let changed = kinds.map(|kind| changed_scope(plan, km, kind));
+        let scopes = std::array::from_fn(|index| {
+            let kind = kinds[index];
+            if review_running(effort, kind) {
+                BTreeSet::new()
+            } else {
+                reported_scope(effort, kind).unwrap_or_else(|| changed[index].clone())
+            }
+        });
         let agent = if scopes.iter().all(BTreeSet::is_empty) {
             String::new()
         } else {
             text(&reviewer(installation, plan, false)?.0["agent"]).to_owned()
         };
-        Ok(Some(Self { scopes, agent }))
+        Ok(Some(Self {
+            scopes,
+            changed,
+            agent,
+        }))
     }
 
     pub(crate) fn line(
@@ -540,12 +569,12 @@ impl Gate {
         identifier: &str,
     ) -> Option<(&'static str, String)> {
         let row = &km["run"]["effort"];
-        for (kind, scope) in [Kind::Graph, Kind::Readiness].into_iter().zip(&self.scopes) {
+        for (index, kind) in [Kind::Graph, Kind::Readiness].into_iter().enumerate() {
+            let scope = &self.scopes[index];
+            let changed = self.changed[index].contains(key);
             let prefix = kind.prefix();
-            if row[field(prefix, "cycle_state")] == "running"
-                && row[field(prefix, "state")] != "reported"
-            {
-                if contains(&row[field(prefix, "scope")], key) {
+            if review_running(row, kind) {
+                if changed || contains(&row[field(prefix, "scope")], key) {
                     return Some(running_line(row, kind, config));
                 }
             } else if scope.contains(key) {
@@ -580,13 +609,23 @@ impl Gate {
                     format!("plan-finding {key} {identifier}: {}", ids.join(",")),
                 ));
             }
+            if changed && row[field(prefix, "state")] == "reported" {
+                return Some((
+                    "wait",
+                    format!(
+                        "plan-reviewer @effort: {} review round {} awaits completion",
+                        kind.name(),
+                        round(row, kind)
+                    ),
+                ));
+            }
         }
         None
     }
 
     pub(crate) fn graph_line(&self, km: &Value, config: &Value) -> Option<(&'static str, String)> {
         let row = &km["run"]["effort"];
-        if row["graph_review_cycle_state"] == "running" && row["graph_review_state"] != "reported" {
+        if review_running(row, Kind::Graph) {
             return Some(running_line(row, Kind::Graph, config));
         }
         let scope = &self.scopes[0];
@@ -1042,6 +1081,7 @@ fn start(ctx: &Context, km: &Value, kind: Kind, run: bool, requested: &str) -> R
     let row = &state["run"]["effort"];
     let round = round(row, kind);
     let dir = ctx.dir.canonicalize().map_err(|e| e.to_string())?;
+    let host = for_caller();
     let mut launched = false;
     let mut result = 0;
     for &part in kind.parts() {
@@ -1112,17 +1152,22 @@ fn start(ctx: &Context, km: &Value, kind: Kind, run: bool, requested: &str) -> R
             return Err("review spec changed".into());
         }
         let title = format!("{} review, round {round}, {}", kind.name(), part.name());
-        let args = launch::start_args(&job, &path, &title)?;
+        let request = StartRequest::new(
+            &job,
+            &path,
+            &title,
+            StartKind::Review {
+                prefix,
+                part: part.name(),
+            },
+        )?;
         launched = true;
         if run {
-            result = result.max(launch::launch(ctx, target, COMMAND, "start", &job, args)?);
+            result = result.max(host.start_worker(ctx, "@effort", &request)?);
         } else {
-            println!(
-                "orca {}",
-                args.iter()
-                    .map(|arg| crate::automation::machine::quote(arg))
-                    .collect::<Vec<_>>()
-                    .join(" ")
+            print!(
+                "{}",
+                host.printed_follow_up(&dir, "@effort", &WorkerCommand::Start(request))
             );
         }
     }
@@ -1676,6 +1721,7 @@ mod tests {
         let (plan, mut km) = fixture();
         let gate = Gate {
             scopes: [keys(&["a", "b"]), keys(&["a", "b", "c"])],
+            changed: Default::default(),
             agent: "codex".into(),
         };
         assert_eq!(
@@ -1690,6 +1736,7 @@ mod tests {
         );
         let gate = Gate {
             scopes: [BTreeSet::new(), BTreeSet::new()],
+            changed: Default::default(),
             agent: "codex".into(),
         };
         let effort = &mut km["run"]["effort"];
@@ -1712,6 +1759,43 @@ mod tests {
         set_mode(&mut km, "off");
         assert!(!holds(&km["run"]["effort"]["plan_finding_two"]));
         assert!(pending_scope(&plan, &km, Kind::Graph).is_empty());
+    }
+
+    #[test]
+    fn newly_changed_nodes_wait_outside_the_active_review_scope() {
+        let (mut plan, mut km) = fixture();
+        plan["nodes"][3]["lane"] = "different".into();
+        store_digests(&plan, &mut km);
+        let row = &mut km["run"]["effort"];
+        row["graph_review_scope"] = json!(["a"]);
+        row["graph_review_cycle_state"] = "running".into();
+        row["graph_review_state"] = "running".into();
+        row["graph_review_started_at"] = "2999-01-01T00:00:00Z".into();
+        row["graph_review_dispatch"] = "graph-worker".into();
+        let gate = |km: &Value| Gate {
+            scopes: [pending_scope(&plan, km, Kind::Graph), keys(&["c"])],
+            changed: [changed_scope(&plan, km, Kind::Graph), keys(&["c"])],
+            agent: "claude".into(),
+        };
+        let line = gate(&km).line(&km, &Value::Null, "c", "WG-3").unwrap();
+        assert_eq!(line.0, "wait");
+        assert!(
+            line.1
+                .contains("graph review round 1, dispatch graph-worker")
+        );
+        let row = &mut km["run"]["effort"];
+        row["graph_review_cycle_state"] = "reported".into();
+        row["graph_review_state"] = "reported".into();
+        row["plan_finding_fix"] =
+            json!({"kind":"graph","severity":"blocking","state":"fix","nodes":["a"]});
+        let gate = gate(&km);
+        assert_eq!(gate.scopes[0], keys(&["a"]));
+        let (level, line) = gate.line(&km, &Value::Null, "c", "WG-3").unwrap();
+        assert_eq!(level, "wait");
+        assert_eq!(
+            line,
+            "plan-reviewer @effort: graph review round 1 awaits completion"
+        );
     }
 
     fn report(part: &str, round: u8, findings: Value) -> Report {

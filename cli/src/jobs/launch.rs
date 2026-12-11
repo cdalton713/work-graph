@@ -200,26 +200,6 @@ pub(crate) fn start_args(row: &Value, spec: &Path, title: &str) -> Result<Vec<St
     Ok(args)
 }
 
-pub(crate) fn agent_installed(agent: &str) -> bool {
-    worktree::orca()
-        .args(["agent", "installed", "--json"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok())
-        .is_some_and(|value| {
-            let values = value["result"]["agents"]
-                .as_array()
-                .or_else(|| value["result"].as_array());
-            values.is_some_and(|rows| {
-                rows.iter().any(|row| {
-                    (row == agent || row["id"] == agent || row["agent"] == agent)
-                        && row["installed"] != false
-                })
-            })
-        })
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum JobRow<'a> {
     Node(&'a str),
@@ -378,7 +358,10 @@ pub(crate) fn record_review_start(
 ) -> Result<(), String> {
     ctx.save("plan-review", |km| {
         let row = &mut km["run"]["effort"];
-        if row[format!("{prefix}step")] != "start" {
+        if !matches!(
+            row[format!("{prefix}step")].as_str(),
+            Some("start" | "spec")
+        ) {
             return Err("no reviewer start awaits a receipt".into());
         }
         row[format!("{prefix}dispatch")] = dispatch.into();

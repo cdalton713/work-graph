@@ -164,12 +164,36 @@ impl Host for Orca {
         key: &str,
         request: &StartRequest<'_>,
     ) -> Result<u8, String> {
-        let (command, step) = match request.kind {
-            StartKind::Dispatch => ("dispatch", "start"),
-            StartKind::Claim => ("claim", "send"),
+        let (row, command, step) = match request.kind {
+            StartKind::Dispatch => (launch::JobRow::Node(key), "dispatch", "start"),
+            StartKind::Claim => (launch::JobRow::Node(key), "claim", "send"),
+            StartKind::Review { prefix, .. } => {
+                (launch::JobRow::Effort(prefix), "plan-review", "start")
+            }
         };
         let args = launch::start_args(request.row, request.spec, request.title)?;
-        launch::launch(ctx, key, command, step, request.row, args)
+        launch::launch(ctx, row, command, step, request.row, args)
+    }
+
+    fn installed_agents(&self) -> Outcome<Vec<String>> {
+        read(
+            worktree::request_result(&["agent", "installed"]).and_then(|response| {
+                let agents = response["agents"]
+                    .as_array()
+                    .or_else(|| response.as_array())
+                    .ok_or("invalid installed agents response")?;
+                Ok(agents
+                    .iter()
+                    .filter(|row| row["installed"] != false)
+                    .filter_map(|row| {
+                        row.as_str()
+                            .or(row["id"].as_str())
+                            .or(row["agent"].as_str())
+                    })
+                    .map(str::to_owned)
+                    .collect())
+            }),
+        )
     }
 
     fn follow_up(
@@ -247,12 +271,15 @@ impl Host for Orca {
                 request.spec.to_string_lossy(),
                 launch::start_args(request.row, request.spec, request.title)
                     .expect("validated worker start request"),
-                " worktree=<worktree-id> run_id=<run_id>",
+                match request.kind {
+                    StartKind::Review { part, .. } => format!(" part={part}"),
+                    _ => " worktree=<worktree-id> run_id=<run_id>".into(),
+                },
             ),
             WorkerCommand::FollowUp(request) => (
                 request.spec.to_string_lossy(),
                 (request.orca_args)(request),
-                "",
+                String::new(),
             ),
         };
         let command = args

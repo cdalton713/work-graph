@@ -41,7 +41,8 @@ from services import Handler, fixture_service
 
 HERE = Path(__file__).resolve().parent
 GOLDEN = HERE / "golden/orca"
-CONTRACT = HERE.parents[1] / "skills/work-graph/contract.json"
+REPO = HERE.parents[1]
+CONTRACT = Path("skills/work-graph/contract.json")
 # Assign tokens on first use. Prefixes are fixture-owned to avoid hiding arbitrary text.
 IDS = re.compile(r"fixture-id-[a-z0-9-]+|(?i:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})")
 ISO = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)")
@@ -270,7 +271,7 @@ class Service:
         if h.path == "/healthz":
             return h.reply({"ok": True})
         if h.path == "/api/config":
-            return h.reply({"auth": True, "contract": digest(CONTRACT.read_bytes())[:12]})
+            return h.reply({"auth": True, "contract": self.fixture.page_contract})
         return h.send_error(404)
 
     def websocket(self, h):
@@ -305,9 +306,8 @@ class Service:
     def post(self, h):
         req = json.loads(h.rfile.read(int(h.headers["Content-Length"])))
         query, v = req["query"], req["variables"]
-        contract = read(CONTRACT)
         states = page(dict(row, id=row["name"], name=row["name"].replace("{name}", "Human"))
-                      for row in contract["setup"]["statuses"])
+                      for row in self.fixture.statuses)
         labels = page({"name": "agent:" + a, "id": a} for a in ("codex", "claude", "coordinator"))
         team = {"id": "team", "key": "EX", "states": states, "labels": labels}
         project = {"id": "project", "name": "Example", "teams": page([team]),
@@ -493,10 +493,12 @@ def managed_launcher(home, binary, env):
 
 
 class Fixture:
-    def __init__(self, root, binary, case, settings):
+    def __init__(self, root, binary, case, settings, contract):
         name = case["name"]
         self.root = root
         self.name = name
+        self.page_contract = digest(contract)[:12]
+        self.statuses = json.loads(contract)["setup"]["statuses"]
         self.core, self.home, self.work, self.tools, self.check, self.temp = (
             root / part for part in ("sample-core", "home", "work", "bin", "check", "temp")
         )
@@ -582,7 +584,6 @@ class Fixture:
         self.normalize = Normalize({
             str(self.home): "<HOME>", str(root): "<TMP>",
             str(HERE): "<HARNESS>", settings["SSL_CERT_FILE"]: "<CERT>",
-            digest(CONTRACT.read_bytes())[:12]: "<CONTRACT>",
             **{digest(os.fsencode(plan)): f"<PLAN_HASH{i}>" for i, plan in enumerate(self.plans, 1)},
             **({target: "<TARGET>"} if target else {}),
         })
@@ -646,6 +647,9 @@ class Fixture:
             if keymap.exists():
                 rows[str(directory)] = read(keymap).get("run", {})
         stdout = self.normalize(proc.stdout)
+        if self.name == "doctor":
+            stdout = re.sub(rf"(?m)^(ok page: https://page\.invalid, contract ){self.page_contract}$",
+                            r"\g<1><CONTRACT>", stdout)
         tick_warning = ("warn tick: not installed (wg tick --install)" if sys.platform == "darwin"
                         else "warn tick: wg tick --install uses launchd (macOS); schedule wg tick another way")
         stdout = stdout.replace(tick_warning, "warn tick: not configured on this runner")
@@ -653,7 +657,8 @@ class Fixture:
                  "stdout": stdout, "stderr": self.normalize(proc.stderr),
                  "files": self.normalize(dict(sorted(files.items()))), "run": self.normalize(rows)}
         if tracer:
-            trace["strace"] = syscall_trace(prefix, self.normalize, self.env["SSL_CERT_FILE"])
+            groups = syscall_trace(prefix, self.normalize, self.env["SSL_CERT_FILE"])
+            trace["strace"] = case_syscalls(self.name, groups)
         return trace
 
 
@@ -747,7 +752,35 @@ def syscall_trace(prefix, normalize, certificate):
     return groups
 
 
-def run_case(case, binary, tracer, probe=None):
+def case_syscalls(name, groups):
+    if name == "update-rollback":
+        return without_rollback_refresh(groups)
+    if name == "doctor":
+        # Doctor also checks for the optional agent CLIs in the fixture's PATH.
+        probes = ['statx ["<TMP>/bin/claude"] ENOENT', 'statx ["<TMP>/bin/codex"] ENOENT']
+        parent = groups[0]
+        for start in range(len(parent)):
+            end = start + len(probes)
+            if parent[start:end] == probes:
+                return [parent[:start] + parent[end:], *groups[1:]]
+    return groups
+
+
+def without_rollback_refresh(groups):
+    # A successful rollback can launch a skill refresh after switching versions.
+    # Match only its exact child and the parent's three stdio redirects.
+    program = "<HOME>/.local/share/work-graph/current/wg"
+    refresh = [f'execve {json.dumps([program, program, "--wg-skills-update"])} ok']
+    redirects = ['openat ["/dev/null"] O_RDONLY O_CLOEXEC ok',
+                 'openat ["/dev/null"] O_WRONLY O_CLOEXEC ok',
+                 'openat ["/dev/null"] O_WRONLY O_CLOEXEC ok']
+    count = len(redirects)
+    if len(groups) > 1 and groups[-1] == refresh and groups[0][-count:] == redirects:
+        return [groups[0][:-count], *groups[1:-1]]
+    return groups
+
+
+def run_case(case, binary, tracer, probe=None, *, contract):
     connect = Handler.do_CONNECT
 
     def connect_fixture(handler):
@@ -758,7 +791,7 @@ def run_case(case, binary, tracer, probe=None):
             pass
 
     with tempfile.TemporaryDirectory() as tmp, fixture_service() as (settings, _):
-        fixture = Fixture(Path(tmp).resolve(), binary, case, settings)
+        fixture = Fixture(Path(tmp).resolve(), binary, case, settings, contract)
         service = Service(fixture)
         with (
             patch.object(Handler, "do_CONNECT", connect_fixture),
@@ -870,7 +903,7 @@ def difference(expected, actual, name):
     return list(difflib.unified_diff(before, after, fromfile=name, tofile="actual"))
 
 
-def comparison_self_test():
+def comparison_self_test(contract):
     """Run a small producer whose independent changes must fail comparison."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
@@ -898,7 +931,7 @@ if change == "stderr":
 """)
         program.chmod(0o755)
         settings = {"SSL_CERT_FILE": str(root / "unused-cert")}
-        fixture = Fixture(root, program, {"name": "self-test"}, settings)
+        fixture = Fixture(root, program, {"name": "self-test"}, settings, contract)
         args = ["self-test", "{plan}"]
 
         def trace(change, probe=None):
@@ -915,6 +948,36 @@ if change == "stderr":
         (root / "probe").unlink()
         changed = trace("timeout", probe=(0, SHORT_PROBE_CEILING))
         assert difference({"timeout_class": original}, {"timeout_class": changed}, "timeout"), changed
+
+
+def contract_self_test(contract):
+    """Exercise two embedded contracts against the same trace expectation."""
+    with tempfile.TemporaryDirectory() as tmp:
+        program = Path(tmp).resolve() / "producer"
+        case = {"name": "doctor", "commands": [["doctor"]], "exit": [0]}
+        changed_contract = contract + b"\n"
+
+        def trace(contract, argv):
+            program.write_text(f"#!{sys.executable}\n" + f"""
+import json
+import os
+import subprocess
+from urllib.request import urlopen
+
+page = "https://page.invalid"
+with urlopen(page + "/api/config", timeout=5) as response:
+    advertised = json.load(response)["contract"]
+assert advertised == {digest(contract)[:12]!r}, advertised
+subprocess.run([os.environ["ORCA_CLI_COMMAND"], *{argv!r}],
+               stdout=subprocess.DEVNULL, check=True)
+print(f"ok page: {{page}}, contract {{advertised}}")
+""")
+            program.chmod(0o755)
+            return run_case(case, program, None, contract=contract)
+
+        expected = trace(contract, ["--version"])
+        assert not difference(expected, trace(changed_contract, ["--version"]), "contract only")
+        assert difference(expected, trace(changed_contract, ["agent", "installed"]), "Orca argv")
 
 
 def syscall_self_test():
@@ -943,6 +1006,22 @@ def syscall_self_test():
         assert difference(expected, trace('execve("/Applications/Orca/bin/orca", ["orca"], 0x0) = 0\n'),
                           "absolute program")
 
+        refresh = [expected[0] + ['openat ["/dev/null"] O_RDONLY O_CLOEXEC ok',
+                                  'openat ["/dev/null"] O_WRONLY O_CLOEXEC ok',
+                                  'openat ["/dev/null"] O_WRONLY O_CLOEXEC ok'],
+                   ['execve ["<HOME>/.local/share/work-graph/current/wg", '
+                    '"<HOME>/.local/share/work-graph/current/wg", "--wg-skills-update"] ok']]
+        assert case_syscalls("update-rollback", refresh) == expected[:1]
+        assert case_syscalls("update-rollback", [refresh[0], expected[1], refresh[1]]) == expected[:2]
+        assert case_syscalls("update-rollback", [refresh[0], expected[1]]) == [refresh[0], expected[1]]
+
+        probes = ['statx ["<TMP>/bin/claude"] ENOENT', 'statx ["<TMP>/bin/codex"] ENOENT']
+        lookup = 'statx ["<TMP>/bin/orca"] ENOENT'
+        assert case_syscalls("doctor", [expected[0] + probes, *expected[1:]]) == expected
+        assert case_syscalls("doctor", [expected[0] + probes + [lookup], *expected[1:]]) == [
+            expected[0] + [lookup], *expected[1:]
+        ]
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -966,9 +1045,11 @@ def main():
         parser.error("--strace requires strace")
     cases = {case["name"]: case for case in read(GOLDEN / "cases.json")}
     check_unpinned(cases)
+    contract = (REPO / CONTRACT).read_bytes()
     if options.probe:
         name, *probe = options.probe
-        print(run_case(cases[name], Path(options.binary).resolve(strict=True), None, tuple(map(int, probe))))
+        print(run_case(cases[name], Path(options.binary).resolve(strict=True), None, tuple(map(int, probe)),
+                       contract=contract))
         return 0
     if options.case and set(options.case) - cases.keys():
         parser.error("unknown case: " + ", ".join(sorted(set(options.case) - cases.keys())))
@@ -976,7 +1057,11 @@ def main():
         tracer and (not options.managed_binary or options.managed_reference_binary)
     ):
         parser.error("the reference comparison requires --strace and a matching managed build")
-    comparison_self_test()
+    if options.reference_binary or options.managed_reference_binary:
+        base = (GOLDEN / "BASE").read_text().strip()
+        reference_contract = subprocess.check_output(["git", "show", f"{base}:{CONTRACT}"], cwd=REPO)
+    comparison_self_test(contract)
+    contract_self_test(contract)
     if tracer:
         syscall_self_test()
     runs = []
@@ -987,7 +1072,7 @@ def main():
                 parser.error(f"{name} requires --managed-binary")
             continue
         binary = Path(binary).resolve(strict=True)
-        runs.append((name, binary, run_case(cases[name], binary, tracer)))
+        runs.append((name, binary, run_case(cases[name], binary, tracer, contract=contract)))
     expected_by_case = {}
     for name, _, _ in runs:
         target = GOLDEN / f"{name}.json"
@@ -1012,7 +1097,7 @@ def main():
         if cases[name].get("reference") is False:
             reference = None
         if reference:
-            baseline = run_case(cases[name], reference.resolve(strict=True), tracer)
+            baseline = run_case(cases[name], reference.resolve(strict=True), tracer, contract=reference_contract)
             if len(expected) != len(baseline):
                 raise AssertionError(f"{name}: BASE and the checked-in record have different command counts")
             for step, recorded in zip(expected, baseline):

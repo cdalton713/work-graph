@@ -470,6 +470,20 @@ fn first_install_downloads_the_pinned_release() {
 }
 
 #[test]
+fn first_install_prints_each_user_managed_skip_once() {
+    let home = Home::new();
+    let skill = home.0.path().join(".claude/skills/grilling");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "my grilling").unwrap();
+    home.pin("v1");
+    let output = home.serve(pinned_routes("v1"), &["skills", "--install"]);
+    assert!(output.status.success(), "{output:?}");
+    home.assert_current("v1");
+    let skip = "skip grilling (claude): user-managed at ";
+    assert_eq!(stdout(&output).matches(skip).count(), 1, "{output:?}");
+}
+
+#[test]
 fn a_different_pin_switches_to_the_selected_tag() {
     let home = Home::new();
     home.install_tag("v1");

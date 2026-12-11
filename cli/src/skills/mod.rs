@@ -210,12 +210,22 @@ pub(crate) fn install() -> Result<Lines> {
                     Err(error) if error.is::<fetch::Offline>() => {
                         notices.push(("warn".into(), format!("egm: {error}")));
                     }
-                    result => notices.extend(result?),
+                    result => extend_unique(&mut notices, result?),
                 }
             }
         }
         Ok(notices)
     })
+}
+
+/// Bundled install and the EGM update each reconcile links, so both report
+/// the same skip; keep one copy of each line.
+fn extend_unique(notices: &mut Lines, more: Lines) {
+    for notice in more {
+        if !notices.contains(&notice) {
+            notices.push(notice);
+        }
+    }
 }
 
 fn install_bundled(store: &Store) -> Result<Lines> {
@@ -287,7 +297,7 @@ pub(crate) fn background(
             vec![]
         };
         if claim()? {
-            notices.extend(check_egm(&store)?);
+            extend_unique(&mut notices, check_egm(&store)?);
         }
         Ok(notices)
     })

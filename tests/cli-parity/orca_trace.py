@@ -26,13 +26,14 @@ import argparse
 import base64
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import difflib
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import shutil
 import ssl
@@ -59,6 +60,10 @@ SESSION = "orca_session_id:fixture-id-session"
 ORCA_TOOLS = {"orca-override", "orca-path"}
 SHORT_PROBE_CEILING = 33
 LONG_PROBE_CEILING = 125
+# A probe first replays the steps before the probed call. They are setup, not measurement. On macos-15-intel a
+# replayed `wg dispatch` (about 1 s alone) went over the 20 s case limit while up to 4 probes replayed and about 25
+# waited in their probed calls. A replay gets 3 times the case limit; a hang still fails, with the step's output.
+PROBE_REPLAY_FACTOR = 3
 RELEASE = "9.8.7"
 RELEASE_FILES = {"wg": b"#!/bin/sh\nexit 0\n", "skills/work-graph/SKILL.md": b"",
                  "orca-plugin/orca-plugin.json": b"{}\n"}
@@ -416,6 +421,9 @@ def measure_timeout(root, command, env, cwd, index, ceiling):
     with subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                           start_new_session=True) as wg:
+        if group := os.environ.get("WG_TRACE_GROUP_FILE"):
+            # wg has its own session: the watchdog in probe_timeouts ends it too if it must kill the probe.
+            Path(group).write_text(str(wg.pid))
         deadline = time.monotonic() + 50
         marker = root / "probe"
         try:
@@ -812,10 +820,19 @@ def run_case(case, binary, tracer, probe=None, *, contract):
             patch.object(Handler, "do_POST", lambda h: service.post(h)),
         ):
             traces = []
+            limit = case.get("limit", 20) * (PROBE_REPLAY_FACTOR if probe else 1)
             for step, args in enumerate(case["commands"]):
                 if probe and step == probe[0]:
                     return fixture.run(args, None, None, probe=probe[1:])
-                traces.append(fixture.run(args, case.get("limit", 20), tracer))
+                try:
+                    traces.append(fixture.run(args, limit, tracer))
+                except subprocess.TimeoutExpired as error:
+                    replay = " (a replayed step before the probed call)" if probe else ""
+                    # TimeoutExpired keeps bytes, even for text=True.
+                    def tail(data):
+                        return (data or b"").decode(errors="replace")[-2000:]
+                    raise RuntimeError(f"{case['name']} step {step + 1}{replay}: wg {shlex.join(args)} did not exit in {limit:g} s; "
+                                       f"stdout: {tail(error.stdout)!r}; stderr: {tail(error.stderr)!r}") from None
         assert not service.errors, service.errors
         calls = Counter(tuple(call["argv"][:2]) for trace in traces for call in trace["orca"])
         assert [trace["exit"] for trace in traces] == case["exit"], [
@@ -845,29 +862,46 @@ def probe_timeouts(runs, expected):
     # Concurrent fixture setup competes for CPU with the timed prefix commands.
     # Release the slot once the selected call starts so its stall still overlaps other probes.
     preparing = BoundedSemaphore(4)
+    case_limits = {case["name"]: case.get("limit", 20) for case in read(GOLDEN / "cases.json")}
 
     def observe(task):
         name, binary, step, index, call, ceiling = task
         command = [sys.executable, __file__, "--binary", str(binary), "--probe",
                    name, str(step), str(index), str(ceiling)]
+        where = f"{name} step {step + 1}, Orca call {index + 1}"
+        # Setup (the fixture and the replayed steps) and the measurement each have their own deadline,
+        # so a slow setup cannot cut off a valid measurement.
+        setup = 60 + step * case_limits[name] * PROBE_REPLAY_FACTOR
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as child:
-            ready = Path(tmp) / "ready"
+            ready, group = Path(tmp) / "ready", Path(tmp) / "group"
             with preparing:
-                deadline = time.monotonic() + ceiling + 110
+                deadline = time.monotonic() + setup
+                # Its own process group: a timeout ends the probe with every process it started.
                 process = child.enter_context(subprocess.Popen(
                     command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    env=os.environ | {"WG_TRACE_READY_FILE": str(ready)},
+                    env=os.environ | {"WG_TRACE_READY_FILE": str(ready), "WG_TRACE_GROUP_FILE": str(group)},
+                    start_new_session=True,
                 ))
                 while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
                     time.sleep(.02)
+            phase, limit = ("setup", setup) if not ready.exists() and process.poll() is None else ("measurement", ceiling + 110)
+            if phase == "measurement":
+                deadline = time.monotonic() + limit
             try:
                 stdout, stderr = process.communicate(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
-                process.kill()
-                process.communicate()
-                raise
+                os.killpg(process.pid, signal.SIGKILL)
+                # The measured wg runs in its own session (measure_timeout).
+                if measured := group.exists() and group.read_text().strip():
+                    with suppress(ProcessLookupError):
+                        os.killpg(int(measured), signal.SIGKILL)
+                try:
+                    _, stderr = process.communicate(timeout=5)
+                except subprocess.TimeoutExpired as error:
+                    stderr = (error.stderr or b"").decode(errors="replace")
+                raise RuntimeError(f"{where}: the probe {phase} did not finish in {limit} s; stderr: {stderr[-2000:]}") from None
             if process.returncode:
-                raise RuntimeError(f"{name} step {step + 1}, Orca call {index + 1}: {stderr}")
+                raise RuntimeError(f"{where}: {stderr}")
             call["timeout_class"] = stdout.strip()
 
     print(f"Measuring {len(short)} short and {len(long)} long Orca calls", flush=True)

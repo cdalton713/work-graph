@@ -1,0 +1,606 @@
+//! Transport for the herdr 0.9.5 CLI.
+
+mod startup;
+
+use super::{
+    Host, HostEntry, Inventory, Outcome, Scope, Workspace, WorkspaceParent, WorkspaceRequest,
+};
+use crate::automation::machine;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs, io,
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::Duration,
+};
+
+const NAME: &str = "herdr";
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const ENTRY: HostEntry = HostEntry {
+    name: NAME,
+    detect: || env::var_os("HERDR_ENV").is_some_and(|flag| flag == "1"),
+    host: &Herdr,
+    row_binding: |row| Binding::read(row).ok().map(|binding| binding.value()),
+    agent_kind: super::shared_agent_kind,
+    skill_reference: "worker-protocol.md",
+};
+
+pub(super) fn session() -> String {
+    env::var("HERDR_SESSION")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            let socket = PathBuf::from(env::var_os("HERDR_SOCKET_PATH")?);
+            let dir = socket.parent()?;
+            (dir.parent()?.file_name()? == "sessions")
+                .then(|| dir.file_name()?.to_str().map(str::to_owned))
+                .flatten()
+        })
+        .unwrap_or_else(|| "default".into())
+}
+
+fn binary() -> Command {
+    Command::new(env::var_os("HERDR_CLI_COMMAND").unwrap_or_else(|| NAME.into()))
+}
+
+#[derive(Debug)]
+pub(super) enum Error {
+    Refused(String),
+    Rejected { code: String, reason: String },
+    Unconfirmed(String, Option<String>),
+    Unavailable(String),
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    fn unavailable(error: impl std::fmt::Display) -> Self {
+        Self::Unavailable(error.to_string())
+    }
+
+    pub(super) fn outcome<T>(result: Result<T>) -> Outcome<T> {
+        match result {
+            Ok(value) => Outcome::Done(value),
+            Err(Self::Refused(reason) | Self::Rejected { reason, .. }) => Outcome::Refused(reason),
+            Err(Self::Unconfirmed(reason, id)) => Outcome::Unconfirmed(reason, id),
+            Err(Self::Unavailable(reason)) => Outcome::Unavailable(reason.into()),
+        }
+    }
+
+    fn code(&self, expected: &str) -> bool {
+        matches!(self, Self::Rejected { code, .. } if code == expected)
+    }
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+    value[key]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Error::unavailable(format!("herdr reply is missing {key}")))
+}
+
+fn array<'a>(value: &'a Value, key: &str) -> Result<&'a [Value]> {
+    value[key]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| Error::unavailable(format!("herdr reply is missing {key}")))
+}
+
+#[derive(Clone)]
+enum Target {
+    Session(String),
+    Machine(String),
+}
+
+impl Target {
+    fn caller() -> Self {
+        Self::Session(session())
+    }
+
+    fn command(&self) -> Command {
+        let mut command = binary();
+        command.env_remove("HERDR_SOCKET_PATH");
+        match self {
+            Self::Session(session) => command.args(["--session", session]),
+            Self::Machine(machine) => command.args(["--machine", machine]),
+        };
+        command
+    }
+
+    fn wire(&self, args: &[&str], timeout: Duration, mutation: bool) -> Result<String> {
+        let output = machine::capture(self.command().args(args), timeout).map_err(|error| {
+            let detail = format!("herdr {} {}: {error}", args[0], args[1]);
+            if mutation && error.downcast_ref::<io::Error>().is_none() {
+                Error::Unconfirmed(detail, None)
+            } else {
+                Error::unavailable(detail)
+            }
+        })?;
+        if output.status.success() {
+            return String::from_utf8(output.stdout).map_err(Error::unavailable);
+        }
+        let reply: Value = serde_json::from_slice(&output.stderr).map_err(|_| {
+            Error::unavailable(format!(
+                "herdr {} {}: {}",
+                args[0],
+                args[1],
+                machine::process_error(&output)
+            ))
+        })?;
+        let error = &reply["error"];
+        let code = field(error, "code")?;
+        let reason = field(error, "message")?.to_owned();
+        if mutation && code == "timeout" {
+            return Err(Error::Unconfirmed(reason, None));
+        }
+        Err(Error::Rejected {
+            code: code.into(),
+            reason,
+        })
+    }
+
+    fn read(&self, args: &[&str]) -> Result<Value> {
+        let result = self.json(args, READ_TIMEOUT, false);
+        match result {
+            Err(Error::Rejected { code, reason }) if code != "agent_not_found" => {
+                Err(Error::Unavailable(reason))
+            }
+            other => other,
+        }
+    }
+
+    fn json(&self, args: &[&str], timeout: Duration, mutation: bool) -> Result<Value> {
+        let response = self.wire(args, timeout, mutation)?;
+        if mutation && response.trim().is_empty() {
+            return Err(Error::Unconfirmed(
+                format!("herdr {} {} returned no reply", args[0], args[1]),
+                None,
+            ));
+        }
+        serde_json::from_str(&response).map_err(Error::unavailable)
+    }
+
+    fn invoke(&self, args: &[&str]) -> Result<Value> {
+        self.json(args, READ_TIMEOUT, true)
+    }
+
+    fn agent(&self, name: &str) -> Result<Option<Value>> {
+        match self.read(&["agent", "get", name]) {
+            Ok(mut reply) => {
+                let agent = reply["result"]["agent"].take();
+                state(&agent)?;
+                field(&agent, "name")?;
+                field(&agent, "pane_id")?;
+                Ok(Some(agent))
+            }
+            Err(error) if error.code("agent_not_found") => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn agent_list(&self) -> Result<Vec<Value>> {
+        let reply = self.read(&["agent", "list"])?;
+        let agents = array(&reply["result"], "agents")?;
+        for agent in agents {
+            state(agent)?;
+            field(agent, "pane_id")?;
+            field(agent, "cwd")?;
+        }
+        Ok(agents.to_vec())
+    }
+
+    fn tail(&self, agent: &str, source: &str) -> Result<String> {
+        self.wire(
+            &["agent", "read", agent, "--source", source, "--lines", "40"],
+            READ_TIMEOUT,
+            false,
+        )
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Binding {
+    #[serde(rename = "herdr_session")]
+    session: String,
+    #[serde(rename = "herdr_machine")]
+    machine: Option<String>,
+    #[serde(rename = "agent_name")]
+    name: String,
+    workspace: Option<String>,
+    tab: Option<String>,
+    pane: Option<String>,
+}
+
+fn valid_name(name: &str) -> bool {
+    let mut chars = name.bytes();
+    name.len() <= 32
+        && chars.next().is_some_and(|byte| byte.is_ascii_lowercase())
+        && chars.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
+}
+
+impl Binding {
+    fn read(row: &Value) -> Result<Self> {
+        let binding: Self = serde_json::from_value(row.clone())
+            .map_err(|error| Error::Refused(format!("invalid herdr binding: {error}")))?;
+        if binding.session.is_empty() || !valid_name(&binding.name) {
+            return Err(Error::Refused("invalid herdr session or agent name".into()));
+        }
+        Ok(binding)
+    }
+
+    fn value(&self) -> Value {
+        let mut row = json!(self);
+        row["host"] = json!(NAME);
+        row
+    }
+
+    fn target(&self) -> Target {
+        match &self.machine {
+            Some(label) => Target::Machine(label.clone()),
+            None => Target::Session(self.session.clone()),
+        }
+    }
+
+    fn matches(&self, agent: &Value) -> bool {
+        agent["name"] == self.name && agent["pane_id"].as_str() == self.pane.as_deref()
+    }
+}
+
+fn state(agent: &Value) -> Result<&str> {
+    let state = field(agent, "agent_status")?;
+    match state {
+        "working" | "blocked" | "idle" | "done" | "unknown" => Ok(state),
+        _ => Err(Error::unavailable(format!(
+            "unknown herdr agent state {state}"
+        ))),
+    }
+}
+
+fn ready(agent: &Value) -> bool {
+    matches!(agent["agent_status"].as_str(), Some("idle" | "done"))
+        && agent["interactive_ready"] == true
+}
+
+fn workspace(
+    tree: &Value,
+    id: Option<&str>,
+    repo: &str,
+    parent: Option<&str>,
+) -> Result<Workspace> {
+    let path = field(tree, "path")?;
+    let linked = tree["is_linked_worktree"]
+        .as_bool()
+        .ok_or_else(|| Error::unavailable("herdr worktree has no linked-worktree flag"))?;
+    let id = id
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("path:{path}"));
+    Ok(Workspace {
+        details: json!({
+            "id": id, "path": path, "branch": tree["branch"], "repoId": repo,
+            "isMainWorktree": !linked, "parentWorktreeId": parent,
+        }),
+        local_path: Some(PathBuf::from(path)),
+    })
+}
+
+fn workspaces(target: &Target, repo: &Path) -> Result<Vec<Workspace>> {
+    let reply = target.read(&["worktree", "list", "--cwd", &repo.to_string_lossy()])?;
+    let repo = field(&reply["result"]["source"], "repo_key")?;
+    array(&reply["result"], "worktrees")?
+        .iter()
+        .map(|tree| workspace(tree, tree["open_workspace_id"].as_str(), repo, None))
+        .collect()
+}
+
+pub(super) fn session_inventory() -> Result<Vec<(String, bool)>> {
+    let reply = Target::caller().read(&["session", "list", "--json"])?;
+    array(&reply, "sessions")?
+        .iter()
+        .map(|session| {
+            let running = session["running"]
+                .as_bool()
+                .ok_or_else(|| Error::unavailable("herdr session list is missing running"))?;
+            Ok((field(session, "name")?.into(), running))
+        })
+        .collect()
+}
+
+pub(super) fn coordinator_paths_for_session(session: String) -> Result<Vec<PathBuf>> {
+    Target::Session(session).agent_list().map(|agents| {
+        agents
+            .into_iter()
+            .map(|agent| PathBuf::from(machine::text(&agent["cwd"])))
+            .collect()
+    })
+}
+
+struct Herdr;
+
+impl Host for Herdr {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn list_workspaces(&self, repo: &Path) -> Outcome<Inventory<Workspace>> {
+        match workspaces(&Target::caller(), repo) {
+            Ok(items) => Outcome::Done(Inventory {
+                complete: true,
+                items,
+            }),
+            Err(Error::Unavailable(_)) => Outcome::Done(Inventory {
+                complete: false,
+                items: Vec::new(),
+            }),
+            Err(error) => Error::outcome(Err(error)),
+        }
+    }
+
+    fn workspace_for(&self, path: &Path) -> Outcome<Option<Workspace>> {
+        Error::outcome((|| {
+            let path = path.canonicalize().map_err(Error::unavailable)?;
+            Ok(workspaces(&Target::caller(), &path)?
+                .into_iter()
+                .find(|workspace| {
+                    !workspace.details["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("path:"))
+                        && workspace
+                            .local_path
+                            .as_ref()
+                            .and_then(|path| path.canonicalize().ok())
+                            .as_ref()
+                            == Some(&path)
+                }))
+        })())
+    }
+
+    fn create_workspace(&self, request: &WorkspaceRequest<'_>) -> Outcome<Workspace> {
+        Error::outcome((|| {
+            if !matches!(
+                Path::new(request.name)
+                    .components()
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                [std::path::Component::Normal(_)]
+            ) {
+                return Err(Error::Refused("invalid herdr worktree name".into()));
+            }
+            let (cwd, parent) = match &request.parent {
+                WorkspaceParent::Child(parent) => {
+                    (PathBuf::from(field(parent, "path")?), parent["id"].as_str())
+                }
+                WorkspaceParent::Core { repo, .. } => (repo.to_path_buf(), None),
+            };
+            let cwd = cwd.canonicalize().map_err(Error::unavailable)?;
+            let path = cwd
+                .parent()
+                .ok_or_else(|| Error::Refused("worktree must have a parent directory".into()))?
+                .join(request.name);
+            let target = Target::caller();
+            let reply = target.json(
+                &[
+                    "worktree",
+                    "create",
+                    "--cwd",
+                    &cwd.to_string_lossy(),
+                    "--branch",
+                    request.branch,
+                    "--base",
+                    request.base,
+                    "--path",
+                    &path.to_string_lossy(),
+                    "--no-focus",
+                ],
+                Duration::from_secs(30),
+                true,
+            )?;
+            let result = &reply["result"];
+            if result["worktree"]["branch"] != request.branch {
+                return Err(Error::unavailable(
+                    "herdr did not confirm the requested worktree branch",
+                ));
+            }
+            let created = workspace(
+                &result["worktree"],
+                Some(field(&result["workspace"], "workspace_id")?),
+                field(&result["workspace"]["worktree"], "repo_key")?,
+                parent,
+            )?;
+            if created.local_path.as_deref() != Some(path.as_path()) {
+                return Err(Error::unavailable(
+                    "herdr did not confirm the requested worktree path",
+                ));
+            }
+            Ok(created)
+        })())
+    }
+
+    fn name_workspace(&self, id: &str, display: &str) -> Outcome<()> {
+        Error::outcome(
+            Target::caller()
+                .invoke(&["workspace", "rename", id, display])
+                .and_then(|reply| {
+                    if reply["result"]["workspace"]["workspace_id"] == id {
+                        Ok(())
+                    } else {
+                        Err(Error::unavailable(
+                            "herdr did not confirm the workspace rename",
+                        ))
+                    }
+                }),
+        )
+    }
+
+    fn remove_workspace(&self, id: &str) -> Outcome<()> {
+        if id.starts_with("path:") {
+            return Outcome::Refused("the checkout exists without an open herdr workspace".into());
+        }
+        Error::outcome(
+            Target::caller()
+                .invoke(&["worktree", "remove", "--workspace", id])
+                .and_then(|reply| {
+                    let result = &reply["result"];
+                    if result["type"] == "worktree_removed" && result["workspace_id"] == id {
+                        Ok(())
+                    } else {
+                        Err(Error::unavailable(
+                            "herdr did not confirm the worktree removal",
+                        ))
+                    }
+                }),
+        )
+    }
+
+    fn start_agent(&self, request: &Value) -> Outcome<Value> {
+        Error::outcome(startup::start(request))
+    }
+
+    fn agent_name(&self, role: &str, seed: &str) -> String {
+        let digest = format!("{:x}", Sha256::digest(seed.as_bytes()));
+        match role {
+            "coordinator" => format!("wgc-{}", &digest[..10]),
+            "status" | "health" => format!("wgs-{}", &digest[..10]),
+            _ => format!("wg-{:012x}", fastrand::u64(0..1 << 48)),
+        }
+    }
+
+    fn agent_state(&self, row: &Value) -> Outcome<Value> {
+        Error::outcome((|| {
+            let binding = Binding::read(row)?;
+            let agent = binding
+                .target()
+                .agent(&binding.name)?
+                .filter(|agent| binding.matches(agent))
+                .ok_or_else(|| {
+                    Error::Refused("the expected herdr agent is not in its pane".into())
+                })?;
+            Ok(agent)
+        })())
+    }
+
+    fn ready_for_input(&self, row: &Value) -> bool {
+        matches!(self.agent_state(row), Outcome::Done(agent) if ready(&agent))
+    }
+
+    fn prompt(&self, row: &Value, line: &str) -> Outcome<()> {
+        Error::outcome((|| {
+            let binding = Binding::read(row)?;
+            let target = binding.target();
+            if !target
+                .agent(&binding.name)?
+                .is_some_and(|agent| binding.matches(&agent) && ready(&agent))
+            {
+                return Err(Error::Refused(
+                    "the expected herdr agent is not ready for input".into(),
+                ));
+            }
+            target.invoke(&["agent", "prompt", &binding.name, line])?;
+            Ok(())
+        })())
+    }
+
+    fn stop_worker(&self, row: &Value) -> Outcome<()> {
+        Error::outcome(Binding::read(row).and_then(startup::stop))
+    }
+
+    fn ensure_running(&self, binding: &Value) -> Outcome<()> {
+        Error::outcome((|| {
+            if let Some(label) = binding["herdr_machine"].as_str() {
+                Target::Machine(label.into()).read(&["agent", "list"])?;
+                return Ok(());
+            }
+            let session = binding["herdr_session"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(session);
+            let running = || {
+                session_inventory().map(|sessions| {
+                    sessions
+                        .iter()
+                        .any(|(name, running)| name == &session && *running)
+                })
+            };
+            if running()? {
+                return Ok(());
+            }
+            let mut child = Target::Session(session.clone())
+                .command()
+                .arg("server")
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(Error::unavailable)?;
+            for _ in 0..10 {
+                thread::sleep(Duration::from_millis(250));
+                if running()? {
+                    thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    return Ok(());
+                }
+                if child.try_wait().map_err(Error::unavailable)?.is_some() {
+                    break;
+                }
+            }
+            Err(Error::Unavailable(format!(
+                "herdr session {session} did not start"
+            )))
+        })())
+    }
+
+    fn agents(&self, _scope: Scope) -> Outcome<Inventory<Value>> {
+        let target = Target::caller();
+        Error::outcome(target.agent_list().map(|agents| {
+            let items = agents
+                .into_iter()
+                .map(|mut agent| {
+                    let said = agent["name"]
+                        .as_str()
+                        .and_then(|name| target.tail(name, "recent-unwrapped").ok())
+                        .unwrap_or_default();
+                    agent["said"] = json!(said);
+                    agent["state"] = agent["agent_status"].clone();
+                    agent["path"] = agent["cwd"].clone();
+                    agent["title"] = agent["terminal_title_stripped"].clone();
+                    agent
+                })
+                .collect();
+            Inventory {
+                complete: true,
+                items,
+            }
+        }))
+    }
+
+    fn live_coordinators(&self) -> Outcome<Inventory<PathBuf>> {
+        Error::outcome(
+            coordinator_paths_for_session(session()).map(|items| Inventory {
+                complete: true,
+                items,
+            }),
+        )
+    }
+
+    fn resolve_machine(&self, label: &str) -> Outcome<Value> {
+        Error::outcome((|| {
+            let list = Target::caller().read(&["machine", "list", "--json"])?;
+            let Some(machine) = list
+                .as_array()
+                .ok_or_else(|| Error::unavailable("invalid herdr machine list"))?
+                .iter()
+                .find(|machine| machine["label"] == label || machine["id"] == label)
+            else {
+                return Err(Error::Refused(format!("unknown herdr machine {label}")));
+            };
+            Ok(machine.clone())
+        })())
+    }
+}

@@ -1,12 +1,16 @@
 //! Agent host selection and capabilities.
 
+mod fill;
+mod herdr;
 mod orca;
+mod presence;
 mod storage;
 #[cfg(feature = "testhost")]
 mod testhost;
 
 pub use crate::{automation::production::Effort, jobs::lifecycle::Context};
 use crate::{diagnostics::Lines, state::Config};
+pub(crate) use presence::{coordinator_paths, hosted_wake_enabled, record_keymap};
 use serde_json::Value;
 use std::{
     env,
@@ -299,6 +303,7 @@ pub struct HostEntry {
 pub static HOSTS: &[HostEntry] = &[
     #[cfg(feature = "testhost")]
     testhost::ENTRY,
+    herdr::ENTRY,
     orca::ENTRY,
 ];
 
@@ -410,6 +415,9 @@ fn command_marker() -> &'static Marker {
 
 /// Nested services use the same marker snapshot as the command.
 pub(crate) fn gate() {
+    if (herdr::ENTRY.detect)() {
+        presence::record_caller();
+    }
     let _ = command_marker();
 }
 

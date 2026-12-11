@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Replay 0.9.5 responses, assigning test process paths and agent names."""
+
+import json
+import os
+from pathlib import Path
+import sys
+
+
+CAPTURES = json.loads(Path(__file__).with_name("captures.json").read_text())["captures"]
+HOME = Path(os.environ["HOME"])
+ARGS = sys.argv[1:]
+SCENARIO = os.environ["HERDR_FIXTURE"]
+STATE = HOME / "fixture-state.json"
+TRAIL = HOME / "fixture-calls.jsonl"
+TARGET = ARGS[:2]
+COMMAND = ARGS[2:4]
+TAIL = ARGS[4:]
+CODEX_DIALOG = SCENARIO == "codex-dialog"
+WORKER = "wg-fedcba987654" if CODEX_DIALOG else "wg-13579bdf0246"
+AGENT_KIND = "codex" if CODEX_DIALOG else "claude"
+TAB_CREATE = "tab-create-codex" if CODEX_DIALOG else "tab-create"
+PANE = "w5:p3" if CODEX_DIALOG else "w5:p2"
+CWD = "/fixture/worktree with spaces" if SCENARIO == "remote" else os.environ["FIXTURE_WORKTREE"]
+
+
+def respond(capture, update=None):
+    record = CAPTURES[capture]
+    output = record["output"]
+    if update is not None:
+        update(output)
+    stream = sys.stderr if record["stream"] == "stderr" else sys.stdout
+    print(output if isinstance(output, str) else json.dumps(output), file=stream)
+    raise SystemExit(record["exit"])
+
+
+def save():
+    STATE.write_text(json.dumps(state))
+
+
+with TRAIL.open("a") as file:
+    file.write(json.dumps(ARGS) + "\n")
+
+state = json.loads(STATE.read_text()) if STATE.exists() else {}
+agent = state.get("agent")
+
+if COMMAND == ["session", "list"]:
+    if SCENARIO.startswith("wake-unreadable"):
+        print("unparseable reply")
+        raise SystemExit(0)
+    respond("sessions")
+
+if COMMAND == ["agent", "list"]:
+    def agents(reply):
+        example = CAPTURES["claude-retry"]["output"]["result"]["agent"]
+        if SCENARIO == "wake-live":
+            # A hand-opened agent can have a different name and unknown state.
+            items = [dict(example, name="manual", cwd=CWD, agent_status="unknown")]
+        else:
+            items = [agent] if agent else []
+        reply["result"]["agents"] = items
+
+    if SCENARIO == "malformed":
+        print("unparseable reply")
+        raise SystemExit(0)
+    if SCENARIO == "unknown-state":
+        def unknown(reply):
+            reply["result"]["agents"] = [dict(
+                CAPTURES["claude-retry"]["output"]["result"]["agent"], agent_status="unexpected"
+            )]
+        respond("agents", unknown)
+    respond("agents", agents)
+
+if COMMAND == ["tab", "list"]:
+    def tabs(reply):
+        rows = []
+        if state.get("tab"):
+            rows.append(dict(CAPTURES[TAB_CREATE]["output"]["result"]["tab"], label=WORKER))
+        reply["result"]["tabs"] = rows
+    respond("tabs", tabs)
+
+if COMMAND == ["pane", "list"]:
+    def panes(reply):
+        reply["result"]["panes"] = [CAPTURES[TAB_CREATE]["output"]["result"]["root_pane"]]
+    respond("panes", panes)
+
+if COMMAND == ["tab", "create"]:
+    assert not state.get("tab"), "created a duplicate tab"
+    state["tab"] = True
+    save()
+    if SCENARIO == "lost":
+        raise SystemExit(0)
+    respond(TAB_CREATE)
+
+if COMMAND == ["pane", "process-info"]:
+    def pane_cwd(reply):
+        reply["result"]["process_info"]["foreground_processes"][0]["cwd"] = CWD
+    if CODEX_DIALOG:
+        respond("codex-busy" if agent else "codex-shell", pane_cwd)
+    respond("claude-exiting" if agent else "claude-shell", pane_cwd)
+
+if COMMAND == ["agent", "get"]:
+    if agent:
+        def get(reply):
+            reply["result"]["agent"] = agent
+        respond("agent-get", get)
+    respond(f"{AGENT_KIND}-name-released")
+
+if COMMAND == ["agent", "read"]:
+    if SCENARIO == "other-dialog":
+        print("Allow the proposed command?")
+        raise SystemExit(0)
+    if CODEX_DIALOG and state.get("escaped"):
+        respond("codex-after-escape")
+    respond(f"{AGENT_KIND}-dialog")
+
+if COMMAND == ["agent", "send-keys"]:
+    if CODEX_DIALOG and TAIL == [WORKER, "esc"]:
+        assert not state.get("escaped")
+        state["escaped"] = True
+        state["agent"] = CAPTURES["codex-retry"]["output"]["result"]["agent"]
+        save()
+        respond("codex-escape")
+    assert TAIL == [WORKER, "ctrl+c" if CODEX_DIALOG else "esc"]
+    assert state.get("escaped") if CODEX_DIALOG else SCENARIO == "trust"
+    del state["agent"]
+    save()
+    respond("codex-ctrl-c" if CODEX_DIALOG else "claude-escape")
+
+if COMMAND == ["agent", "start"]:
+    assert not agent, "started a second agent"
+    assert TAIL[:8] == [WORKER, "--kind", TAIL[2], "--pane", PANE, "--timeout", "60000", "--"]
+    assert TAIL[-1] == "first prompt"
+    assert TARGET == (["--machine", "remote"] if SCENARIO == "remote" else ["--session", "wg-fixture"])
+    kind = TAIL[2]
+    if kind == "codex":
+        assert TAIL[8:-1] == ["-c", f'projects={{{json.dumps(CWD)}={{trust_level="trusted"}}}}']
+    elif SCENARIO != "remote":
+        config = json.loads((HOME / ".claude.json").read_text())
+        assert config["projects"][CWD]["hasTrustDialogAccepted"] is True
+        if SCENARIO == "trust" and not state.get("retried"):
+            config["projects"][CWD]["hasTrustDialogAccepted"] = False
+            (HOME / ".claude.json").write_text(json.dumps(config))
+
+    if (SCENARIO in ("trust", "codex-dialog") and not state.get("retried")) or SCENARIO == "other-dialog":
+        state["retried"] = True
+        state["agent"] = CAPTURES[f"{AGENT_KIND}-blocked-get"]["output"]["result"]["agent"]
+        save()
+        respond(f"{AGENT_KIND}-blocked")
+    state["agent"] = CAPTURES[f"{AGENT_KIND}-retry"]["output"]["result"]["agent"]
+    save()
+    if SCENARIO == "lost":
+        raise SystemExit(0)
+    respond(f"{AGENT_KIND}-retry")
+
+raise SystemExit(f"Unexpected fixture command: {ARGS}")

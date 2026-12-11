@@ -1,0 +1,349 @@
+use super::*;
+use crate::host::fill::trust;
+use std::time::Instant;
+
+mod setup;
+
+/// The saved binding is filled with the tab and pane after herdr confirms them.
+/// The request adds a worktree path, agent kind, arguments, and optional first prompt.
+pub(super) fn start(request: &Value) -> Result<Value> {
+    let mut binding = Binding::read(request)?;
+    let target = binding.target();
+    let kind = request["agent"].as_str().unwrap_or_default();
+    if super::super::shared_agent_kind(kind).is_none() {
+        return Err(Error::Refused(format!("no trust rule for agent {kind}")));
+    }
+    let ssh_alias = request["ssh_alias"].as_str();
+    let path = Path::new(field(request, "path")?);
+    let path = if binding.machine.is_none() {
+        path.canonicalize().map_err(Error::unavailable)?
+    } else {
+        if !path.is_absolute() || (kind == "claude" && ssh_alias.is_none()) {
+            return Err(Error::Refused(
+                "remote start requires a canonical path and a Claude SSH alias".into(),
+            ));
+        }
+        path.to_path_buf()
+    };
+    let cwd = path
+        .to_str()
+        .ok_or_else(|| Error::Refused("invalid herdr worktree path".into()))?;
+    let workspace = binding
+        .workspace
+        .clone()
+        .ok_or_else(|| Error::Refused("herdr binding has no workspace".into()))?;
+    let lock_key = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&json!([binding.session, binding.machine, binding.name]))
+                .map_err(Error::unavailable)?
+        )
+    );
+    let lock = machine::state_lock(
+        &machine::home()
+            .map_err(Error::unavailable)?
+            .join(".local/state/work-graph/herdr-start")
+            .join(lock_key),
+    )
+    .map_err(Error::unavailable)?;
+    lock.lock().map_err(Error::unavailable)?;
+
+    let location = find_tab(&target, &workspace, &binding.name)?;
+    let (tab, pane) = match location {
+        Some(location) => location,
+        None => {
+            if binding.tab.is_some()
+                || binding.pane.is_some()
+                || target.agent(&binding.name)?.is_some()
+            {
+                return Err(Error::Refused(
+                    "the saved herdr tab or agent is in a different location".into(),
+                ));
+            }
+            if binding.machine.is_none() && request["setup"] == "run" {
+                setup::run(&path, &binding.name)?;
+            }
+            create_tab(&target, &workspace, cwd, &binding.name)?
+        }
+    };
+    if binding
+        .tab
+        .as_ref()
+        .is_some_and(|expected| expected != &tab)
+        || binding
+            .pane
+            .as_ref()
+            .is_some_and(|expected| expected != &pane)
+    {
+        return Err(Error::Refused(
+            "the herdr tab or pane does not match its saved binding".into(),
+        ));
+    }
+    binding.tab = Some(tab);
+    binding.pane = Some(pane.clone());
+    if let Some(agent) = target.agent(&binding.name)? {
+        return existing(&target, &binding, &agent);
+    }
+    confirm_empty(&target, &pane)?;
+    wait_shell(&target, &pane, cwd, Duration::from_secs(30))?;
+    if let Some(agent) = target.agent(&binding.name)? {
+        return existing(&target, &binding, &agent);
+    }
+    confirm_empty(&target, &pane)?;
+    let args: Vec<String> = match request.get("args") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(args) => serde_json::from_value(args.clone()).map_err(Error::unavailable)?,
+    };
+    let launch = || {
+        let trust_args = trust::arguments(kind, &path, ssh_alias).map_err(Error::Refused)?;
+        let mut command = vec![
+            "agent",
+            "start",
+            &binding.name,
+            "--kind",
+            kind,
+            "--pane",
+            &pane,
+            "--timeout",
+            "60000",
+            "--",
+        ];
+        command.extend(args.iter().map(String::as_str));
+        command.extend(trust_args.iter().map(String::as_str));
+        if let Some(prompt) = request["prompt"].as_str() {
+            command.push(prompt);
+        }
+        let reply = target.json(&command, Duration::from_secs(65), true)?;
+        existing(&target, &binding, &reply["result"]["agent"])
+    };
+    match launch() {
+        Err(error) if error.code("agent_not_ready") => {
+            retry_trust(&target, &binding, kind, &pane, cwd, launch)
+        }
+        Err(Error::Unconfirmed(reason, _)) => {
+            if let Some(agent) = target.agent(&binding.name)? {
+                return existing(&target, &binding, &agent);
+            }
+            confirm_empty(&target, &pane)?;
+            Err(Error::Unconfirmed(reason, Some(binding.name)))
+        }
+        result => result,
+    }
+}
+
+fn location(tab: &Value, pane: &Value) -> Result<(String, String)> {
+    Ok((field(tab, "tab_id")?.into(), field(pane, "pane_id")?.into()))
+}
+
+fn find_tab(target: &Target, workspace: &str, name: &str) -> Result<Option<(String, String)>> {
+    let reply = target.read(&["tab", "list", "--workspace", workspace])?;
+    let mut tabs = array(&reply["result"], "tabs")?
+        .iter()
+        .filter(|tab| tab["label"] == name);
+    let Some(tab) = tabs.next() else {
+        return Ok(None);
+    };
+    if tabs.next().is_some() || tab["pane_count"] != 1 || tab["number"] == 1 {
+        return Err(Error::Refused(
+            "the worker tab is ambiguous or is the workspace's first tab".into(),
+        ));
+    }
+    let tab_id = field(tab, "tab_id")?;
+    let reply = target.read(&["pane", "list", "--workspace", workspace])?;
+    let mut panes = array(&reply["result"], "panes")?
+        .iter()
+        .filter(|pane| pane["tab_id"] == tab_id);
+    let pane = panes
+        .next()
+        .ok_or_else(|| Error::unavailable("worker tab has no pane"))?;
+    if panes.next().is_some() {
+        return Err(Error::Refused(
+            "the worker tab has more than one pane".into(),
+        ));
+    }
+    location(tab, pane).map(Some)
+}
+
+fn create_tab(target: &Target, workspace: &str, cwd: &str, name: &str) -> Result<(String, String)> {
+    match target.invoke(&[
+        "tab",
+        "create",
+        "--workspace",
+        workspace,
+        "--cwd",
+        cwd,
+        "--label",
+        name,
+        "--no-focus",
+    ]) {
+        Ok(reply) => location(&reply["result"]["tab"], &reply["result"]["root_pane"]),
+        Err(error @ Error::Unconfirmed(..)) => find_tab(target, workspace, name)?.ok_or(error),
+        Err(error) => Err(error),
+    }
+}
+
+fn shell(target: &Target, pane: &str, cwd: &str, timeout: Duration) -> Result<bool> {
+    let reply = target.json(&["pane", "process-info", "--pane", pane], timeout, false)?;
+    let info = &reply["result"]["process_info"];
+    let foreground = array(info, "foreground_processes")?;
+    let shell = info["shell_pid"]
+        .as_u64()
+        .ok_or_else(|| Error::unavailable("herdr pane has no shell pid"))?;
+    let is_shell = foreground.len() == 1
+        && foreground[0]["pid"].as_u64() == Some(shell)
+        && info["foreground_process_group_id"].as_u64() == Some(shell);
+    if is_shell && foreground[0]["cwd"] != cwd {
+        return Err(Error::Refused(format!(
+            "agent step: pane {pane} has a different working directory"
+        )));
+    }
+    Ok(is_shell)
+}
+
+fn wait_shell(target: &Target, pane: &str, cwd: &str, wait: Duration) -> Result<()> {
+    let until = Instant::now() + wait;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::Refused(format!(
+                "agent step: pane {pane} did not return to its shell"
+            )));
+        }
+        if shell(target, pane, cwd, left.min(READ_TIMEOUT))? {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_secs(1).min(until.saturating_duration_since(Instant::now())));
+    }
+}
+
+fn confirm_empty(target: &Target, pane: &str) -> Result<()> {
+    if target
+        .agent_list()?
+        .iter()
+        .any(|agent| agent["pane_id"] == pane)
+    {
+        return Err(Error::Refused(format!(
+            "agent step: pane {pane} already contains an agent"
+        )));
+    }
+    Ok(())
+}
+
+fn blocked(target: &Target, binding: &Binding) -> Error {
+    let tail = target.tail(&binding.name, "detection");
+    Error::Refused(match tail {
+        Ok(screen) => format!("agent step: {} is blocked\n{screen}", binding.name),
+        Err(_) => format!(
+            "agent step: {} is blocked and its screen could not be read",
+            binding.name
+        ),
+    })
+}
+
+fn existing(target: &Target, binding: &Binding, agent: &Value) -> Result<Value> {
+    let state = state(agent)?;
+    if !binding.matches(agent) {
+        return Err(Error::Refused(
+            "the herdr agent name belongs to another pane".into(),
+        ));
+    }
+    match state {
+        "blocked" => Err(blocked(target, binding)),
+        "unknown" if agent["launch_pending"] == true => Err(Error::Unconfirmed(
+            "herdr agent startup is pending".into(),
+            Some(binding.name.clone()),
+        )),
+        _ => Ok(binding.value()),
+    }
+}
+
+fn retry_trust(
+    target: &Target,
+    binding: &Binding,
+    kind: &str,
+    pane: &str,
+    cwd: &str,
+    launch: impl FnOnce() -> Result<Value>,
+) -> Result<Value> {
+    let Some(agent) = target.agent(&binding.name)? else {
+        return Err(Error::Refused(
+            "agent step: the blocked agent exited before its screen could be read".into(),
+        ));
+    };
+    if !binding.matches(&agent) {
+        return Err(Error::Refused(
+            "the blocked herdr agent is in a different pane".into(),
+        ));
+    }
+    let screen = target.tail(&binding.name, "detection")?;
+    let trusted_dialog = match kind {
+        "claude" => screen.contains("Is this a project you created or one you trust"),
+        "codex" => {
+            screen.contains("Do you trust the contents of this directory")
+                || (screen.contains("Folder access")
+                    && screen.contains("Trust this folder?")
+                    && screen.contains("Back to Agent Command Center"))
+        }
+        _ => false,
+    };
+    let refused = || Error::Refused(format!("agent step: {} is blocked\n{screen}", binding.name));
+    if !trusted_dialog || agent["agent_status"] != "blocked" {
+        return Err(refused());
+    }
+    target.invoke(&["agent", "send-keys", &binding.name, "esc"])?;
+    let until = Instant::now() + Duration::from_secs(10);
+    // This Codex dialog returns to the command center. The capture shows that
+    // Ctrl-C exits it after Escape. Check the exact live agent again before input.
+    let mut exit_center = kind == "codex" && screen.contains("Back to Agent Command Center");
+    loop {
+        let wait = until.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            return Err(refused());
+        }
+        let at_shell = shell(target, pane, cwd, wait.min(READ_TIMEOUT))?;
+        let agent = target.agent(&binding.name)?;
+        if at_shell && agent.is_none() {
+            confirm_empty(target, pane)?;
+            return match launch() {
+                Err(error) if error.code("agent_not_ready") => Err(blocked(target, binding)),
+                result => result,
+            };
+        }
+        if exit_center
+            && !at_shell
+            && agent.is_some_and(|agent| binding.matches(&agent) && ready(&agent))
+            && target
+                .tail(&binding.name, "detection")?
+                .contains("Ask Codex to do anything")
+        {
+            exit_center = false;
+            target.invoke(&["agent", "send-keys", &binding.name, "ctrl+c"])?;
+        }
+        thread::sleep(Duration::from_secs(1).min(until.saturating_duration_since(Instant::now())));
+    }
+}
+
+pub(super) fn stop(binding: Binding) -> Result<()> {
+    let target = binding.target();
+    let Some(mut agent) = target.agent(&binding.name)? else {
+        return Ok(());
+    };
+    for _ in 0..4 {
+        if !binding.matches(&agent) {
+            return Err(Error::Refused(
+                "the herdr agent name belongs to another pane".into(),
+            ));
+        }
+        let sent = target.invoke(&["agent", "send-keys", &binding.name, "ctrl+c"]);
+        thread::sleep(Duration::from_secs(2));
+        let Some(current) = target.agent(&binding.name)? else {
+            return Ok(());
+        };
+        sent?;
+        agent = current;
+    }
+    Err(Error::Unconfirmed(
+        "stop_unknown: herdr still lists the agent".into(),
+        Some(binding.name),
+    ))
+}

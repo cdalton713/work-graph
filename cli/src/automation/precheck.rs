@@ -2,7 +2,10 @@
 use super::machine::*;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 pub enum Decision {
     Start(String),
@@ -47,6 +50,9 @@ pub fn wake(
 ) -> Result<Decision> {
     if unloaded(km) {
         return Ok(Decision::Skip("the plan is not loaded".into()));
+    }
+    if crate::host::hosted_wake_enabled() {
+        return hosted_wake(dir, now, remote);
     }
     let here = dir.canonicalize()?.display().to_string();
     let alive = match crate::host::for_caller().live_coordinators().into_result() {
@@ -93,6 +99,185 @@ pub fn wake(
         save_state(&path, &state)?;
     }
     Ok(decision)
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Reservation {
+    host: String,
+    at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_unreadable: Option<String>,
+}
+
+impl Reservation {
+    fn pending(&self) -> String {
+        format!("start pending since {}", self.at)
+    }
+
+    fn expired(&self, now: DateTime<Utc>) -> bool {
+        let since = self.last_unreadable.as_deref().unwrap_or(&self.at);
+        DateTime::parse_from_rfc3339(since)
+            .is_ok_and(|since| now - since.with_timezone(&Utc) >= RESERVATION_WINDOW)
+    }
+}
+
+const RESERVATION_WINDOW: chrono::Duration = chrono::Duration::minutes(20);
+
+fn timestamp(seconds: f64) -> Option<DateTime<Utc>> {
+    seconds
+        .is_finite()
+        .then(|| DateTime::from_timestamp_millis((seconds * 1000.).round() as i64))
+        .flatten()
+}
+
+fn plan_path(path: PathBuf) -> Option<PathBuf> {
+    let path = path.canonicalize().ok()?;
+    let files = crate::state::files(&path);
+    (files.join("plan.json").is_file() && files.join("keymap.json").is_file()).then_some(path)
+}
+
+fn read_reservations(
+    path: &Path,
+    starts: &Value,
+    now: DateTime<Utc>,
+) -> Result<BTreeMap<PathBuf, Reservation>> {
+    let reservations = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let starts: BTreeMap<PathBuf, Vec<f64>> = serde_json::from_value(starts.clone())?;
+            starts
+                .into_iter()
+                .filter_map(|(plan, starts)| {
+                    let at = timestamp(starts.into_iter().max_by(f64::total_cmp)?)?;
+                    (now - at < RESERVATION_WINDOW).then(|| {
+                        (
+                            plan,
+                            Reservation {
+                                host: "orca".into(),
+                                at: at.to_rfc3339(),
+                                last_unreadable: None,
+                            },
+                        )
+                    })
+                })
+                .collect()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(reservations)
+}
+
+fn hosted_wake(
+    dir: &Path,
+    seconds: f64,
+    remote: impl FnOnce() -> Result<Decision>,
+) -> Result<Decision> {
+    let here = dir.canonicalize()?;
+    let now = timestamp(seconds).ok_or("invalid wake time")?;
+    let wake = home()?.join(".local/state/work-graph/wake.json");
+    let lock = state_lock(&wake)?;
+    lock.lock()?;
+    let mut state = read_state(&wake)?;
+    let path = wake.with_file_name("wake-reservations.json");
+    let mut reservations = read_reservations(&path, &state, now)?;
+    let mut repaired = false;
+    // A crash can leave a reservation without the second write to wake.json.
+    for (dir, reservation) in &reservations {
+        let at = DateTime::parse_from_rfc3339(&reservation.at)?.with_timezone(&Utc);
+        if now - at >= chrono::Duration::hours(1) {
+            continue;
+        }
+        let dir = dir.to_str().ok_or("invalid reserved plan directory")?;
+        let starts = state
+            .as_object_mut()
+            .ok_or("invalid wake state")?
+            .entry(dir)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or("invalid wake start times")?;
+        if !starts
+            .iter()
+            .any(|time| time.as_f64().and_then(timestamp) == Some(at))
+        {
+            starts.push(json!(at.timestamp_millis() as f64 / 1000.));
+            repaired = true;
+        }
+    }
+    if repaired {
+        save_state(&wake, &state)?;
+    }
+    let alive: HashSet<_> = match crate::host::coordinator_paths(now) {
+        Ok(paths) => paths.into_iter().filter_map(plan_path).collect(),
+        Err(host) => {
+            for reservation in reservations.values_mut() {
+                reservation.last_unreadable = Some(now.to_rfc3339());
+            }
+            save_state(&path, &json!(reservations))?;
+            let pending = reservations
+                .get(&here)
+                .or_else(|| reservations.values().min_by_key(|entry| &entry.at));
+            return Ok(Decision::Skip(match pending {
+                Some(entry) => format!("{}: {host} cannot be read", entry.pending()),
+                None => format!("{host} cannot be read"),
+            }));
+        }
+    };
+    reservations.retain(|dir, entry| !alive.contains(dir) && !entry.expired(now));
+    save_state(&path, &json!(reservations))?;
+    if alive.contains(&here) {
+        return Ok(Decision::Skip(
+            "a coordinator agent runs in this worktree".into(),
+        ));
+    }
+    if let Some(reservation) = reservations.get(&here) {
+        return Ok(Decision::Skip(reservation.pending()));
+    }
+    if alive.len() + reservations.len() >= 2 {
+        return Ok(Decision::Skip(
+            "coordinators and pending starts fill the machine limit (2)".into(),
+        ));
+    }
+    let mut starts: Vec<f64> = serde_json::from_value(
+        state
+            .get(here.to_str().ok_or("invalid plan directory")?)
+            .cloned()
+            .unwrap_or(json!([])),
+    )?;
+    starts.retain(|time| seconds - time < 3600.);
+    if starts.len() >= 3 {
+        return Ok(Decision::Skip(format!(
+            "{} starts in the last hour (limit 3); start one by hand",
+            starts.len()
+        )));
+    }
+    let decision = remote()?;
+    if matches!(decision, Decision::Start(_)) {
+        reservations.insert(
+            here.clone(),
+            Reservation {
+                host: crate::host::for_caller().name().into(),
+                at: now.to_rfc3339(),
+                last_unreadable: None,
+            },
+        );
+        save_state(&path, &json!(reservations))?;
+        starts.push(seconds);
+        state[here.to_str().ok_or("invalid plan directory")?] = json!(starts);
+        save_state(&wake, &state)?;
+    }
+    Ok(decision)
+}
+
+pub(super) fn clear_wake(dir: &Path) -> Result<()> {
+    let here = dir.canonicalize()?;
+    let wake = home()?.join(".local/state/work-graph/wake.json");
+    let lock = state_lock(&wake)?;
+    lock.lock()?;
+    let path = wake.with_file_name("wake-reservations.json");
+    let starts = read_state(&wake)?;
+    let mut reservations = read_reservations(&path, &starts, Utc::now())?;
+    reservations.remove(&here);
+    save_state(&path, &json!(reservations))
 }
 
 pub(crate) fn duration(seconds: i64) -> String {

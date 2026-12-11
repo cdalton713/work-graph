@@ -381,6 +381,7 @@ fn check(root: &Path, version: &str, repo: &str) -> Result<&'static str> {
         },
         Some(&active),
     )?;
+    start_skills_update(root);
     Ok("Installed verified release.")
 }
 
@@ -520,6 +521,70 @@ fn rollback(root: &Path, version: &str) -> Result<()> {
     switch(root, work.path(), "current", &previous)
 }
 
+/// Launch the newly active binary so it uses its own bundled skills.
+fn start_skills_update(root: &Path) {
+    if let Err(error) = Command::new(root.join("current/wg"))
+        .arg("--wg-skills-update")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        eprintln!("wg skills: {error}; run wg skills --install");
+    }
+}
+
+fn claim_skills_bootstrap(root: &Path) -> Result<bool> {
+    // Keep the marker outside the store so an explicit uninstall survives a restart.
+    match File::create_new(root.join("skills-bootstrap")) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn bootstrap_skills(root: &Path) -> Result<()> {
+    if root
+        .join("current/skills/work-graph/requires.json")
+        .is_file()
+        && !root.join("skills").try_exists()?
+        && claim_skills_bootstrap(root)?
+    {
+        start_skills_update(root);
+    }
+    Ok(())
+}
+
+pub(crate) struct SkillRelease {
+    pub previous: Option<String>,
+    pub commit: String,
+    pub folder: PathBuf,
+}
+
+pub(crate) fn skills_release(root: &Path, version: &str, verify: bool) -> Result<SkillRelease> {
+    let current = fs::read_link(root.join("current"))?;
+    if generation_version(&current)? != version {
+        return Err(
+            "the active release changed; run wg skills --install from the active wg".into(),
+        );
+    }
+    let manifest = if verify {
+        inspect_generation(root, &current)?
+    } else {
+        serde_json::from_slice(&read(&root.join(&current), "manifest.json", METADATA)?)?
+    };
+    let previous = match fs::read_link(root.join("previous")) {
+        Ok(path) => Some(generation_version(&path)?.to_owned()).filter(|v| v != version),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(SkillRelease {
+        previous,
+        commit: manifest.commit,
+        folder: root.join(current).join("skills/work-graph"),
+    })
+}
+
 fn due(root: &Path) -> Result<bool> {
     if env::var_os("WG_UPDATE").is_some_and(|v| v == "off")
         || root.join("update-hold").try_exists()?
@@ -585,6 +650,15 @@ pub fn on_start() -> Option<ExitCode> {
     let root = managed(version).ok()?;
     let mut args = env::args_os().skip(1);
     match (args.next().as_deref(), args.next().as_deref(), args.next()) {
+        (Some(flag), None, None) if flag == "--wg-skills-update" => {
+            Some(match crate::skills::install() {
+                Ok(lines) => crate::skills::print_status(lines),
+                Err(error) => {
+                    eprintln!("wg skills: {error}; run wg skills --install");
+                    ExitCode::FAILURE
+                }
+            })
+        }
         (Some(flag), None, None) if flag == "--wg-background-update" => {
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_secs(60));
@@ -614,6 +688,7 @@ pub fn on_start() -> Option<ExitCode> {
             Some(ExitCode::SUCCESS)
         }
         (Some(cmd), Some(arg), None) if cmd == "update" && arg == "status" => {
+            let _ = bootstrap_skills(&root);
             println!("Active version {version}");
             if root.metadata().is_ok_and(|m| m.permissions().readonly()) {
                 println!("Installation is read-only.");
@@ -643,8 +718,23 @@ pub fn on_start() -> Option<ExitCode> {
                     ExitCode::FAILURE
                 }
             })
+            .inspect(|status| {
+                if *status == ExitCode::SUCCESS {
+                    start_skills_update(&root);
+                }
+            })
+        }
+        (Some(cmd), Some(arg), None)
+            if cmd == "skills" && (arg == "--install" || arg == "--uninstall") =>
+        {
+            if arg == "--uninstall" {
+                let _ = claim_skills_bootstrap(&root);
+            }
+            let _ = schedule(&root, version);
+            None
         }
         _ => {
+            let _ = bootstrap_skills(&root);
             let _ = schedule(&root, version);
             None
         }
@@ -655,6 +745,43 @@ pub fn on_start() -> Option<ExitCode> {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn first_start_of_an_upgraded_release_schedules_skills_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let active = root.join("current");
+        let skill = active.join("skills/work-graph");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("requires.json"), "[]").unwrap();
+        let binary = active.join("wg");
+        fs::write(
+            &binary,
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"${0%/*}/../starts\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::create_dir(root.join("skills")).unwrap();
+        bootstrap_skills(root).unwrap();
+        assert!(!root.join("skills-bootstrap").exists());
+        fs::remove_dir(root.join("skills")).unwrap();
+
+        bootstrap_skills(root).unwrap();
+        assert!(!claim_skills_bootstrap(root).unwrap());
+        bootstrap_skills(root).unwrap();
+
+        let log = root.join("starts");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !fs::metadata(&log).is_ok_and(|info| info.len() > 0) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "skill refresh did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fs::read_to_string(log).unwrap(), "--wg-skills-update\n");
+    }
 
     fn archive(names: &[&str]) -> Vec<u8> {
         let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(

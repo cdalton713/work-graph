@@ -89,6 +89,29 @@ PATH or edited files in the active version; it tells you what to move first.
 To have an installed `wg` check a new release before any of its code runs, let the installed `wg` update to it:
 `rm ~/.local/share/work-graph/update-check; WG_UPDATE_PIN=<version> wg config`, then `wg update status`.
 
+`wg install` links `work-graph` and its bundled skills for Claude Code and Codex. It keeps
+existing registrations that you manage. Run `wg skills` to check the providers and
+`wg skills --install` to repair the links that `wg` manages.
+
+| Provider | Required skills |
+|---|---|
+| `wg` release | `work-graph`, `code-review`, `grilling`, `diagnosing-bugs`, `resolving-merge-conflicts`, `gh-close-review-loop` |
+| EGM | `egm-*` from the EGM package or the enabled Claude Code plugin |
+| stax | `stax`. Run `st skills update`. |
+| Orca | `orca-cli`, `orchestration`. Install or update Orca. |
+
+The bundled skills use the MIT license. The four upstream forks include their original
+notices. `gh-close-review-loop` uses this repository's notice. See each bundled skill's
+`LICENSE` under [the bundled skills directory](skills/work-graph/bundled).
+
+Put `~/.local/bin` on PATH, then run `wg config`, `wg agents --install` and
+`wg doctor --fix`. Doctor adds the Linear MCP server for Claude Code if needed.
+Sign in when Claude Code first opens Linear. For Codex, follow the setup steps
+in the doctor output and complete sign-in in your terminal.
+
+<details>
+<summary>Setup for older releases with manual skill links</summary>
+
 Put `~/.local/bin` on PATH in your shell profile. Link the skill into your agent's skills folder
 (Claude Code: `~/.claude/skills`; Codex: `~/.agents/skills`), then set up and check:
 
@@ -100,6 +123,8 @@ wg config
 wg agents --install
 wg doctor
 ```
+
+</details>
 
 `wg agents --install` prints the access that the Orca plugin asks for and a command with `--approve`. Read the
 access, then run that command. The page has its own release cycle. Use `wg doctor` to compare
@@ -115,6 +140,9 @@ The [release format](packaging/releases/README.md) describes the files and the l
 For work on `wg` itself, build it from a checkout with
 `cargo build --release --locked --manifest-path cli/Cargo.toml`. The binary is `cli/target/release/wg`. Link
 the checkout's `skills/work-graph` as the skill. A source build does not update itself.
+
+With a current source build, run `cli/target/release/wg skills --install` to link
+`work-graph` and copy its bundled skills from the checkout.
 
 ### Migrate a source installation
 

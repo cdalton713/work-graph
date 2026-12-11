@@ -12,8 +12,11 @@ use std::{
     time::Duration,
 };
 
+mod agent_setup;
 mod hosted;
 mod services;
+
+pub(crate) use agent_setup::agent_setup;
 
 pub type Lines = Vec<(String, String)>;
 

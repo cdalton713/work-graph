@@ -2,7 +2,6 @@
 use super::machine::*;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::Path};
 
 pub enum Decision {
@@ -206,8 +205,7 @@ pub fn wake(
         Err(e) => return Ok(unavailable(e)),
     };
     // One wake at a time for each effort: a second one would decide on the same old state.
-    let hash = format!("{:x}", Sha256::digest(here_text.as_bytes()));
-    let guard = state_lock(&path.with_file_name(format!("wake-{}.json", &hash[..12])))?;
+    let guard = state_lock(&crate::state::files_for_write(dir)?.join("wake.json"))?;
     match guard.try_lock() {
         Ok(()) => (),
         Err(std::fs::TryLockError::WouldBlock) => {

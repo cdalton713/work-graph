@@ -554,23 +554,30 @@ fn hosted_wake(
     };
     let alive: HashSet<_> = paths.iter().collect();
     let herdr_caller = crate::host::for_caller().name() == "herdr";
-    let can_recover = |dir: &Path| {
-        herdr_caller
-            && paths.iter().filter(|path| *path == dir).take(2).count() == 1
-            && crate::host::herdr_can_recover_coordinator(dir)
+    let recoverable_launch_ms = |dir: &Path| {
+        if herdr_caller && paths.iter().filter(|path| *path == dir).take(2).count() == 1 {
+            crate::host::herdr_recoverable_launch_ms(dir)
+        } else {
+            None
+        }
     };
-    let recover_here = can_recover(&here);
-    // The anonymous agent can still be present between recovery admission
-    // and replacement. Keep a pending herdr start reserved until it settles.
+    let here_launch_ms = recoverable_launch_ms(&here);
+    let recover_here = here_launch_ms.is_some();
     reservations.retain(|dir, entry| {
+        // The observed launch settles its original reservation. A later
+        // reservation can be a recovery that has not replaced the agent yet.
         !entry.expired(now)
             && (!alive.contains(dir)
                 || (entry.host == "herdr"
                     && if dir == &here {
-                        recover_here
+                        here_launch_ms
                     } else {
-                        can_recover(dir)
-                    }))
+                        recoverable_launch_ms(dir)
+                    }
+                    .is_some_and(|launch_ms| {
+                        DateTime::parse_from_rfc3339(&entry.at)
+                            .is_ok_and(|at| at.timestamp_millis() > launch_ms)
+                    })))
     });
     save_state(&path, &json!(reservations))?;
     if alive.contains(&here) && !recover_here {
@@ -581,7 +588,8 @@ fn hosted_wake(
     if let Some(reservation) = reservations.get(&here) {
         return Ok(Decision::Skip(reservation.pending()));
     }
-    if alive.len() + reservations.len() >= 2 {
+    // Recovery replaces the live agent for this plan in its own pane.
+    if alive.len() - usize::from(recover_here) + reservations.len() >= 2 {
         return Ok(Decision::Skip(
             "coordinators and pending starts fill the machine limit (2)".into(),
         ));

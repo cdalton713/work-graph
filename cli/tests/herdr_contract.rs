@@ -474,6 +474,7 @@ fn herdr_wake_recovers_only_the_recorded_inactive_coordinator() {
         "done",
         "idle",
         "old-record",
+        "aliased-cwd",
         "working",
         "different-terminal",
         "different-pane",
@@ -483,6 +484,7 @@ fn herdr_wake_recovers_only_the_recorded_inactive_coordinator() {
         "recovered",
         "fresh-reservation",
         "machine-limit",
+        "recovery-at-capacity",
     ] {
         let fixture = Fixture::new();
         marked_home(&fixture);
@@ -519,7 +521,8 @@ fn herdr_wake_recovery_fixture() {
         "workspace": "w5", "path": dir, "agent": "claude", "prompt": "first prompt"
     });
     let km = json!({"project": {"id": "fixture"}, "nodes": {"task": {}}});
-    let now = Utc::now().timestamp() as f64;
+    let first_start_age = if case == "old-record" { 720. } else { 1. };
+    let original_start = Utc::now().timestamp_millis() as f64 / 1000. - first_start_age;
     let check = |dir: &Path, now| {
         wake(
             dir,
@@ -531,12 +534,7 @@ fn herdr_wake_recovery_fixture() {
         .unwrap()
     };
 
-    let reserved_at = if case == "fresh-reservation" {
-        now - 300.
-    } else {
-        now - 1260.
-    };
-    assert!(matches!(check(&dir, reserved_at), Decision::Start(_)));
+    assert!(matches!(check(&dir, original_start), Decision::Start(_)));
     assert!(matches!(
         host.start_agent(&request),
         Outcome::Unconfirmed(..)
@@ -551,12 +549,17 @@ fn herdr_wake_recovery_fixture() {
     match case.as_str() {
         "different-terminal" => state["agent"]["terminal_id"] = json!("different"),
         "different-pane" => state["agent"]["pane_id"] = json!("w5:p9"),
-        "machine-limit" | "other-agent-here" => {
+        "aliased-cwd" => {
+            let alias = home.join("alias");
+            std::os::unix::fs::symlink(&dir, &alias).unwrap();
+            state["agent"]["cwd"] = json!(alias);
+        }
+        "machine-limit" | "recovery-at-capacity" | "other-agent-here" => {
             let mut extra = state["agent"].clone();
-            extra["cwd"] = if case == "machine-limit" {
-                json!(plan(&home, "other"))
-            } else {
+            extra["cwd"] = if case == "other-agent-here" {
                 json!(dir)
+            } else {
+                json!(plan(&home, "other"))
             };
             extra["pane_id"] = json!("w5:p9");
             extra["name"] = json!("manual");
@@ -576,7 +579,9 @@ fn herdr_wake_recovery_fixture() {
             let mut record: Value =
                 serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
             if case == "old-record" {
-                record["launch"]["at"] = json!((now - 1260.) as i64);
+                let launch = record["launch"].as_object_mut().unwrap();
+                launch.remove("at_ms");
+                launch.insert("at".into(), json!((original_start + 2.) as i64));
             } else {
                 record["launch"]["recovered"] = json!(true);
             }
@@ -585,23 +590,37 @@ fn herdr_wake_recovery_fixture() {
     }
     fs::write(&state_path, state.to_string()).unwrap();
 
+    let now = Utc::now().timestamp_millis() as f64 / 1000. + 1.;
     let wake_dir = if case == "machine-limit" {
         plan(&home, "third")
     } else {
         dir.clone()
     };
     let reservation_file = home.join(".local/state/work-graph/wake-reservations.json");
-    let before = fs::read(&reservation_file).unwrap();
     if case == "fresh-reservation" {
+        // Admit recovery and leave its start pending while another wake runs.
+        assert!(matches!(check(&dir, now), Decision::Start(_)));
+        let before = fs::read(&reservation_file).unwrap();
         let observer = plan(&home, "observer");
         assert_eq!(
-            check(&observer, now).result().1,
+            check(&observer, now + 1.).result().1,
             "skip: coordinators and pending starts fill the machine limit (2)"
         );
+        let message = check(&dir, now + 1.).result().1;
+        assert!(
+            message.starts_with("skip: start pending since "),
+            "{message}"
+        );
         assert_eq!(fs::read(&reservation_file).unwrap(), before);
+        let after: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(after["agent"], state["agent"]);
+        return;
     }
     let decision = check(&wake_dir, now);
-    if matches!(case.as_str(), "done" | "idle" | "old-record") {
+    if matches!(
+        case.as_str(),
+        "done" | "idle" | "old-record" | "aliased-cwd" | "recovery-at-capacity"
+    ) {
         assert!(
             matches!(decision, Decision::Start(_)),
             "{}",
@@ -612,20 +631,12 @@ fn herdr_wake_recovery_fixture() {
         assert_eq!(binding["agent_name"], name);
     } else {
         let message = decision.result().1;
-        if case == "fresh-reservation" {
-            assert!(
-                message.starts_with("skip: start pending since "),
-                "{message}"
-            );
-            assert_eq!(fs::read(&reservation_file).unwrap(), before);
+        let expected = if case == "machine-limit" {
+            "skip: coordinators and pending starts fill the machine limit (2)"
         } else {
-            let expected = if case == "machine-limit" {
-                "skip: coordinators and pending starts fill the machine limit (2)"
-            } else {
-                "skip: a coordinator agent runs in this worktree"
-            };
-            assert_eq!(message, expected);
-        }
+            "skip: a coordinator agent runs in this worktree"
+        };
+        assert_eq!(message, expected);
         let after: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
         assert_eq!(after["agent"], state["agent"]);
     }

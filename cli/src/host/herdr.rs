@@ -347,17 +347,27 @@ pub(super) fn coordinator_paths_for_session(session: String) -> Result<Vec<PathB
     })
 }
 
-pub(crate) fn herdr_can_recover_coordinator(path: &Path) -> bool {
-    let target = Target::caller();
-    target.agent_list().is_ok_and(|agents| {
-        let mut here = agents
-            .iter()
-            .filter(|agent| Path::new(machine::text(&agent["cwd"])) == path);
-        here.next().is_some_and(|agent| {
-            here.next().is_none()
-                && startup::coordinator::recoverable_agent(&target, agent).unwrap_or(false)
-        })
+fn cwd_matches(target: &Target, cwd: &Value, expected: &Path) -> bool {
+    cwd.as_str().map(Path::new).is_some_and(|path| {
+        path == expected
+            || (matches!(target, Target::Session(_))
+                && path.canonicalize().is_ok_and(|path| path == expected))
     })
+}
+
+pub(crate) fn herdr_recoverable_launch_ms(path: &Path) -> Option<i64> {
+    let target = Target::caller();
+    let agents = target.agent_list().ok()?;
+    let mut here = agents
+        .iter()
+        .filter(|agent| cwd_matches(&target, &agent["cwd"], path));
+    let agent = here.next()?;
+    if here.next().is_some() {
+        return None;
+    }
+    startup::coordinator::recoverable_launch_ms(&target, agent, path.to_str()?)
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn herdr_live_health_paths() -> Outcome<Vec<PathBuf>> {

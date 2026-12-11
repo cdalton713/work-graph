@@ -9,7 +9,7 @@ mod commands;
 pub(crate) use commands::Commands;
 mod herdr;
 pub(crate) use herdr::{diagnostics as sender_diagnostics, run_sender, sender_health};
-pub(crate) use herdr::{herdr_can_recover_coordinator, herdr_live_health_paths};
+pub(crate) use herdr::{herdr_live_health_paths, herdr_recoverable_launch_ms};
 
 pub(crate) enum SenderHealth {
     MissingHeartbeat,

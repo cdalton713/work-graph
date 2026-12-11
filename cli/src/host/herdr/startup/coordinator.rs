@@ -14,14 +14,17 @@ pub(super) fn records_dir() -> machine::Result<PathBuf> {
     Ok(machine::home()?.join(".local/state/work-graph/herdr-start"))
 }
 
-pub(in crate::host::herdr) fn recoverable_agent(target: &Target, agent: &Value) -> Result<bool> {
+pub(in crate::host::herdr) fn recoverable_launch_ms(
+    target: &Target,
+    agent: &Value,
+    cwd: &str,
+) -> Result<Option<i64>> {
     if agent["agent"] != "claude" || !agent["name"].is_null() || !inactive(agent) {
-        return Ok(false);
+        return Ok(None);
     }
     let Target::Session(session) = target else {
-        return Ok(false);
+        return Ok(None);
     };
-    let cwd = field(agent, "cwd")?;
     let name = Herdr.agent_name("coordinator", cwd);
     // The startup lock and launch record are keyed by session, machine and name.
     let key = format!(
@@ -36,11 +39,11 @@ pub(in crate::host::herdr) fn recoverable_agent(target: &Target, agent: &Value) 
     let pane = field(agent, "pane_id")?;
     let launch = &record["launch"];
     if launch["recovered"] != false || launch["pane"] != pane {
-        return Ok(false);
+        return Ok(None);
     }
     let workspace = field(agent, "workspace_id")?;
     let Some((tab, pane)) = find_tab(target, workspace, &name)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let binding = Binding {
         session: session.clone(),
@@ -56,9 +59,18 @@ pub(in crate::host::herdr) fn recoverable_agent(target: &Target, agent: &Value) 
         cwd,
         record: &path,
     };
-    Ok(coordinator.launch_group(launch).is_some()
+    if coordinator.launch_group(launch).is_some()
         && coordinator.matches_launch(agent, launch)
-        && coordinator.foreground_group()? == launch["group"].as_u64())
+        && coordinator.foreground_group()? == launch["group"].as_u64()
+    {
+        // Older records only identify the launch second. A reservation in
+        // that second might belong to the original launch.
+        Ok(launch["at_ms"]
+            .as_i64()
+            .or_else(|| launch["at"].as_i64()?.checked_mul(1000)?.checked_add(999)))
+    } else {
+        Ok(None)
+    }
 }
 
 impl<'a> Coordinator<'a> {
@@ -94,7 +106,7 @@ impl<'a> Coordinator<'a> {
             && agent["pane_id"] == self.pane()
             && agent["tab_id"].as_str() == self.binding.tab.as_deref()
             && agent["workspace_id"].as_str() == self.binding.workspace.as_deref()
-            && agent["cwd"] == self.cwd
+            && cwd_matches(self.target, &agent["cwd"], Path::new(self.cwd))
     }
 
     fn launch_group(&self, launch: &Value) -> Option<u64> {
@@ -121,7 +133,8 @@ impl<'a> Coordinator<'a> {
                 .as_array()
                 .is_some_and(|processes| {
                     processes.iter().any(|process| {
-                        process["pid"].as_u64() == Some(*group) && process["cwd"] == self.cwd
+                        process["pid"].as_u64() == Some(*group)
+                            && cwd_matches(self.target, &process["cwd"], Path::new(self.cwd))
                     })
                 })
         }))
@@ -152,9 +165,11 @@ impl<'a> Coordinator<'a> {
             let mut record = self.read_record()?;
             // The replacement inherits the consumed attempt. Another name
             // loss on that process must be reported rather than restarted.
+            let now = Utc::now();
             record["launch"] = json!({
                 "terminal": terminal, "group": group, "pane": self.pane(),
-                "cwd": self.cwd, "at": Utc::now().timestamp(), "recovered": recovered
+                "cwd": self.cwd, "at": now.timestamp(), "at_ms": now.timestamp_millis(),
+                "recovered": recovered
             });
             machine::save_state(self.record, &record).map_err(Error::unavailable)?;
         }

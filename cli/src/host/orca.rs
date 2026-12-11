@@ -10,29 +10,18 @@ use crate::{
     providers::collaboration,
     workflow::cleanup,
 };
-use std::{
-    fmt::Write as _,
-    sync::atomic::{AtomicU8, Ordering},
-};
+use std::fmt::Write as _;
 
-pub(crate) enum Orca<'a> {
+/// Preserve the existing Orca worktree helpers for these call sites.
+/// Other adapters use their own worktree transport through `Host`.
+pub(super) enum Orca {
     Dispatch,
     Workflow,
     Cleanup,
-    SenderStatus {
-        dir: Option<&'a Path>,
-        config: &'a Config,
-        settings: &'a Value,
-        resources: Option<&'a Path>,
-    },
-    SenderInstall {
-        label: &'a str,
-        exit_code: &'a AtomicU8,
-    },
 }
 
-pub(super) const WORKFLOW: Orca<'static> = Orca::Workflow;
-pub(super) const CLEANUP: Orca<'static> = Orca::Cleanup;
+pub(super) const WORKFLOW: Orca = Orca::Workflow;
+pub(super) const CLEANUP: Orca = Orca::Cleanup;
 
 pub(super) const ENTRY: HostEntry = HostEntry {
     name: "orca",
@@ -72,7 +61,7 @@ impl Workspace {
     }
 }
 
-impl Host for Orca<'_> {
+impl Host for Orca {
     fn name(&self) -> &'static str {
         ENTRY.name
     }
@@ -82,7 +71,7 @@ impl Host for Orca<'_> {
             let args = ["worktree", "list", "--limit", "10000"];
             let mut response = match self {
                 Self::Workflow | Self::Cleanup => cleanup::orca(&args)?,
-                _ => worktree::request(&args)?,
+                Self::Dispatch => worktree::request(&args)?,
             };
             let complete = response["truncated"] != true;
             let items = if !complete {
@@ -159,7 +148,7 @@ impl Host for Orca<'_> {
         write(
             match self {
                 Self::Workflow | Self::Cleanup => cleanup::orca(&args),
-                _ => worktree::request(&args),
+                Self::Dispatch => worktree::request(&args),
             }
             .map(|_| ()),
         )
@@ -310,6 +299,7 @@ impl Host for Orca<'_> {
 
     fn reply(&self, ask: &Ask<'_>, body: &str) -> Outcome<MsgRef> {
         match live_loop::send_orca_reply(ask.id, ask.run, body) {
+            // Keep local input preparation errors on the existing fatal error path.
             Err(error) => Outcome::Unavailable(error.into()),
             Ok(result) => write(result.and_then(|out| {
                 if out.status.success() {
@@ -321,61 +311,21 @@ impl Host for Orca<'_> {
         }
     }
 
-    fn sender_status(&self) -> Lines {
-        if let Self::SenderStatus {
-            dir,
-            config,
-            settings,
-            resources,
-        } = self
-        {
-            return services::sender_status(*dir, config, settings, *resources);
-        }
-        let status = || -> machine::Result<Lines> {
-            let config = Config::discover()?;
-            let report = config.report(None)?;
-            let resources = crate::integration::resources::root();
-            Ok(services::sender_status(
-                None,
-                &config,
-                &report["config"],
-                resources.as_deref().ok(),
-            ))
-        };
-        status().unwrap_or_else(|error| vec![("FAIL".into(), format!("agents: {error}"))])
+    fn sender_status(&self, context: &SenderContext<'_>) -> Lines {
+        services::sender_status(
+            context.dir,
+            context.config,
+            context.settings,
+            context.resources,
+        )
     }
 
-    fn install_sender(&self, approve: Option<&str>) -> Result<String, String> {
-        let install = || -> machine::Result<String> {
-            if let Self::SenderInstall { label, exit_code } = self {
-                let status = activity::plugin(
-                    &sender::plugin_folder()?,
-                    label,
-                    false,
-                    approve,
-                    &mut std::io::stdout().lock(),
-                )?;
-                exit_code.store(status, Ordering::Relaxed);
-                return Ok(String::new());
-            }
-
-            let config = crate::linear::Installation::load()?.config;
-            let mut out = Vec::new();
-            let status = activity::plugin(
-                &sender::plugin_folder()?,
-                machine::text(&config.settings()["tick_label"]),
-                false,
-                approve,
-                &mut out,
-            )?;
-            let message = String::from_utf8(out)?;
-            if status == 0 {
-                Ok(message)
-            } else {
-                Err(message.into())
-            }
-        };
-        install().map_err(|error| error.to_string())
+    fn install_sender(&self, approve: Option<&str>, mut out: &mut dyn Write) -> Result<u8, String> {
+        let install = crate::linear::Installation::load()?;
+        let label = machine::text(&install.config.settings()["tick_label"]);
+        let folder = sender::plugin_folder().map_err(|error| error.to_string())?;
+        activity::plugin(&folder, label, false, approve, &mut out)
+            .map_err(|error| error.to_string())
     }
 
     fn deliver_page_reply(&self, effort: &Effort<'_>, reply: &Value) -> Value {

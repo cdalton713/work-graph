@@ -289,30 +289,21 @@ pub(crate) fn plugin_folder() -> Result<PathBuf> {
 }
 pub(super) fn run(args: &Agents) -> Result<u8> {
     crate::host::gate();
+    if args.install {
+        return Ok(
+            for_caller().install_sender(args.approve.as_deref(), &mut std::io::stdout().lock())?
+        );
+    }
     let install = Installation::load()?;
-    if args.install || args.uninstall {
+    if args.uninstall {
         let label = text(&install.config.settings()["tick_label"]);
-        if args.uninstall {
-            return activity::plugin(
-                PathBuf::new().as_path(),
-                label,
-                true,
-                args.approve.as_deref(),
-                &mut std::io::stdout().lock(),
-            );
-        }
-        use std::sync::atomic::{AtomicU8, Ordering};
-        let exit_code = AtomicU8::new(0);
-        let orca = crate::host::Orca::SenderInstall {
+        return activity::plugin(
+            PathBuf::new().as_path(),
             label,
-            exit_code: &exit_code,
-        };
-        let message =
-            crate::host::for_caller_with(&orca).install_sender(args.approve.as_deref())?;
-        if !message.is_empty() {
-            print!("{message}");
-        }
-        return Ok(exit_code.load(Ordering::Relaxed));
+            true,
+            args.approve.as_deref(),
+            &mut std::io::stdout().lock(),
+        );
     }
     let mut beats: HashMap<PathBuf, activity::Heartbeat> = HashMap::new();
     let mut unsupported = HashSet::new();

@@ -163,6 +163,7 @@ fn apply_worker_settings(ctx: &Context, row: &Value) {
         eprintln!("warning: worker_settings: {error}; the worker starts without them");
     }
 }
+// Keep these checks in sync with StartRequest::new, which validates printed commands.
 pub(crate) fn start_args(row: &Value, spec: &Path, title: &str) -> Result<Vec<String>, String> {
     let location = if let Some(id) = row["worktree"].as_str() {
         format!("id:{id}")

@@ -153,13 +153,13 @@ pub(super) fn inspect(dir: Option<&Path>, config: &crate::state::Config) -> Resu
         ),
         Err(e) => line("warn", format!("installation: {e}")),
     });
-    let orca = crate::host::Orca::SenderStatus {
+    let context = crate::host::SenderContext {
         dir,
         config,
         settings,
         resources: resources.as_deref().ok(),
     };
-    lines.extend(crate::host::for_caller_with(&orca).sender_status());
+    lines.extend(crate::host::for_caller().sender_status(&context));
     Ok(lines)
 }
 

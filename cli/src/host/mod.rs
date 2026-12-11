@@ -11,7 +11,8 @@ use std::{
     env,
     error::Error,
     ffi::OsString,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -63,7 +64,9 @@ pub struct WorkspaceRequest<'a> {
 }
 
 pub struct Workspace {
+    /// Worktree details from the host. Coordinator creation returns the path separately.
     pub details: Value,
+    /// Canonical local path of a newly created coordinator worktree.
     pub local_path: Option<PathBuf>,
 }
 
@@ -148,6 +151,13 @@ pub struct EffortRef<'a> {
     pub agent: Option<&'a str>,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
+}
+
+pub struct SenderContext<'a> {
+    pub dir: Option<&'a Path>,
+    pub config: &'a Config,
+    pub settings: &'a Value,
+    pub resources: Option<&'a Path>,
 }
 
 pub trait Host {
@@ -251,10 +261,10 @@ pub trait Host {
     ) -> Result<String, String> {
         not_used_error(self)
     }
-    fn sender_status(&self) -> Lines {
+    fn sender_status(&self, _context: &SenderContext<'_>) -> Lines {
         Vec::new()
     }
-    fn install_sender(&self, _approve: Option<&str>) -> Result<String, String> {
+    fn install_sender(&self, _approve: Option<&str>, _out: &mut dyn Write) -> Result<u8, String> {
         not_used_error(self)
     }
     fn resolve_machine(&self, _label: &str) -> Outcome<Value> {
@@ -324,17 +334,6 @@ pub(crate) fn for_cleanup() -> &'static dyn Host {
     let host = for_caller();
     if host.name() == orca::ENTRY.name {
         &orca::CLEANUP
-    } else {
-        host
-    }
-}
-
-pub(crate) use orca::Orca;
-
-pub(crate) fn for_caller_with<'a>(orca: &'a Orca<'_>) -> &'a dyn Host {
-    let host = for_caller();
-    if host.name() == orca::ENTRY.name {
-        orca
     } else {
         host
     }
@@ -411,6 +410,7 @@ pub(crate) fn gate() {
 }
 
 /// A long-lived sender checks again at the start of each subsequent pass.
+/// This release reads the marker only. Sender duties will consume the refreshed snapshot.
 pub(crate) fn refresh_sender_marker() {
     let _ = marker(env::var_os("HOME"));
 }
@@ -498,32 +498,72 @@ case "$1 $2" in
     printf '{"result":{"message":{"id":"fixture"}}}'
     ;;
   'plugin list')
-    printf '{"ok":true,"result":{"plugins":[{"pluginKey":"fixture.wg-agents","status":"active","source":{"contentHash":"fixture"}}]}}'
+    if [ -f "$HOME/registered-plugin.json" ]; then
+        /bin/cat "$HOME/registered-plugin.json"
+    else
+        printf '{"ok":true,"result":{"plugins":[]}}'
+    fi
     ;;
   'plugin inspect')
     printf '{"ok":true,"result":{"contentHash":"fixture"}}'
+    ;;
+  'plugin install')
+    if [ "$4" = '--approve' ] && [ "$5" = 'fixture-approval' ]; then
+        printf '{"ok":true,"result":{"plugins":[{"pluginKey":"fixture.wg-agents","status":"active","source":{"contentHash":"fixture","reference":"%s"}}]}}' "$3" > "$HOME/registered-plugin.json"
+        printf '{"ok":true,"result":{}}'
+    else
+        printf '{"ok":false,"error":{"code":"approval_required","data":{"command":"orca plugin install --approve fixture-approval"}}}'
+    fi
     ;;
   *) exit 1 ;;
 esac
 "#).unwrap();
             fs::set_permissions(&orca, fs::Permissions::from_mode(0o755)).unwrap();
-            let output = Command::new(env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "host::tests::registered_orca_handles_mail_and_sender_operations",
-                ])
-                .env_clear()
-                .env("HOME", root)
-                .env("PATH", root)
-                .env("ORCA_CLI_COMMAND", orca)
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
+            for (scenario, message) in [
+                (
+                    "needs-approval",
+                    "To approve it, run: wg agents --install --approve fixture-approval",
+                ),
+                (
+                    "approved",
+                    "the Orca plugin fixture.wg-agents is installed and current (active)",
+                ),
+            ] {
+                let output = Command::new(env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "host::tests::registered_orca_handles_mail_and_sender_operations",
+                    ])
+                    .env_clear()
+                    .env("HOME", root)
+                    .env("PATH", root)
+                    .env("ORCA_CLI_COMMAND", &orca)
+                    .env(CHILD, scenario)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success(), "{scenario}: {stdout}");
+                assert!(stdout.contains(message), "{scenario}: {stdout}");
+            }
+            return;
+        }
+
+        let approved = env::var(CHILD).unwrap() == "approved";
+        let mut args = vec!["wg", "agents", "--install"];
+        if approved {
+            args.extend(["--approve", "fixture-approval"]);
+        }
+        let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
+        let code = crate::automation::local_command(&args).unwrap();
+        assert_eq!(
+            code,
+            std::process::ExitCode::from(if approved { 0 } else { 3 })
+        );
+        assert_eq!(
+            (MARKER_CHECKS.get(), MARKER_STATS.get(), MARKER_READS.get()),
+            (1, 1, 0)
+        );
+        if !approved {
             return;
         }
 
@@ -536,17 +576,26 @@ esac
             Outcome::Done(_)
         ));
         let host = installed().find(|entry| entry.name == "orca").unwrap().host;
+        let home = PathBuf::from(env::var_os("HOME").unwrap());
+        let dir = home.join("sample-core");
+        fs::create_dir(&dir).unwrap();
+        let stamp = crate::automation::activity::stamp_path(&dir).unwrap();
+        fs::create_dir_all(stamp.parent().unwrap()).unwrap();
+        fs::write(stamp, r#"{"at":"2000-01-01T00:00:00Z"}"#).unwrap();
+        let config = Config::discover().unwrap();
+        let report = config.report(None).unwrap();
+        let lines = host.sender_status(&SenderContext {
+            dir: Some(&dir),
+            config: &config,
+            settings: &report["config"],
+            resources: Some(&home),
+        });
         assert!(
-            host.sender_status()
+            lines
                 .iter()
                 .any(|(_, line)| line.contains("fixture.wg-agents"))
         );
-        assert!(
-            for_caller()
-                .install_sender(None)
-                .unwrap()
-                .contains("installed and current")
-        );
+        assert!(lines.iter().any(|(_, line)| line == "agents: service stopped; last send: 2000-01-01T00:00:00Z"));
     }
 
     #[test]

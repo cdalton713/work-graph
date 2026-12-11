@@ -174,10 +174,15 @@ pub fn effort(
 }
 
 fn trigger(automation: &Value, hourly: bool) -> Option<bool> {
-    if let Some(cron) = automation.get("trigger").filter(|v| !v.is_null()) {
-        return Some(cron == if hourly { "0 * * * *" } else { "*/5 * * * *" });
+    let cron = if hourly { "0 * * * *" } else { "*/5 * * * *" };
+    if let Some(trigger) = automation.get("trigger").filter(|v| !v.is_null()) {
+        return Some(trigger == cron);
     }
-    let rule = automation["rrule"].as_str()?.to_ascii_uppercase();
+    let rule = automation["rrule"].as_str()?.trim();
+    if matches!(rule, "0 * * * *" | "*/5 * * * *") {
+        return Some(rule == cron);
+    }
+    let rule = rule.to_ascii_uppercase();
     if !rule.contains("FREQ=") {
         return None;
     }
@@ -210,6 +215,12 @@ fn schedules(dirs: &BTreeSet<PathBuf>, hourly: bool) -> Result<Lines> {
     } else {
         ("autostart", "autostart", "each 5 minutes")
     };
+    if dirs.is_empty() {
+        return Ok(vec![line(
+            "warn",
+            format!("{name}: no effort under tick_roots is loaded"),
+        )]);
+    }
     let mut lines = vec![];
     for dir in dirs {
         let km = state::load_keymap(dir)?;
@@ -344,3 +355,30 @@ pub(crate) fn collect_ordered(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reads_cron_text_from_rrule() {
+        assert_eq!(trigger(&json!({"rrule": "*/5 * * * *"}), false), Some(true));
+        assert_eq!(trigger(&json!({"rrule": "0 * * * *"}), true), Some(true));
+        assert_eq!(trigger(&json!({"rrule": "0 * * * *"}), false), Some(false));
+        assert_eq!(trigger(&json!({"rrule": "unknown"}), false), None);
+    }
+
+    #[test]
+    fn reports_when_tick_roots_have_no_loaded_efforts() {
+        for (name, hourly) in [("autostart", false), ("health", true)] {
+            assert_eq!(
+                schedules(&BTreeSet::new(), hourly).unwrap(),
+                vec![line(
+                    "warn",
+                    format!("{name}: no effort under tick_roots is loaded")
+                )],
+            );
+        }
+    }
+}

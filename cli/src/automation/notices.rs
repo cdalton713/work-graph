@@ -136,7 +136,7 @@ pub(super) fn hosted_mail(e: &Effort, host: &dyn crate::host::Host) -> Result<Ho
                         quote(key)
                     )
                 }
-                Completion::Stale(reason) => {
+                Completion::Settled(reason) | Completion::Stale(reason) => {
                     result.lines.push((
                         "note".into(),
                         format!("stale {key} {issue} --mail {id}: worker_done {reason}"),

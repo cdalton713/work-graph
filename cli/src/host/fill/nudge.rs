@@ -174,6 +174,35 @@ mod tests {
     }
 
     #[test]
+    fn nudge_finalizes_an_acting_completion_when_its_job_is_settled() {
+        let effort = tempfile::tempdir().unwrap();
+        let mailbox = Mailbox::at(effort.path());
+        let host = ReadyHost::default();
+        save_coordinator_rows(effort.path(), json!("aaaaaaaaaaaa"));
+        let id = "cccccccccccc";
+        mailbox
+            .receive(&Message::new(
+                id.into(),
+                Kind::WorkerDone,
+                "wg-0123456789ab",
+                false,
+                json!({"job":"aaaaaaaaaaaa"}),
+            ))
+            .unwrap();
+        mailbox.mark(id, Effect::Done, EffectState::Acting).unwrap();
+        nudge(
+            &host,
+            effort.path(),
+            Target::Coordinator,
+            &Value::Null,
+            RETRY_SECONDS,
+        )
+        .unwrap();
+        assert!(host.0.borrow().is_empty());
+        assert_eq!(mailbox.handled().unwrap()[id].state, EffectState::Done);
+    }
+
+    #[test]
     fn a_lost_first_prompt_retries_until_the_job_is_read() {
         let effort = tempfile::tempdir().unwrap();
         let worker = effort.path().join("worker");

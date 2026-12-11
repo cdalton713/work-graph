@@ -340,7 +340,7 @@ pub(crate) fn begin(
     if saved.as_ref().is_some_and(|entry| entry.effect != effect) {
         return Err(format!("mail {id} is already bound to another effect"));
     }
-    let done = saved
+    let mut done = saved
         .as_ref()
         .is_some_and(|entry| entry.state == EffectState::Done);
     if effect == Effect::Done && !done {
@@ -356,7 +356,15 @@ pub(crate) fn begin(
             Completion::Pending => {
                 return Err(format!("{key}: mail {id}: job start is still pending"));
             }
-            Completion::Stale(reason) => {
+            Completion::Settled(_)
+                if saved
+                    .as_ref()
+                    .is_some_and(|entry| entry.state == EffectState::Acting) =>
+            {
+                mailbox.mark(id, effect, EffectState::Done)?;
+                done = true;
+            }
+            Completion::Settled(reason) | Completion::Stale(reason) => {
                 if saved
                     .as_ref()
                     .is_none_or(|entry| entry.state != EffectState::Stale)

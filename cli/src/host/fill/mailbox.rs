@@ -100,7 +100,7 @@ impl Message {
         let job = &self.body["job"];
         if job.is_string() && *job == row["mail_job"] {
             if *job == row["mail_settled"] {
-                return Completion::Stale("job already settled");
+                return Completion::Settled("job already settled");
             }
             return Completion::Current;
         }
@@ -116,6 +116,7 @@ impl Message {
 pub(crate) enum Completion {
     Current,
     Pending,
+    Settled(&'static str),
     Stale(&'static str),
 }
 
@@ -286,7 +287,8 @@ impl Mailbox {
         let mut handled = self.handled()?;
         let mut changed = false;
         for message in messages.iter().filter(|m| m.kind == Kind::WorkerDone) {
-            if handled.get(&message.id).is_some_and(|entry| {
+            let entry = handled.get(&message.id);
+            if entry.is_some_and(|entry| {
                 entry.effect != Effect::Done || entry.state != EffectState::Acting
             }) {
                 continue;
@@ -294,16 +296,19 @@ impl Mailbox {
             let row = message
                 .worker_row(km, host)
                 .map_or(&Value::Null, |(_, row)| row);
-            if matches!(message.completion(row), Completion::Stale(_)) {
-                handled.insert(
-                    message.id.clone(),
-                    Handled {
-                        effect: Effect::Done,
-                        state: EffectState::Stale,
-                    },
-                );
-                changed = true;
-            }
+            let state = match message.completion(row) {
+                Completion::Settled(_) if entry.is_some() => EffectState::Done,
+                Completion::Settled(_) | Completion::Stale(_) => EffectState::Stale,
+                _ => continue,
+            };
+            handled.insert(
+                message.id.clone(),
+                Handled {
+                    effect: Effect::Done,
+                    state,
+                },
+            );
+            changed = true;
         }
         if changed {
             save(&self.0.join("handled.json"), &handled)?;

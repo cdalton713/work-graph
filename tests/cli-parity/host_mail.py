@@ -80,6 +80,14 @@ def test_mail(tmp, binary, settings):
         assert text.startswith("work-graph worker protocol")
         assert "orca orchestration" not in text and "--outcome" not in text
 
+    def interrupt_completion_record(message):
+        assert row()["mail_settled"] == message["body"]["job"]
+        path = fixture.core / ".wg/mail/handled.json"
+        state = read(path)
+        assert state[message["id"]] == {"effect": "done", "state": "done"}
+        state[message["id"]]["state"] = "acting"
+        write(path, state)
+
     with patch.object(Handler, "do_POST", lambda h: service.post(h)):
         ignored = fixture.work / ".gitignore"
         ignored.write_text("!/.wg/\n")
@@ -158,7 +166,13 @@ def test_mail(tmp, binary, settings):
         finish, = messages("worker_done")
         run("next", fixture.core, "--no-publish", contains=f"worker_done a EX-1 --mail {finish['id']}")
         run("done", fixture.core, "a", "--mail", finish["id"])
+        interrupt_completion_record(finish)
         run("done", fixture.core, "a", "--mail", finish["id"])
+        assert read(handled)[finish["id"]]["state"] == "done"
+        interrupt_completion_record(finish)
+        output = run("next", fixture.core, "--no-publish", "--all")
+        assert finish["id"] not in output
+        assert read(handled)[finish["id"]]["state"] == "done"
         assert service.status["name"] == "Done"
 
         # Keep the checkout to simulate a late completion from a job whose
@@ -225,6 +239,16 @@ def test_mail(tmp, binary, settings):
         task_job = row()["mail_job"]
         assert task_job != follow_up
         check_spec(task_job)
+        run("mail", "read", worker=True)
+        run("mail", "done", "Review failed.", worker=True)
+        failure, = [message for message in messages("worker_done") if message["body"]["job"] == task_job]
+        failed_done = ("done", fixture.core, "a", "--failed", "Review failed.", "--mail", failure["id"])
+        run(*failed_done)
+        interrupt_completion_record(failure)
+        run(*failed_done)
+        assert row()["state"] == "failed"
+        assert read(handled)[failure["id"]]["state"] == "done"
+        assert sum(f"<!-- wg:msg:{failure['id']} -->" in c["body"] for c in service.comments) == 1
 
     assert not service.errors, service.errors
 

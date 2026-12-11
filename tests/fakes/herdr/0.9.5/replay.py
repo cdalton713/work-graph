@@ -217,7 +217,7 @@ if COMMAND == ["agent", "start"]:
     assert TARGET == (["--machine", "remote"] if SCENARIO == "remote" else ["--session", "wg-fixture"])
     kind = TAIL[2]
     if kind == "codex":
-        assert TAIL[8:-1] == ["-c", f'projects={{{json.dumps(CWD)}={{trust_level="trusted"}}}}']
+        assert TAIL[8:10] == ["-c", f'projects={{{json.dumps(CWD)}={{trust_level="trusted"}}}}']
     elif SCENARIO != "remote":
         config = json.loads((HOME / ".claude.json").read_text())
         assert config["projects"][CWD]["hasTrustDialogAccepted"] is True

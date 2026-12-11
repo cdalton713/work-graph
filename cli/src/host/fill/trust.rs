@@ -50,6 +50,47 @@ pub(in crate::host) fn arguments(
     }
 }
 
+pub(in crate::host) fn codex_git_access(
+    path: &Path,
+    ssh_alias: Option<&str>,
+) -> Result<Option<[String; 2]>, String> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let mut command = if let Some(alias) = ssh_alias {
+        let cwd = path.to_str().ok_or("invalid remote Git path")?;
+        let remote = format!("LC_ALL=C git -C {} {}", machine::quote(cwd), args.join(" "));
+        let mut ssh = Command::new("ssh");
+        ssh.args(["--", alias, &remote]);
+        ssh
+    } else {
+        let mut git = Command::new("git");
+        git.current_dir(path)
+            .env("LC_ALL", "C")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(args);
+        git
+    };
+    let output = machine::capture(&mut command, Duration::from_secs(15))
+        .map_err(|error| format!("cannot find the Git common directory: {error}"))?;
+    if !output.status.success() {
+        let error = machine::process_error(&output);
+        if output.status.code() == Some(128)
+            && error.starts_with("fatal: not a git repository (or any ")
+        {
+            return Ok(None);
+        }
+        return Err(format!("cannot find the Git common directory: {error}"));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|error| format!("invalid Git common directory: {error}"))?;
+    let common = stdout.trim_end_matches('\n');
+    if !Path::new(common).is_absolute() {
+        return Err("Git common directory must be an absolute path".into());
+    }
+    Ok(Some(["--add-dir".into(), common.into()]))
+}
+
 fn trust_claude(config: &Path, path: &Path) -> machine::Result<()> {
     let path = path.to_str().ok_or("invalid Claude trust path")?;
     let lock = machine::state_lock(config)?;

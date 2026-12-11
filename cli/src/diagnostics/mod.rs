@@ -334,6 +334,22 @@ pub(crate) fn collect_ordered(
         services::inspect(dir, &install.config).unwrap_or_else(|e| vec![failure("config", e)]),
     );
     lines.extend(crate::host::sender_diagnostics(&install.config));
+    if crate::host::installed().any(|entry| entry.name == "herdr") {
+        for kind in crate::host::AGENT_KINDS {
+            let args = install.config.agent_args(kind);
+            if kind == "codex" && args.is_empty() {
+                lines.push(line(
+                    "warn",
+                    "herdr codex workers start with the Codex default approval policy; they stop at network and out-of-sandbox prompts. Set agent_args.codex (README Config).",
+                ));
+            } else {
+                lines.push(line(
+                    "ok",
+                    format!("herdr agent_args.{kind}: {}", serde_json::json!(args)),
+                ));
+            }
+        }
+    }
     match machine::plans(roots) {
         Ok(mut dirs) => {
             if let Some(dir) = dir {

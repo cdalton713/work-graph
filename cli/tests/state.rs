@@ -7,6 +7,43 @@ const REFERENCE: &str = concat!(
 );
 
 #[test]
+fn config_validates_agent_args() {
+    let dir = tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    for (contents, error) in [
+        (
+            r#"{"agent_args":{"codex":["--sandbox","workspace-write"],"claude":[]}}"#,
+            None,
+        ),
+        (r#"{"agent_args":[]}"#, Some("agent_args must be an object")),
+        (
+            r#"{"agent_args":{"codex":"--sandbox"}}"#,
+            Some("agent_args.codex must be an array of strings"),
+        ),
+        (
+            r#"{"agent_args":{"claude":[1]}}"#,
+            Some("agent_args.claude must be an array of strings"),
+        ),
+    ] {
+        fs::write(&config, contents).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_wg"))
+            .arg("config")
+            .env("WG_CONFIG", &config)
+            .output()
+            .unwrap();
+        if let Some(error) = error {
+            assert!(!result.status.success(), "{contents}");
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains(error),
+                "{result:?}"
+            );
+        } else {
+            assert!(result.status.success(), "{result:?}");
+        }
+    }
+}
+
+#[test]
 fn config_matches_python_with_isolated_files() {
     const DEFAULT: &str = r#"{"human":"Example User","rules":"~/./rules//file","agents":{"worker":{"model":"base"}},"legacy":"café 😀","workspaces":[{"id":"first","team":"EX"},{"id":"second","teams":["B","C"]}]}"#;
     for (config, effort, argument, code) in [

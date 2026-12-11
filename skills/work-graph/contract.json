@@ -465,6 +465,54 @@
       ]
     },
     {
+      "name": "an integration task before a deploy ops node",
+      "blocker": {
+        "kind": "task",
+        "lane": null,
+        "role": "integration",
+        "phase": "1"
+      },
+      "node": {
+        "kind": "ops",
+        "phase": "1"
+      },
+      "clear": [
+        "Merged",
+        "Done",
+        "Canceled"
+      ],
+      "clear_without_code_done": [
+        "Merged",
+        "Done",
+        "Canceled"
+      ]
+    },
+    {
+      "name": "an integration task before the SYNC task",
+      "blocker": {
+        "kind": "task",
+        "lane": null,
+        "role": "integration",
+        "phase": "1"
+      },
+      "node": {
+        "kind": "task",
+        "lane": "sync",
+        "role": "sync",
+        "phase": "1"
+      },
+      "clear": [
+        "Merged",
+        "Done",
+        "Canceled"
+      ],
+      "clear_without_code_done": [
+        "Merged",
+        "Done",
+        "Canceled"
+      ]
+    },
+    {
       "name": "an ops node before a ship point",
       "blocker": {
         "kind": "ops",

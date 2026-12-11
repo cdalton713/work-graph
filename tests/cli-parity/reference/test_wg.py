@@ -1115,6 +1115,23 @@ Generated from plan.json by `wg load`. Change plan.json, not this comment."""
                 self.assertEqual(out.startswith("b\t"), ready)
                 self.assertEqual(err, "skipped c: status Scoping\n")
 
+    def test_ready_releases_deploy_and_sync_when_their_integration_task_merged(self):
+        # review-and-merge.md 'Ship point': the deploy ops nodes and the SYNC task wait only for the integration merge.
+        self.p["phases"][0].update(target="mp/topic-p1", base="release")
+        self.p["nodes"][0]["role"] = "hotfix"
+        self.p["nodes"] += [node("qa", "ops"), node("merge", role="integration", lane=None), node("deploy", "ops"),
+                            node("sync", role="sync")]
+        self.p["edges"] = [edge("mp", "a"), edge("qa", "mp"), edge("merge", "qa"), edge("deploy", "merge"),
+                           edge("sync", "merge"), edge("sp", "deploy"), edge("sp", "sync")]
+        self.assertEqual(wg.check(self.p), [])
+        self.keymap(rows={})
+        for merge, ready in [("In Review", []), ("Ready to Merge", []), ("Merged", ["deploy", "sync"])]:
+            live = {"a": live_issue("Merged"), "mp": live_issue("Done"), "qa": live_issue("Done"),
+                    "merge": live_issue(merge), "deploy": live_issue(), "sync": live_issue(), "sp": live_issue()}
+            with self.subTest(merge=merge), patch.object(wg, "fetch_nodes", return_value=live):
+                out, _ = self.call(wg.ready, self.d, self.p, False)
+                self.assertEqual(sorted(line.split("\t")[0] for line in out.splitlines()), ready)
+
     def test_status_appends_five_run_columns(self):
         self.keymap(rows={"a": {"state": "review", "pr": "27", "code_done_head": SHA,
                                 "review": "clean", "dispatch": "x"}})

@@ -3446,13 +3446,15 @@ def satisfied(a, b, state, row=None):
     """Is edge `a depends on b` satisfied, given b's Linear status name and b's run row?
 
     A lane node stacks on the node below as soon as that node is code done (wg done passed: In Review with a
-    code-done head). Its review runs at the same time.
+    code-done head). Its review runs at the same time. A node after an integration task (a deploy ops node, the
+    SYNC task) needs only its merge: the integration task reaches Done only at the ship point.
     """
     if state == "Canceled":
         return True
     if a["kind"] == "task" and b["kind"] == "task" and a.get("lane") == b.get("lane") and str(a["phase"]) == str(b["phase"]):
         return state in MERGED or (state in REVIEWING and bool((row or {}).get("code_done_head")))
-    if b["kind"] == "task" and (a["kind"] == "merge-point" or (a["kind"] == "ship-point" and post_merge(b))):
+    if b["kind"] == "task" and (a["kind"] == "merge-point" or (a["kind"] == "ship-point" and post_merge(b))
+                                or b.get("role") == "integration"):
         return state in MERGED
     return state == "Done"
 
@@ -3472,6 +3474,10 @@ CONTRACT_EDGES = (
      {"kind": "ship-point", "phase": "1"}),
     ("a pre-merge task before a ship point", {"kind": "task", "lane": "x", "phase": "1"}, {"kind": "ship-point", "phase": "1"}),
     ("a merge point before an ops node", {"kind": "merge-point", "phase": "1"}, {"kind": "ops", "phase": "1"}),
+    ("an integration task before a deploy ops node", {"kind": "task", "lane": None, "role": "integration", "phase": "1"},
+     {"kind": "ops", "phase": "1"}),
+    ("an integration task before the SYNC task", {"kind": "task", "lane": None, "role": "integration", "phase": "1"},
+     {"kind": "task", "lane": "sync", "role": "sync", "phase": "1"}),
     ("an ops node before a ship point", {"kind": "ops", "phase": "1"}, {"kind": "ship-point", "phase": "1"}),
     ("a ship point before the next phase", {"kind": "ship-point", "phase": "1"}, {"kind": "task", "lane": "x", "phase": "2"}),
     ("a decision before a task", {"kind": "decision", "phase": "1"}, {"kind": "task", "lane": "x", "phase": "1"}),

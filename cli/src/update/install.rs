@@ -81,7 +81,10 @@ pub fn command(args: &[OsString]) -> Option<ExitCode> {
         Ok(message) => {
             println!("{message}");
             match crate::skills::install() {
-                Ok(()) => println!("ok skills: linked the required skills managed by wg"),
+                Ok(lines) => {
+                    let _ = crate::skills::print_status(lines);
+                    println!("ok skills: linked the required skills managed by wg");
+                }
                 Err(error) => eprintln!("warn skills: {error}; run wg skills --install"),
             }
             ExitCode::SUCCESS

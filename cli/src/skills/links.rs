@@ -97,7 +97,8 @@ impl<'a> Links<'a> {
         Ok(locations)
     }
 
-    pub fn reconcile(&mut self, desired: &[(Agent, &Skill)]) -> Result<()> {
+    pub fn reconcile(&mut self, desired: &[(Agent, &Skill)]) -> Result<crate::diagnostics::Lines> {
+        let mut notices = vec![];
         let keep = desired
             .iter()
             .filter(|(_, skill)| skill.target.is_some())
@@ -112,11 +113,14 @@ impl<'a> Links<'a> {
             let locations = self.locations(skill, *agent)?;
             if let Some(user) = locations.user {
                 self.remove(&path)?;
-                println!(
-                    "skip {} ({agent}): user-managed at {}. Keep it if you still use it.",
-                    skill.name,
-                    user.display()
-                );
+                notices.push((
+                    "ok".into(),
+                    format!(
+                        "skip {} ({agent}): user-managed at {}. Keep it if you still use it.",
+                        skill.name,
+                        user.display()
+                    ),
+                ));
                 continue;
             }
             if locations.owned.as_ref() == Some(target) && path.join("SKILL.md").is_file() {
@@ -139,7 +143,8 @@ impl<'a> Links<'a> {
                 return Err(error);
             }
         }
-        self.save()
+        self.save()?;
+        Ok(notices)
     }
 
     pub fn uninstall(&mut self) -> Result<()> {

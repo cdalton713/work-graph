@@ -304,7 +304,7 @@ fn uninstall_keeps_entries_that_no_longer_match_the_ledger() {
 }
 
 #[test]
-fn doctor_checks_only_installed_agents_and_adds_only_a_missing_server() {
+fn doctor_checks_codex_servers_without_running_interactive_setup() {
     let home = Home::new();
     for tool in ["gh", "st", "orca"] {
         home.executable(
@@ -312,34 +312,57 @@ fn doctor_checks_only_installed_agents_and_adds_only_a_missing_server() {
             "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"result\":{}}'\n",
         );
     }
-    home.executable("codex", r#"#!/bin/sh
+    home.executable(
+        "codex",
+        r#"#!/bin/sh
 printf '%s\n' "$*" >> "$HOME/codex-calls"
 case "$*" in
-    "mcp list --json")
-        if [ -f "$HOME/mcp-added" ]; then
-            printf '%s\n' '[{"name":"tracker","transport":{"url":"https://mcp.linear.app/mcp"}}]'
-        else
-            printf '%s\n' '[{"name":"linear","transport":{"url":"https://example.invalid/mcp.linear.app"}}]'
-        fi
-        ;;
-    "mcp add linear --url https://mcp.linear.app/mcp") : > "$HOME/mcp-added" ;;
+    "mcp list --json") IFS= read -r servers < "$HOME/codex-servers"; printf '%s\n' "$servers" ;;
     *) exit 1 ;;
 esac
-"#);
-    let output = home.doctor(&["--fix"]);
-    assert!(output.contains("ok code-review (codex): wg "), "{output}");
-    assert!(output.contains(
-        "warn egm-* (codex): not installed; EGM download is not available in this version"
-    ));
-    assert!(output.contains("ok linear mcp (codex): added; run codex mcp login linear to sign in"));
-    assert!(!output.contains("(claude)"));
-    let calls = home.path("codex-calls");
-    assert_eq!(
-        fs::read_to_string(&calls).unwrap(),
-        "mcp list --json\nmcp add linear --url https://mcp.linear.app/mcp\n"
+"#,
     );
-    let output = home.doctor(&["--fix"]);
-    assert!(output.contains("ok linear mcp (codex): mcp.linear.app"));
-    assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 3);
-    assert!(home.doctor(&[]).contains("warn egm-* (codex):"));
+    home.write(".codex/skills/code-review/SKILL.md", "user skill");
+    for (servers, expected) in [
+        (
+            r#"[{"name":"linear","enabled":true,"transport":{"command":"npx","args":["-y","mcp-remote","https://mcp.linear.app/sse"]}}]"#,
+            "ok linear mcp (codex): mcp.linear.app",
+        ),
+        (
+            r#"[{"name":"tracker","transport":{"command":"bridge --endpoint='https://mcp.linear.app/sse'"}}]"#,
+            "ok linear mcp (codex): mcp.linear.app",
+        ),
+        (
+            r#"[{"name":"tracker","enabled":false,"transport":{"url":"https://mcp.linear.app/mcp"}}]"#,
+            "warn linear mcp (codex): tracker is disabled; set enabled = true",
+        ),
+        (
+            r#"[{"name":"linear","transport":{"url":"https://example.invalid/mcp.linear.app"}}]"#,
+            "warn linear mcp (codex): the name linear is already in use",
+        ),
+        (
+            "[]",
+            "warn linear mcp (codex): not set up; run codex mcp add linear --url https://mcp.linear.app/mcp",
+        ),
+    ] {
+        home.write("codex-servers", &format!("{servers}\n"));
+        let output = home.doctor(&["--fix"]);
+        assert!(output.contains(expected), "{output}");
+        assert!(output.contains("ok code-review (codex): user-managed"));
+        assert!(output.contains(
+            "warn egm-* (codex): not installed; EGM download is not available in this version"
+        ));
+        assert!(!output.contains("(claude)"));
+        assert!(
+            output
+                .lines()
+                .all(|line| line.starts_with("ok ") || line.starts_with("warn "))
+        );
+    }
+    let output = home.doctor(&[]);
+    assert!(output.contains("codex mcp login linear"));
+    assert_eq!(
+        fs::read_to_string(home.path("codex-calls")).unwrap(),
+        "mcp list --json\n".repeat(6)
+    );
 }

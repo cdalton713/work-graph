@@ -8,5 +8,6 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
   --fix       also write the coordinator settings and context limit of each
-              loaded effort, install the skills managed by wg and add any
-              missing Linear MCP server. Sign in after the server is added.
+              loaded effort, install the skills managed by wg and add the
+              Linear MCP server for Claude Code if needed. For Codex,
+              follow the setup steps in the output.

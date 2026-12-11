@@ -187,7 +187,7 @@ fn inventory(
     Ok(skills)
 }
 
-pub(crate) fn install() -> Result<()> {
+pub(crate) fn install() -> Result<Lines> {
     let store = Store::open()?;
     let requirements: Vec<Requirement> = serde_json::from_str(REQUIREMENTS)?;
     let plugins = if store.path.join("egm/current/skills").is_dir()
@@ -205,9 +205,9 @@ pub(crate) fn install() -> Result<()> {
         for agent in Agent::ALL {
             links.adopt_work_graph(agent)?;
         }
-        links.reconcile(&pairs(&skills, &Agent::ALL).collect::<Vec<_>>())?;
+        let notices = links.reconcile(&pairs(&skills, &Agent::ALL).collect::<Vec<_>>())?;
         store.record_bundle(&release)?;
-        Ok(())
+        Ok(notices)
     })
 }
 
@@ -328,7 +328,7 @@ fn external(entry: Option<&Path>, provider: &str, fix: &str) -> (&'static str, S
     }
 }
 
-fn print_status(lines: Lines) -> ExitCode {
+pub(crate) fn print_status(lines: Lines) -> ExitCode {
     let failed = lines.iter().any(|(level, _)| level == "FAIL");
     for (level, line) in lines {
         println!("{level} {line}");
@@ -353,7 +353,7 @@ pub fn command(mut args: impl Iterator<Item = OsString>) -> Option<ExitCode> {
             return Some(ExitCode::SUCCESS);
         }
         (Some("--install"), None, None) => install(),
-        (Some("--uninstall"), None, None) => uninstall(),
+        (Some("--uninstall"), None, None) => uninstall().map(|()| vec![]),
         (Some("--update"), None, None) | (Some("--rollback"), Some(_), None) => {
             println!("EGM updates and rollback are not available in this version.");
             return Some(ExitCode::SUCCESS);
@@ -364,7 +364,7 @@ pub fn command(mut args: impl Iterator<Item = OsString>) -> Option<ExitCode> {
         }
     };
     Some(match outcome {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(lines) => print_status(lines),
         Err(error) => {
             eprintln!("wg skills: {error}");
             ExitCode::FAILURE

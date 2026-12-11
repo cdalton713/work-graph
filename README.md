@@ -105,9 +105,9 @@ notices. `gh-close-review-loop` uses this repository's notice. See each bundled 
 `LICENSE` under [the bundled skills directory](skills/work-graph/bundled).
 
 Put `~/.local/bin` on PATH, then run `wg config`, `wg agents --install` and
-`wg doctor --fix`. Doctor adds the Linear MCP server for each installed agent
-that needs it. Sign in when Claude Code first opens Linear. For Codex, run
-`codex mcp login linear` to sign in.
+`wg doctor --fix`. Doctor adds the Linear MCP server for Claude Code if needed.
+Sign in when Claude Code first opens Linear. For Codex, follow the setup steps
+in the doctor output and complete sign-in in your terminal.
 
 <details>
 <summary>Setup for older releases with manual skill links</summary>

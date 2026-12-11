@@ -3,23 +3,36 @@ use crate::{
     automation::{
         activity,
         arguments::{Autostart, Health},
-        machine, manage, notices, precheck, sender,
+        live_loop, machine, manage, notices, precheck, sender,
     },
     diagnostics::services,
     jobs::{launch, worktree},
     providers::collaboration,
     workflow::cleanup,
 };
-use std::{cell::Cell, fmt::Write as _};
+use std::{
+    fmt::Write as _,
+    sync::atomic::{AtomicU8, Ordering},
+};
 
-pub(super) enum Orca {
+pub(crate) enum Orca<'a> {
     Dispatch,
     Workflow,
     Cleanup,
+    SenderStatus {
+        dir: Option<&'a Path>,
+        config: &'a Config,
+        settings: &'a Value,
+        resources: Option<&'a Path>,
+    },
+    SenderInstall {
+        label: &'a str,
+        exit_code: &'a AtomicU8,
+    },
 }
 
-pub(super) const WORKFLOW: Orca = Orca::Workflow;
-pub(super) const CLEANUP: Orca = Orca::Cleanup;
+pub(super) const WORKFLOW: Orca<'static> = Orca::Workflow;
+pub(super) const CLEANUP: Orca<'static> = Orca::Cleanup;
 
 pub(super) const ENTRY: HostEntry = HostEntry {
     name: "orca",
@@ -59,7 +72,7 @@ impl Workspace {
     }
 }
 
-impl Host for Orca {
+impl Host for Orca<'_> {
     fn name(&self) -> &'static str {
         ENTRY.name
     }
@@ -68,8 +81,8 @@ impl Host for Orca {
         let list = || -> machine::Result<_> {
             let args = ["worktree", "list", "--limit", "10000"];
             let mut response = match self {
-                Self::Dispatch => worktree::request(&args)?,
                 Self::Workflow | Self::Cleanup => cleanup::orca(&args)?,
+                _ => worktree::request(&args)?,
             };
             let complete = response["truncated"] != true;
             let items = if !complete {
@@ -78,8 +91,8 @@ impl Host for Orca {
                 match (response.get_mut("worktrees").map(Value::take), self) {
                     (Some(Value::Array(items)), _) => items,
                     (value, Self::Cleanup) => serde_json::from_value(value.unwrap_or_default())?,
-                    (_, Self::Dispatch) => return Err("expected an array".into()),
-                    _ => return Err("missing worktrees".into()),
+                    (_, Self::Workflow) => return Err("missing worktrees".into()),
+                    _ => return Err("expected an array".into()),
                 }
             };
             Ok(Inventory {
@@ -145,8 +158,8 @@ impl Host for Orca {
         ];
         write(
             match self {
-                Self::Dispatch => worktree::request(&args),
                 Self::Workflow | Self::Cleanup => cleanup::orca(&args),
+                _ => worktree::request(&args),
             }
             .map(|_| ()),
         )
@@ -295,6 +308,76 @@ impl Host for Orca {
         Outcome::Done(notices::asks(effort))
     }
 
+    fn reply(&self, ask: &Ask<'_>, body: &str) -> Outcome<MsgRef> {
+        match live_loop::send_orca_reply(ask.id, ask.run, body) {
+            Err(error) => Outcome::Unavailable(error.into()),
+            Ok(result) => write(result.and_then(|out| {
+                if out.status.success() {
+                    Ok(None)
+                } else {
+                    Err(machine::process_error(&out).into())
+                }
+            })),
+        }
+    }
+
+    fn sender_status(&self) -> Lines {
+        if let Self::SenderStatus {
+            dir,
+            config,
+            settings,
+            resources,
+        } = self
+        {
+            return services::sender_status(*dir, config, settings, *resources);
+        }
+        let status = || -> machine::Result<Lines> {
+            let config = Config::discover()?;
+            let report = config.report(None)?;
+            let resources = crate::integration::resources::root();
+            Ok(services::sender_status(
+                None,
+                &config,
+                &report["config"],
+                resources.as_deref().ok(),
+            ))
+        };
+        status().unwrap_or_else(|error| vec![("FAIL".into(), format!("agents: {error}"))])
+    }
+
+    fn install_sender(&self, approve: Option<&str>) -> Result<String, String> {
+        let install = || -> machine::Result<String> {
+            if let Self::SenderInstall { label, exit_code } = self {
+                let status = activity::plugin(
+                    &sender::plugin_folder()?,
+                    label,
+                    false,
+                    approve,
+                    &mut std::io::stdout().lock(),
+                )?;
+                exit_code.store(status, Ordering::Relaxed);
+                return Ok(String::new());
+            }
+
+            let config = crate::linear::Installation::load()?.config;
+            let mut out = Vec::new();
+            let status = activity::plugin(
+                &sender::plugin_folder()?,
+                machine::text(&config.settings()["tick_label"]),
+                false,
+                approve,
+                &mut out,
+            )?;
+            let message = String::from_utf8(out)?;
+            if status == 0 {
+                Ok(message)
+            } else {
+                Err(message.into())
+            }
+        };
+        install().map_err(|error| error.to_string())
+    }
+
     fn deliver_page_reply(&self, effort: &Effort<'_>, reply: &Value) -> Value {
         sender::deliver(effort, reply)
     }
@@ -352,132 +435,4 @@ fn schedule(
         ),
     }
     .map_err(|error| error.to_string())
-}
-
-// This context belongs to the Orca plugin code. The Host method accepts only approval.
-struct SenderInstall<'a> {
-    dir: &'a Path,
-    label: &'a str,
-    status: Cell<u8>,
-}
-
-impl Host for SenderInstall<'_> {
-    fn name(&self) -> &'static str {
-        ENTRY.name
-    }
-
-    fn install_sender(&self, approve: Option<&str>) -> Result<String, String> {
-        let status = activity::plugin(
-            self.dir,
-            self.label,
-            false,
-            approve,
-            &mut std::io::stdout().lock(),
-        )
-        .map_err(|error| error.to_string())?;
-        self.status.set(status);
-        Ok(String::new())
-    }
-}
-
-pub(crate) fn install_sender(
-    dir: &Path,
-    label: &str,
-    approve: Option<&str>,
-) -> machine::Result<u8> {
-    let orca = SenderInstall {
-        dir,
-        label,
-        status: Cell::new(0),
-    };
-    let selected = for_caller();
-    let host: &dyn Host = if selected.name() == ENTRY.name {
-        &orca
-    } else {
-        selected
-    };
-    let message = host.install_sender(approve)?;
-    if !message.is_empty() {
-        println!("{message}");
-    }
-    Ok(orca.status.get())
-}
-
-struct SenderStatus<'a> {
-    dir: Option<&'a Path>,
-    config: &'a Config,
-    settings: &'a Value,
-    resources: Option<&'a Path>,
-}
-
-impl Host for SenderStatus<'_> {
-    fn name(&self) -> &'static str {
-        ENTRY.name
-    }
-
-    fn sender_status(&self) -> Lines {
-        services::sender_status(self.dir, self.config, self.settings, self.resources)
-    }
-}
-
-pub(crate) fn sender_status(
-    dir: Option<&Path>,
-    config: &Config,
-    settings: &Value,
-    resources: Option<&Path>,
-) -> Lines {
-    let selected = for_caller();
-    let orca = SenderStatus {
-        dir,
-        config,
-        settings,
-        resources,
-    };
-    let host: &dyn Host = if selected.name() == ENTRY.name {
-        &orca
-    } else {
-        selected
-    };
-    host.sender_status()
-}
-
-struct Reply<'a, F> {
-    send: &'a F,
-}
-
-impl<F> Host for Reply<'_, F>
-where
-    F: Fn(&str) -> io::Result<machine::Result<std::process::Output>>,
-{
-    fn name(&self) -> &'static str {
-        ENTRY.name
-    }
-
-    fn reply(&self, _ask: &Ask<'_>, body: &str) -> Outcome<MsgRef> {
-        match (self.send)(body) {
-            Err(error) => Outcome::Unavailable(error.into()),
-            Ok(result) => write(result.and_then(|out| {
-                if out.status.success() {
-                    Ok(None)
-                } else {
-                    Err(machine::process_error(&out).into())
-                }
-            })),
-        }
-    }
-}
-
-pub(crate) fn reply(
-    ask: &Ask<'_>,
-    body: &str,
-    send: impl Fn(&str) -> io::Result<machine::Result<std::process::Output>>,
-) -> Outcome<MsgRef> {
-    let selected = for_caller();
-    let orca = Reply { send: &send };
-    let host: &dyn Host = if selected.name() == ENTRY.name {
-        &orca
-    } else {
-        selected
-    };
-    host.reply(ask, body)
 }

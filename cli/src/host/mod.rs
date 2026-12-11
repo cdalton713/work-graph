@@ -13,6 +13,7 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 pub const AGENT_KINDS: [&str; 2] = ["codex", "claude"];
@@ -328,7 +329,16 @@ pub(crate) fn for_cleanup() -> &'static dyn Host {
     }
 }
 
-pub(crate) use orca::{install_sender, reply, sender_status};
+pub(crate) use orca::Orca;
+
+pub(crate) fn for_caller_with<'a>(orca: &'a Orca<'_>) -> &'a dyn Host {
+    let host = for_caller();
+    if host.name() == orca::ENTRY.name {
+        orca
+    } else {
+        host
+    }
+}
 
 fn shared_agent_kind(kind: &str) -> Option<&'static str> {
     AGENT_KINDS.into_iter().find(|&shared| shared == kind)
@@ -390,17 +400,27 @@ fn marker(home: Option<OsString>) -> Marker {
         })
 }
 
-/// Read the marker at the command boundary. Admission will use this snapshot.
-pub(crate) fn gate() {
-    let _hosts = installed();
+fn command_marker() -> &'static Marker {
+    static MARKER: OnceLock<Marker> = OnceLock::new();
+    MARKER.get_or_init(|| marker(env::var_os("HOME")))
 }
 
-/// Take one snapshot at a command boundary, or at the start of a sender pass.
+/// Nested services use the same marker snapshot as the command.
+pub(crate) fn gate() {
+    let _ = command_marker();
+}
+
+/// A long-lived sender checks again at the start of each subsequent pass.
+pub(crate) fn refresh_sender_marker() {
+    let _ = marker(env::var_os("HOME"));
+}
+
+/// Return the hosts recorded in the command's marker snapshot.
 pub fn installed() -> impl Iterator<Item = &'static HostEntry> {
-    let marker = marker(env::var_os("HOME"));
+    let marker = command_marker();
     HOSTS.iter().filter(move |entry| {
         entry.name == orca::ENTRY.name
-            || match &marker {
+            || match marker {
                 Marker::Missing => false,
                 Marker::Present(value) => value["hosts"].get(entry.name).is_some(),
                 Marker::Unreadable => true,
@@ -415,68 +435,118 @@ mod tests {
 
     #[test]
     fn absent_marker_costs_one_stat_and_no_state_reads_per_command() {
-        const CHILD: &str = "WG_MARKER_COST_TEST";
+        let status = Command::new("python3")
+            .arg("-IB")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/host/marker_fixture.py"))
+            .arg(env::current_exe().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success(), "marker command fixtures failed");
+    }
+
+    #[test]
+    fn marker_fixture_command() {
+        let Some(arguments) = env::var_os("WG_MARKER_FIXTURE_ARGS") else {
+            return;
+        };
+        let arguments: Vec<String> = serde_json::from_str(arguments.to_str().unwrap()).unwrap();
+        let args = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+
+        let code = match args[0] {
+            "dispatch" | "claim" | "cleanup" => {
+                crate::jobs::run_test_command(&args).unwrap().into()
+            }
+            "move" | "load" => crate::workflow::run_test_command(&args).unwrap().into(),
+            "doctor" => crate::integration::command(args.iter().map(OsString::from)).unwrap(),
+            "join" => crate::page::preview(&arguments).unwrap().status.into(),
+            _ => {
+                let argv = std::iter::once("wg")
+                    .chain(args.iter().copied())
+                    .map(OsString::from)
+                    .collect::<Vec<_>>();
+                crate::automation::local_command(&argv).unwrap()
+            }
+        };
+        assert_eq!(code, std::process::ExitCode::SUCCESS, "{args:?}");
+        assert_eq!(
+            (MARKER_CHECKS.get(), MARKER_STATS.get(), MARKER_READS.get()),
+            (1, 1, 0),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn registered_orca_handles_mail_and_sender_operations() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        const CHILD: &str = "WG_ORCA_CAPABILITY_FIXTURE";
         if env::var_os(CHILD).is_none() {
             let home = tempfile::tempdir().unwrap();
-            let out = Command::new(env::current_exe().unwrap())
+            let root = home.path();
+            let plugin = root.join("orca-plugin");
+            fs::create_dir_all(&plugin).unwrap();
+            fs::write(plugin.join("orca-plugin.json"), "{}").unwrap();
+            let skill = root.join("skills/work-graph");
+            fs::create_dir_all(&skill).unwrap();
+            let skills = root.join(".agents/skills");
+            fs::create_dir_all(&skills).unwrap();
+            symlink(skill, skills.join("work-graph")).unwrap();
+            let orca = root.join("orca");
+            fs::write(&orca, r#"#!/bin/sh
+case "$1 $2" in
+  'orchestration reply')
+    [ "$(/bin/cat)" = 'fixture reply' ] || exit 1
+    printf '{"result":{"message":{"id":"fixture"}}}'
+    ;;
+  'plugin list')
+    printf '{"ok":true,"result":{"plugins":[{"pluginKey":"fixture.wg-agents","status":"active","source":{"contentHash":"fixture"}}]}}'
+    ;;
+  'plugin inspect')
+    printf '{"ok":true,"result":{"contentHash":"fixture"}}'
+    ;;
+  *) exit 1 ;;
+esac
+"#).unwrap();
+            fs::set_permissions(&orca, fs::Permissions::from_mode(0o755)).unwrap();
+            let output = Command::new(env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "host::tests::absent_marker_costs_one_stat_and_no_state_reads_per_command",
+                    "host::tests::registered_orca_handles_mail_and_sender_operations",
                 ])
                 .env_clear()
-                .env("HOME", home.path())
-                .env("PATH", home.path())
-                .env("ORCA_CLI_COMMAND", "/usr/bin/false")
+                .env("HOME", root)
+                .env("PATH", root)
+                .env("ORCA_CLI_COMMAND", orca)
                 .env(CHILD, "1")
-                .current_dir(home.path())
                 .output()
                 .unwrap();
             assert!(
-                out.status.success(),
+                output.status.success(),
                 "{}",
-                String::from_utf8_lossy(&out.stdout)
+                String::from_utf8_lossy(&output.stdout)
             );
             return;
         }
 
-        // Use the real command handlers. The private home has no plans or marker
-        // and its PATH keeps the commands from calling the installed host.
-        let counts = || (MARKER_CHECKS.get(), MARKER_STATS.get(), MARKER_READS.get());
-        for arguments in [
-            &["dispatch", "missing-core", "task"][..],
-            &["claim", "missing-core", "task", "dispatch"],
-            &["cleanup", "missing-core"],
-            &["move", "missing-core", "task", "Merged"],
-            &["load", "missing-core"],
-            &["next", "missing-core"],
-            &["watch", "missing-core"],
-            &["wake", "missing-core"],
-            &["tick"],
-            &["autostart", "missing-core"],
-            &["health", "missing-core", "--due"],
-            &["health", "missing-core"],
-            &["agents", "--once"],
-            &["agents", "--uninstall"],
-            &["doctor"],
-        ] {
-            let (checks, stats, reads) = counts();
-            match arguments[0] {
-                "dispatch" | "claim" | "cleanup" => crate::jobs::run_test_command(arguments),
-                "move" | "load" => crate::workflow::run_test_command(arguments),
-                "doctor" => {
-                    let _ =
-                        crate::integration::command(arguments.iter().map(OsString::from)).unwrap();
-                }
-                _ => {
-                    let args = std::iter::once("wg")
-                        .chain(arguments.iter().copied())
-                        .map(OsString::from)
-                        .collect::<Vec<_>>();
-                    let _ = crate::automation::local_command(&args).unwrap();
-                }
-            }
-            assert_eq!(counts(), (checks + 1, stats + 1, reads), "{arguments:?}");
-        }
+        let ask = Ask {
+            id: "fixture",
+            run: None,
+        };
+        assert!(matches!(
+            for_row(&Value::Null).unwrap().reply(&ask, "fixture reply"),
+            Outcome::Done(_)
+        ));
+        let host = installed().find(|entry| entry.name == "orca").unwrap().host;
+        assert!(
+            host.sender_status()
+                .iter()
+                .any(|(_, line)| line.contains("fixture.wg-agents"))
+        );
+        assert!(
+            for_caller()
+                .install_sender(None)
+                .unwrap()
+                .contains("installed and current")
+        );
     }
 
     #[test]

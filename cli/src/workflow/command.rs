@@ -87,9 +87,9 @@ pub fn command() -> ExitCode {
 }
 
 #[cfg(test)]
-pub(crate) fn run_test_command(args: &[&str]) {
+pub(crate) fn run_test_command(args: &[&str]) -> Result<u8, String> {
     let args = Args::parse_from(std::iter::once("wg").chain(args.iter().copied()));
-    let _ = execute(args.verb);
+    execute(args.verb)
 }
 
 fn execute(verb: Verb) -> Result<u8, String> {

@@ -251,7 +251,7 @@ pub(super) fn roots(settings: &Value, override_roots: &[PathBuf]) -> Result<Vec<
         .map(|p| PathBuf::from(text(p)))
         .collect())
 }
-fn plugin_folder() -> Result<PathBuf> {
+pub(crate) fn plugin_folder() -> Result<PathBuf> {
     let home = home()?;
     let exe = env::current_exe()?.canonicalize()?;
     let root = home.join(".local/share/work-graph");
@@ -288,9 +288,9 @@ fn plugin_folder() -> Result<PathBuf> {
     Err("cannot locate the bundled Orca plugin".into())
 }
 pub(super) fn run(args: &Agents) -> Result<u8> {
+    crate::host::gate();
     let install = Installation::load()?;
     if args.install || args.uninstall {
-        crate::host::gate();
         let label = text(&install.config.settings()["tick_label"]);
         if args.uninstall {
             return activity::plugin(
@@ -301,7 +301,18 @@ pub(super) fn run(args: &Agents) -> Result<u8> {
                 &mut std::io::stdout().lock(),
             );
         }
-        return crate::host::install_sender(&plugin_folder()?, label, args.approve.as_deref());
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let exit_code = AtomicU8::new(0);
+        let orca = crate::host::Orca::SenderInstall {
+            label,
+            exit_code: &exit_code,
+        };
+        let message =
+            crate::host::for_caller_with(&orca).install_sender(args.approve.as_deref())?;
+        if !message.is_empty() {
+            print!("{message}");
+        }
+        return Ok(exit_code.load(Ordering::Relaxed));
     }
     let mut beats: HashMap<PathBuf, activity::Heartbeat> = HashMap::new();
     let mut unsupported = HashSet::new();
@@ -309,12 +320,15 @@ pub(super) fn run(args: &Agents) -> Result<u8> {
     let state_path = home()?.join(".local/state/work-graph/agents.json");
     let mut previous_settings = Value::Null;
     let mut failures: HashMap<PathBuf, (Instant, bool)> = HashMap::new();
+    let mut first_pass = true;
     activity::monitor(
         args.once,
         args.wait,
         &env::current_exe()?,
         || {
-            crate::host::gate();
+            if !std::mem::take(&mut first_pass) {
+                crate::host::refresh_sender_marker();
+            }
             let host = for_caller();
             let install = Installation::load()?;
             let settings = install.config.settings();

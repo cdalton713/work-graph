@@ -1,4 +1,6 @@
 //! Check required skills and reconcile the links that wg owns.
+mod extract;
+mod fetch;
 mod links;
 mod store;
 
@@ -18,6 +20,15 @@ use std::{
     time::Duration,
 };
 use store::{Release, Store};
+
+pub(crate) fn valid_egm_tag(tag: &str) -> bool {
+    fetch::valid_tag(tag)
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn has_fetch_fixture() -> bool {
+    fetch::fixture_origin().is_some()
+}
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const HELP: &str = include_str!("../integration/help/skills.txt");
@@ -189,26 +200,95 @@ fn inventory(
 
 pub(crate) fn install() -> Result<Lines> {
     let store = Store::open()?;
+    store.locked(|| {
+        let mut notices = install_bundled(&store)?;
+        if !store.path.join("egm/current").is_dir() && !crate::update::checks_disabled() {
+            match update(&store) {
+                Err(error) if error.is::<fetch::Offline>() => {
+                    notices.push(("warn".into(), format!("egm: {error}")));
+                }
+                result => notices.extend(result?),
+            }
+        }
+        Ok(notices)
+    })
+}
+
+fn install_bundled(store: &Store) -> Result<Lines> {
+    let release = store.release(true)?;
     let requirements: Vec<Requirement> = serde_json::from_str(REQUIREMENTS)?;
+    store.bundle(&release, &requirements)?;
+    let notices = reconcile(store, &release, &requirements)?;
+    store.record_bundle(&release)?;
+    Ok(notices)
+}
+
+fn reconcile(store: &Store, release: &Release, requirements: &[Requirement]) -> Result<Lines> {
+    let mut notices = vec![];
     let plugins = if store.path.join("egm/current/skills").is_dir()
         && Agent::installed().contains(&Agent::Claude)
     {
-        claude_plugins()
+        claude_plugins().unwrap_or_else(|error| {
+            notices.push((
+                "warn".into(),
+                format!("Claude plugins: {error}; run claude plugin list --json"),
+            ));
+            BTreeMap::new()
+        })
     } else {
-        Ok(BTreeMap::new())
+        BTreeMap::new()
     };
+    let skills = inventory(store, release, requirements, &plugins)?;
+    let mut links = Links::read(store)?;
+    for agent in Agent::ALL {
+        links.adopt_work_graph(agent)?;
+    }
+    notices.extend(links.reconcile(&pairs(&skills, &Agent::ALL).collect::<Vec<_>>())?);
+    Ok(notices)
+}
+
+fn with_reconcile(
+    store: &Store,
+    run: impl FnOnce(&dyn Fn() -> Result<Lines>) -> Result<Lines>,
+) -> Result<Lines> {
+    let release = store.release(true)?;
+    let requirements: Vec<Requirement> = serde_json::from_str(REQUIREMENTS)?;
+    run(&|| reconcile(store, &release, &requirements))
+}
+
+fn update(store: &Store) -> Result<Lines> {
+    let config = crate::state::Config::discover()?;
+    with_reconcile(store, |reconcile| {
+        fetch::update(store, config.skill_settings().pin.egm.as_deref(), reconcile)
+    })
+}
+
+pub(crate) fn auto_update() -> Result<bool> {
+    Ok(crate::state::Config::discover()?
+        .skill_settings()
+        .auto_update)
+}
+
+pub(crate) fn background(
+    refresh_bundled: bool,
+    claim: impl FnOnce() -> Result<bool>,
+) -> Result<Lines> {
+    let store = Store::open()?;
     store.locked(|| {
-        let release = store.release(true)?;
-        let skills = inventory(&store, &release, &requirements, &plugins?)?;
-        store.bundle(&release, &requirements)?;
-        let mut links = Links::read(&store)?;
-        for agent in Agent::ALL {
-            links.adopt_work_graph(agent)?;
+        let mut notices = if refresh_bundled {
+            install_bundled(&store)?
+        } else {
+            vec![]
+        };
+        if claim()? {
+            notices.extend(update(&store)?);
         }
-        let notices = links.reconcile(&pairs(&skills, &Agent::ALL).collect::<Vec<_>>())?;
-        store.record_bundle(&release)?;
         Ok(notices)
     })
+}
+
+pub(crate) fn egm_status() -> Result<Option<String>> {
+    Ok(fetch::status(&Store::open()?)?.map(|(_, detail)| detail))
 }
 
 fn uninstall() -> Result<()> {
@@ -269,7 +349,22 @@ fn status_lines(agents: &[Agent]) -> Result<Lines> {
     let skills = inventory(&store, &release, &requirements, &plugins)?;
     let links = Links::read(&store)?;
     let egm = fs::read_link(store.path.join("egm/current")).ok();
+    if !skills
+        .iter()
+        .any(|skill| skill.provider == Provider::Egm && skill.target.is_some())
+    {
+        lines.push((
+            "FAIL".into(),
+            "egm: not installed; run wg skills --install".into(),
+        ));
+    }
+    if let Some((level, detail)) = fetch::status(&store)? {
+        lines.push((level.into(), detail));
+    }
     for (agent, skill) in pairs(&skills, agents) {
+        if skill.provider == Provider::Egm && skill.target.is_none() {
+            continue;
+        }
         let Locations { owned, user } = links.locations(skill, agent)?;
         let (level, detail) = if let Some(path) = user
             .as_deref()
@@ -288,10 +383,6 @@ fn status_lines(agents: &[Agent]) -> Result<Lines> {
             match skill.provider {
                 Provider::Stax => external(user.as_deref(), "stax", "run st skills update"),
                 Provider::Orca => external(user.as_deref(), "Orca", "install or update Orca"),
-                Provider::Egm if skill.target.is_none() => (
-                    "warn",
-                    "not installed; EGM download is not available in this version".into(),
-                ),
                 provider => {
                     let label = if provider == Provider::Egm {
                         egm.as_deref().and_then(Path::file_name).map_or_else(
@@ -354,9 +445,15 @@ pub fn command(mut args: impl Iterator<Item = OsString>) -> Option<ExitCode> {
         }
         (Some("--install"), None, None) => install(),
         (Some("--uninstall"), None, None) => uninstall().map(|()| vec![]),
-        (Some("--update"), None, None) | (Some("--rollback"), Some(_), None) => {
-            println!("EGM updates and rollback are not available in this version.");
-            return Some(ExitCode::SUCCESS);
+        (Some("--update"), None, None) => {
+            Store::open().and_then(|store| store.locked(|| update(&store)))
+        }
+        (Some("--rollback"), Some(source), None) if source == "egm" => {
+            Store::open().and_then(|store| {
+                store.locked(|| {
+                    with_reconcile(&store, |reconcile| fetch::rollback(&store, reconcile))
+                })
+            })
         }
         _ => {
             eprint!("{HELP}");

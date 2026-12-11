@@ -2,7 +2,7 @@ usage: wg skills [--install | --uninstall | --update | --rollback SOURCE]
 
 Show the required skills and their providers for Claude Code and Codex.
 
-  --install          Copy bundled skills and set up the links managed by wg.
+  --install          Copy bundled skills, download missing EGM, and set up links.
   --uninstall        Remove the links managed by wg and the skill store.
-  --update           Update EGM. This option is unavailable in this version.
-  --rollback SOURCE  Roll back EGM. This option is unavailable in this version.
+  --update           Check for a new EGM release now.
+  --rollback SOURCE  Use and pin the previous EGM release. SOURCE must be egm.

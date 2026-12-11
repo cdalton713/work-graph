@@ -18,6 +18,10 @@
   "worker_settings": {},
   "coordinator_settings": {},
   "context_limit": 250000,
+  "skills": {
+    "auto_update": true,
+    "pin": {}
+  },
   "workspaces": [
     {
       "id": "default",

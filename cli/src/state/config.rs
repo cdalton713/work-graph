@@ -9,6 +9,39 @@ use std::{
 pub struct Config {
     pub path: PathBuf,
     values: Value,
+    skills: SkillSettings,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct SkillSettings {
+    pub auto_update: bool,
+    pub pin: SkillPins,
+}
+
+impl Default for SkillSettings {
+    fn default() -> Self {
+        Self {
+            auto_update: true,
+            pin: SkillPins::default(),
+        }
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct SkillPins {
+    #[serde(deserialize_with = "egm_pin")]
+    pub egm: Option<String>,
+}
+
+fn egm_pin<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let tag: String = serde::Deserialize::deserialize(input)?;
+    if crate::skills::valid_egm_tag(&tag) {
+        Ok(Some(tag))
+    } else {
+        Err(serde::de::Error::custom("invalid EGM release tag"))
+    }
 }
 
 fn expand(path: &Path) -> io::Result<PathBuf> {
@@ -148,6 +181,17 @@ fn id_ok(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn parse_skill_settings(skills: &Value) -> io::Result<SkillSettings> {
+    if !skills.is_object() {
+        return Err(invalid("skills must be an object"));
+    }
+    if skills.get("pin").is_some_and(|pin| !pin.is_object()) {
+        return Err(invalid("skills.pin must be an object"));
+    }
+    serde_json::from_value::<SkillSettings>(skills.clone())
+        .map_err(|error| invalid(format!("skills: {error}")))
+}
+
 fn validate(config: &Value) -> io::Result<()> {
     for (field, source) in std::iter::once(("page_url".to_owned(), config)).chain(
         config["workspaces"]
@@ -269,6 +313,10 @@ fn validate(config: &Value) -> io::Result<()> {
 }
 
 impl Config {
+    pub(crate) fn skill_settings(&self) -> &SkillSettings {
+        &self.skills
+    }
+
     pub fn settings(&self) -> &Value {
         &self.values
     }
@@ -299,6 +347,14 @@ impl Config {
         if data.get("agent_replies").is_some_and(|v| !v.is_boolean()) {
             return Err(problem("agent_replies must be true or false"));
         }
+        // Apply native skill defaults without adding implicit fields to the
+        // config report shared with the development oracle.
+        let defaults = config
+            .as_object_mut()
+            .and_then(|values| values.remove("skills"))
+            .ok_or_else(|| problem("missing skill defaults"))?;
+        let skills = parse_skill_settings(data.get("skills").unwrap_or(&defaults))
+            .map_err(|error| problem(&error.to_string()))?;
         overlay(&mut config, &data)?;
         let list = config["workspaces"]
             .as_array_mut()
@@ -322,6 +378,7 @@ impl Config {
         Ok(Self {
             path,
             values: config,
+            skills,
         })
     }
 

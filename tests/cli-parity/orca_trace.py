@@ -59,6 +59,9 @@ SESSION = "orca_session_id:fixture-id-session"
 ORCA_TOOLS = {"orca-override", "orca-path"}
 SHORT_PROBE_CEILING = 33
 LONG_PROBE_CEILING = 125
+# A probe first replays the steps before the probed call. They are setup, not measurement, and they run while the
+# other probes compete for the CPU: about 25 at once, which a slow runner (macos-15-intel) needs over 20 s for.
+PROBE_REPLAY_FACTOR = 3
 RELEASE = "9.8.7"
 RELEASE_FILES = {"wg": b"#!/bin/sh\nexit 0\n", "skills/work-graph/SKILL.md": b"",
                  "orca-plugin/orca-plugin.json": b"{}\n"}
@@ -812,10 +815,19 @@ def run_case(case, binary, tracer, probe=None, *, contract):
             patch.object(Handler, "do_POST", lambda h: service.post(h)),
         ):
             traces = []
+            limit = case.get("limit", 20) * (PROBE_REPLAY_FACTOR if probe else 1)
             for step, args in enumerate(case["commands"]):
                 if probe and step == probe[0]:
                     return fixture.run(args, None, None, probe=probe[1:])
-                traces.append(fixture.run(args, case.get("limit", 20), tracer))
+                try:
+                    traces.append(fixture.run(args, limit, tracer))
+                except subprocess.TimeoutExpired as error:
+                    replay = " (a replayed step before the probed call)" if probe else ""
+                    # TimeoutExpired keeps bytes, even for text=True.
+                    output = {name: (value or b"").decode(errors="replace")[-2000:]
+                              for name, value in (("stdout", error.stdout), ("stderr", error.stderr))}
+                    raise RuntimeError(f"{case['name']} step {step + 1}{replay}: wg {args[0]} did not exit in {limit:g} s; "
+                                       f"stdout: {output['stdout']!r}; stderr: {output['stderr']!r}") from None
         assert not service.errors, service.errors
         calls = Counter(tuple(call["argv"][:2]) for trace in traces for call in trace["orca"])
         assert [trace["exit"] for trace in traces] == case["exit"], [

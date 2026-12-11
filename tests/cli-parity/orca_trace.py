@@ -4,18 +4,26 @@
 Linux also compares process execution and file syscalls made by wg. Inputs
 come from local service fixtures and the cases adapted from jobs.py and
 automation.py. Use a release-enabled build for the managed rollback case.
+
+To re-record, copy this driver and its golden directory into a checkout of
+BASE, build both binaries there, and pass --update. On Linux, add --strace.
+CI supplies BASE binaries to capture the Linux system calls on the runner
+that compares them. The other fields still use the checked-in snapshots.
 """
 
 import argparse
 import base64
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import shutil
+import ssl
 import struct
 import subprocess
 import sys
@@ -34,6 +42,8 @@ IDS = re.compile(r"fixture-id-[a-z0-9-]+|(?i:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9
 ISO = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)")
 SCRATCH = re.compile(r"(?<=/)(?:\.tmp|\.update-)[A-Za-z0-9]{6}(?![A-Za-z0-9])")
 SESSION = "orca_session_id:fixture-id-session"
+ORCA_TOOLS = {"orca-override", "orca-path"}
+PROBE_DELAY = 33
 RELEASE = "9.8.7"
 RELEASE_FILES = {"wg": b"#!/bin/sh\nexit 0\n", "skills/work-graph/SKILL.md": b"",
                  "orca-plugin/orca-plugin.json": b"{}\n"}
@@ -93,12 +103,22 @@ def tool(root, name, *argv):
     args = list(argv)
     op = tuple(args[:2])
     body = args[args.index("--body-file") + 1] if "--body-file" in args else None
-    stdin = sys.stdin.buffer.read() if body == "-" else b""
-    event = {"tool": name, "argv": args, "stdin": stdin.decode()}
+    stdin = sys.stdin.buffer.read() if name in ORCA_TOOLS else b""
+    event = {"tool": name, "argv": args, "stdin": stdin.decode(errors="surrogateescape")}
     if body and body != "-":
         event["body_file"] = Path(body).read_text()
-    with (root / "calls.jsonl").open("a") as log:
+    calls = root / "calls.jsonl"
+    index = os.environ.get("WG_TRACE_PROBE")
+    delay = name in ORCA_TOOLS and index is not None and sum(
+        json.loads(line)["tool"] in ORCA_TOOLS for line in calls.read_text().splitlines()
+    ) == int(index)
+    with calls.open("a") as log:
         print(json.dumps(event), file=log)
+    if delay:
+        write(root / "probe-start", [os.getpid(), time.monotonic()])
+        (root / "probe-start").rename(root / "probe")
+        time.sleep(PROBE_DELAY)
+        (root / "probe-finished").touch()
     if name == "git":
         os.execv("/usr/bin/git", ["git", *args])
     if name == "gh":
@@ -115,7 +135,7 @@ def tool(root, name, *argv):
             return 1
     if name == "st":
         return 0
-    assert name == "orca", (name, args)
+    assert name in ORCA_TOOLS, (name, args)
 
     mode = case["name"]
     if args == ["--version"]:
@@ -165,7 +185,7 @@ def tool(root, name, *argv):
     elif op == ("orchestration", "send"):
         result = {"message": {"id": "fixture-id-sent"}, "dispatchId": "fixture-id-dispatch"}
     elif op == ("agent", "list"):
-        if mode == "wake-timeout":
+        if mode == "wake-timeout" and not delay:
             time.sleep(34)
             raise AssertionError("wg did not stop the timed Orca call")
         result = {"agents": [
@@ -335,14 +355,47 @@ class Service:
         h.reply({"data": data})
 
 
-def timeout_class(args, argv):
-    if argv[:2] == ["orchestration", "send"] and args[0] == "agents":
+def timeout_class(elapsed, finished):
+    if finished:
+        return "unbounded"
+    if 2.3 <= elapsed <= 3.6:
         return "3s"
-    if argv[:2] == ["orchestration", "reply"] or (
-        args[0] in {"agents", "next", "wake", "health", "autostart", "doctor"}
-    ):
+    if 29.2 <= elapsed <= 30.6:
         return "30s"
-    return "unbounded"
+    return f"{elapsed:.1f}s"
+
+
+def measure_timeout(root, command, env, cwd):
+    """Observe when the selected Orca process exits or survives the probe."""
+    with subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          start_new_session=True) as wg:
+        deadline = time.monotonic() + 50
+        marker = root / "probe"
+        try:
+            while time.monotonic() < deadline:
+                if marker.exists():
+                    pid, started = read(marker)
+                    break
+                assert wg.poll() is None, "wg exited before the selected Orca call"
+                time.sleep(.02)
+            else:
+                raise AssertionError("the selected Orca call did not start")
+            while time.monotonic() < deadline:
+                if (root / "probe-finished").exists():
+                    return timeout_class(0, finished=True)
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return timeout_class(time.monotonic() - started, finished=False)
+                time.sleep(.02)
+            raise AssertionError("the selected Orca call outlived the probe")
+        finally:
+            try:
+                wg.wait(timeout=max(.1, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                os.killpg(wg.pid, signal.SIGKILL)
+                wg.wait()
 
 
 def snapshot(directory, skip=()):
@@ -364,6 +417,13 @@ def snapshot(directory, skip=()):
     return result
 
 
+def stage_binary(binary, destination):
+    try:
+        os.link(binary, destination)
+    except OSError:
+        shutil.copy2(binary, destination)
+
+
 def managed_launcher(home, binary, env):
     version = subprocess.check_output([binary, "--version"], env=env, text=True).split()
     assert version[:2] == ["wg", RELEASE], (
@@ -374,7 +434,7 @@ def managed_launcher(home, binary, env):
     root = home / ".local/share/work-graph"
     active, previous = (Path("versions") / f"{value}-{target}" for value in (RELEASE, "9.8.6"))
     (root / active).mkdir(parents=True)
-    shutil.copy2(binary, root / active / "wg")
+    stage_binary(binary, root / active / "wg")
     for file, content in RELEASE_FILES.items():
         path = root / previous / file
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -395,7 +455,8 @@ def managed_launcher(home, binary, env):
 
 
 class Fixture:
-    def __init__(self, root, binary, name, settings):
+    def __init__(self, root, binary, case, settings):
+        name = case["name"]
         self.root = root
         self.name = name
         self.core, self.home, self.work, self.tools, self.check, self.temp = (
@@ -410,14 +471,18 @@ class Fixture:
                         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
                         GIT_AUTHOR_DATE="2000-01-01T00:00:00Z",
                         GIT_COMMITTER_DATE="2000-01-01T00:00:00Z",
-                        ORCA_CLI_COMMAND=str(self.tools / "orca"), ORCA_AGENT_SESSION_ID=SESSION,
+                        ORCA_AGENT_SESSION_ID=SESSION,
                         WG_DEFAULT_LINK_TOKEN="fixture-token", WG_LINK="off")
+        if not case.get("orca_path"):
+            self.env["ORCA_CLI_COMMAND"] = str(root / "override" / "orca")
         write(config, {"human": "Human", "github_user": "fixture",
                        "worker_settings": {"codex": {"features": {"worker": True}}},
                        "workspaces": [{"id": "default", "team": "EX", "page_url": "https://page.invalid"}],
                        "agent_replies": True})
-        for executable in ["orca", "gh", "git", "st"]:
-            path = self.tools / executable
+        wrappers = {self.tools / executable: executable for executable in ("gh", "git", "st")}
+        wrappers.update({self.tools / "orca": "orca-path", root / "override" / "orca": "orca-override"})
+        for path, executable in wrappers.items():
+            path.parent.mkdir(exist_ok=True)
             path.write_text(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(HERE)!r})\n"
                             "from orca_trace import tool\n"
                             f"raise SystemExit(tool({str(root)!r}, {executable!r}, *sys.argv[1:]))\n")
@@ -431,7 +496,7 @@ class Fixture:
                 path = install / resource
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.touch()
-            shutil.copy2(binary, install / "wg")
+            stage_binary(binary, install / "wg")
             self.launcher = self.tools / "wg"
             self.launcher.symlink_to(install / "wg")
         self.git("init", "-q", "-b", "main")
@@ -500,13 +565,15 @@ class Fixture:
             files.update(snapshot(self.managed, skip=("versions",)))
         return files
 
-    def run(self, args, limit, tracer):
+    def run(self, args, limit, tracer, probe=None):
         log = self.root / "calls.jsonl"
         log.write_text("")
         prefix = self.root / "syscalls"
         before = self.files()
         argv = [str(self.launcher), *(arg.replace("{plan}", str(self.core))
                  .replace("{work}", str(self.work)).replace("{tmp}", str(self.root)) for arg in args)]
+        if probe is not None:
+            return measure_timeout(self.root, argv, self.env | {"WG_TRACE_PROBE": str(probe)}, self.work)
         command = ([tracer, "-ff", "-s", "131072", "-yy", "-e", "trace=%file,%process",
                     "-o", str(prefix)] if tracer else []) + argv
         proc = subprocess.run(command, env=self.env, cwd=self.work, stdin=subprocess.DEVNULL,
@@ -515,11 +582,11 @@ class Fixture:
         processes = [{"tool": event["tool"], "argv": self.normalize(event["argv"])} for event in calls]
         orca = []
         for event in calls:
-            if event["tool"] != "orca":
+            if event["tool"] not in ORCA_TOOLS:
                 continue
             call = {"argv": self.normalize(event["argv"]),
-                    "stdin_sha256": digest(self.normalize(event["stdin"]).encode()),
-                    "timeout_class": timeout_class(args, event["argv"])}
+                    "stdin_sha256": digest(self.normalize(event["stdin"]).encode(errors="surrogateescape")),
+                    "lookup": event["tool"]}
             if "body_file" in event:
                 call["body_file_sha256"] = digest(self.normalize(event["body_file"]).encode())
             orca.append(call)
@@ -541,77 +608,130 @@ class Fixture:
             if keymap.exists():
                 rows[str(directory)] = read(keymap).get("run", {})
         stdout = self.normalize(proc.stdout)
-        stdout = stdout.replace("warn tick: not installed (wg tick --install)",
-                                "warn tick: not configured on this runner").replace(
-            "warn tick: wg tick --install uses launchd (macOS); schedule wg tick another way",
-            "warn tick: not configured on this runner")
+        tick_warning = ("warn tick: not installed (wg tick --install)" if sys.platform == "darwin"
+                        else "warn tick: wg tick --install uses launchd (macOS); schedule wg tick another way")
+        stdout = stdout.replace(tick_warning, "warn tick: not configured on this runner")
         trace = {"command": args, "exit": proc.returncode, "orca": orca, "processes": processes,
                  "stdout": stdout, "stderr": self.normalize(proc.stderr),
                  "files": self.normalize(dict(sorted(files.items()))), "run": self.normalize(rows)}
         if tracer:
-            trace["strace"] = syscall_trace(prefix, self.normalize)
+            trace["strace"] = syscall_trace(prefix, self.normalize, self.env["SSL_CERT_FILE"])
         return trace
 
 
-# Ignore interpreter/loader files that depend on the runner image. Keep all fixture
-# paths, relative paths, and other absolute paths, including full-path Orca programs.
-RUNTIME = (
-    "/usr/lib/", "/usr/local/lib/python", "/lib/", "/lib64/", "/usr/share/", "/etc/ld.so",
-    "/etc/localtime", "/etc/ssl/", "/usr/local/share/ca-certificates/", "/proc/self/maps",
-)
+# Dynamic loader and TLS discovery paths vary with the Linux image.
+LOADER_DIRS = ("/usr/lib/", "/lib/", "/lib64/")
+SYSTEM_PROBES = {
+    "/etc/gnutls/config", "/etc/ld.so.cache", "/etc/ld.so.preload", "/etc/localtime",
+    "/proc/self/maps", "/proc/sys/crypto/fips_enabled", "/etc/pki/tls/certs",
+    "/etc/security/certificates", "/etc/ssl/cert.pem", "/etc/ssl/certs",
+    "/etc/ssl/openssl.cnf", "/usr/local/share/ca-certificates", "/usr/local/share/certs",
+    "/var/ssl", "/usr/local/ssl", "/usr/local/openssl", "/usr/local/etc/openssl", "/usr/lib/ssl",
+    "/usr/local/share",
+}
 PATH_ARG = re.compile(r'"(?:[^"\\]|\\.)*"|(?<!AT_FDCWD)</[^<>]+>')
 CALL = re.compile(r"^(\w+)\((.*)\)\s+=\s+(.+)$")
+FORKS = {"clone", "clone3", "fork", "vfork"}
 
 
-def syscall_trace(prefix, normalize):
+def syscall_trace(prefix, normalize, certificate):
+    records = {}
+    parents = {}
+    for path in prefix.parent.glob(prefix.name + ".*"):
+        pid = int(path.suffix[1:])
+        records[pid] = [match.groups() for line in path.read_text().splitlines()
+                        if (match := CALL.match(line))]
+        for call, args, result in records[pid]:
+            if call in FORKS and result.isdecimal():
+                parents[int(result)] = (pid, "CLONE_THREAD" in args)
+        path.unlink()
+    root = prefix.parent
+    main = min(records)
+    # Named scratch files passed by argv remain visible. Capture buffers may be
+    # anonymous O_TMPFILE files or named files that tempfile unlinks immediately.
+    temp = str(root / "temp")
+    passed_files = {part[1:-1] for calls in records.values() for call, args, _ in calls
+                    if call in {"execve", "execveat"} for part in PATH_ARG.findall(args)
+                    if part[1:-1].startswith(temp + "/")}
+    owner = {}
     groups = []
-    for path in sorted(prefix.parent.glob(prefix.name + ".*"), key=lambda p: int(p.suffix[1:])):
+    thread_events = []
+    for pid, calls in sorted(records.items()):
+        parent, thread = parents.get(pid, (main, False))
+        # The first exec in the root process is wg itself. A fork below it
+        # retains wg's file access only up to its first exec.
+        external = owner.get(parent) if pid != main else None
         events = []
-        fixture_tool = False
-        for line in path.read_text().splitlines():
-            match = CALL.match(line)
-            if not match:
+        for call, args, result in calls:
+            if call in FORKS or call in {"exit", "exit_group", "wait4", "waitid"}:
                 continue
-            call, args, result = match.groups()
-            if call in {"clone", "clone3", "fork", "vfork", "exit", "exit_group", "wait4", "waitid"}:
-                continue  # Thread and PID assignment vary. Executions are recorded by execve.
             paths = [part[1:-1] for part in PATH_ARG.findall(args) if part[1:-1]]
             outcome = result.split()[1] if result.startswith("-1 ") else "ok"
             if call.startswith("execve"):
-                events.append(f"{call} {json.dumps(normalize(paths), ensure_ascii=False)} {outcome}")
-                fixture_tool = fixture_tool or (paths and paths[0] in {
-                    str(prefix.parent / "bin" / tool) for tool in ("git", "gh", "st", "orca")
-                })
+                # Git may exec its own implementation tools, which vary with
+                # Git releases. Keep wg's exec and the fixture's entry to Git.
+                if external != "/usr/bin/git":
+                    events.append(f"{call} {json.dumps(normalize(paths), ensure_ascii=False)} {outcome}")
+                if pid != main and outcome == "ok" and paths:
+                    external = paths[0]
                 continue
-            # Fixture wrappers load Python and read their scenario and log files.
-            # Their child exec calls still count, including any absolute paths.
-            if fixture_tool:
+            if external:
                 continue
-            paths = [p for p in paths if not p.startswith(RUNTIME)
+            if call == "fstat" or "AT_EMPTY_PATH" in args and '""' in args:
+                # Descriptor-only metadata calls do not access another path.
+                continue
+            paths = [p for p in paths if p != certificate and p not in SYSTEM_PROBES
+                     and not p.startswith(LOADER_DIRS)
+                     and not p.startswith(("/etc/ssl/certs/", "/usr/share/ca-certificates/"))
                      and not re.fullmatch(r"/proc/\d+/maps", p)]
             if not paths:
                 continue
+            if paths == [temp] and "O_TMPFILE" in args:
+                continue
+            if all(p not in passed_files and p.startswith(temp + "/") and
+                   re.fullmatch(r"\.tmp[A-Za-z0-9]{6}|#\d+(?: \(deleted\))?", Path(p).name)
+                   for p in paths):
+                continue
             if (call in {"stat", "lstat", "newfstatat", "statx"}
-                    and paths == [str(prefix.parent / "home/.local/state/work-graph/hosts.json")]):
+                    and paths == [str(root / "home/.local/state/work-graph/hosts.json")]):
                 continue
             # Open flags distinguish reads, probes and writes of the same path.
             flags = re.findall(r"\bO_[A-Z0-9_]+\b", args)
             suffix = " ".join([*flags, outcome])
             events.append(f"{call} {json.dumps(normalize(paths), ensure_ascii=False)} {suffix}")
-        if events:
+        owner[pid] = external
+        if thread and not external:
+            thread_events.extend(events)
+        elif events:
             groups.append(events)
-        path.unlink()
+    if thread_events:
+        groups.append(sorted(thread_events))
     return groups
 
 
-def run_case(case, binary, tracer):
+def run_case(case, binary, tracer, probe=None):
+    connect = Handler.do_CONNECT
+
+    def connect_fixture(handler):
+        try:
+            connect(handler)
+        except (ssl.SSLEOFError, BrokenPipeError, ConnectionResetError):
+            # A cancelled request can close the disposable proxy before TLS.
+            pass
+
     with tempfile.TemporaryDirectory() as tmp, fixture_service() as (settings, _):
-        fixture = Fixture(Path(tmp).resolve(), binary, case["name"], settings)
+        fixture = Fixture(Path(tmp).resolve(), binary, case, settings)
         service = Service(fixture)
-        with patch.object(Handler, "do_GET", lambda h: service.get(h)), patch.object(
-            Handler, "do_POST", lambda h: service.post(h)
+        with (
+            patch.object(Handler, "do_CONNECT", connect_fixture),
+            patch.object(Handler, "do_GET", lambda h: service.get(h)),
+            patch.object(Handler, "do_POST", lambda h: service.post(h)),
         ):
-            traces = [fixture.run(args, case.get("limit", 20), tracer) for args in case["commands"]]
+            traces = []
+            for step, args in enumerate(case["commands"]):
+                if probe and step == probe[0]:
+                    return fixture.run(args, 50, None, probe=probe[1])
+                traces.append(fixture.run(args, case.get("limit", 20), tracer))
         assert not service.errors, service.errors
         calls = Counter(tuple(call["argv"][:2]) for trace in traces for call in trace["orca"])
         assert [trace["exit"] for trace in traces] == case["exit"], [
@@ -625,13 +745,115 @@ def run_case(case, binary, tracer):
         return traces
 
 
+def probe_timeouts(runs):
+    def observe(task):
+        name, binary, step, index, call = task
+        command = [sys.executable, __file__, "--binary", str(binary), "--probe", name, str(step), str(index)]
+        result = subprocess.run(command, text=True, capture_output=True, timeout=110)
+        if result.returncode:
+            raise RuntimeError(f"{name} step {step + 1}, Orca call {index + 1}: {result.stderr}")
+        call["timeout_class"] = result.stdout.strip()
+
+    tasks = [(name, binary, step, index, call)
+             for name, binary, traces in runs
+             for step, trace in enumerate(traces) for index, call in enumerate(trace["orca"])]
+    print(f"Measuring time limits for {len(tasks)} Orca calls", flush=True)
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        list(executor.map(observe, tasks))
+
+
+def difference(expected, actual, name):
+    if expected == actual:
+        return []
+    before, after = (json.dumps(value, indent=2, ensure_ascii=False).splitlines(True)
+                     for value in (expected, actual))
+    return list(difflib.unified_diff(before, after, fromfile=name, tofile="actual"))
+
+
+def comparison_self_test():
+    """Run a small producer whose independent changes must fail comparison."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        program = root / "producer"
+        program.write_text(f"#!{sys.executable}\n" + """
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+change = os.environ.get("TRACE_CHANGE")
+orca = "orca" if change == "lookup" else os.environ["ORCA_CLI_COMMAND"]
+argv = ["agent", "installed"] if change == "argv" else ["--version"]
+try:
+    subprocess.run([orca, *argv], input=b"changed" if change == "stdin" else b"",
+                   stdout=subprocess.DEVNULL, check=True, timeout=1 if change == "timeout" else 3)
+except subprocess.TimeoutExpired:
+    pass
+if change == "process":
+    subprocess.run(["st", "--version"], check=True)
+print("updated" if change == "output" else "ok")
+if change == "stderr":
+    print("updated", file=sys.stderr)
+(Path(sys.argv[2]) / "result").write_text("changed" if change == "file" else "saved")
+""")
+        program.chmod(0o755)
+        settings = {"SSL_CERT_FILE": str(root / "unused-cert")}
+        fixture = Fixture(root, program, {"name": "self-test"}, settings)
+        args = ["self-test", "{plan}"]
+
+        def trace(change, probe=None):
+            (fixture.core / "result").unlink(missing_ok=True)
+            fixture.env["TRACE_CHANGE"] = change
+            return fixture.run(args, 12, None, probe=probe)
+
+        expected = trace("")
+        assert not difference(expected, trace(""), "unchanged")
+        for change in ("argv", "stdin", "lookup", "output", "stderr", "file", "process"):
+            assert difference(expected, trace(change), change), change
+        original = trace("", probe=0)
+        assert original == "3s", original
+        (root / "probe").unlink()
+        changed = trace("timeout", probe=0)
+        assert difference({"timeout_class": original}, {"timeout_class": changed}, "timeout"), changed
+
+
+def syscall_self_test():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        prefix = root / "trace"
+        normalize = Normalize({str(root): "<TMP>"})
+        marker = root / "home/.local/state/work-graph/hosts.json"
+        wg = 'execve("/bin/wg", ["wg"], 0x0) = 0\n'
+        start = "clone3({flags=CLONE_VFORK|CLONE_VM}, 88) = 20\n"
+        stat = f'statx(AT_FDCWD, "{marker}", AT_STATX_SYNC_AS_STAT, STATX_ALL, 0x0) = -1 ENOENT\n'
+        read_marker = f'openat(AT_FDCWD, "{marker}", O_RDONLY) = -1 ENOENT\n'
+        wrapper = 'execve("/test/orca", ["orca"], 0x0) = 0\n'
+        git = 'execve("/usr/bin/git", ["git"], 0x0) = 0\n'
+
+        def trace(extra):
+            prefix.with_suffix(".10").write_text(wg + start + stat + extra)
+            prefix.with_suffix(".20").write_text(wrapper + "clone(child_stack=NULL, flags=SIGCHLD) = 30\n")
+            prefix.with_suffix(".30").write_text(git + 'openat(AT_FDCWD, ".git/index", O_RDONLY) = 3\n')
+            return syscall_trace(prefix, normalize, str(root / "cert"))
+
+        expected = [['execve ["/bin/wg", "wg"] ok'],
+                    ['execve ["/test/orca", "orca"] ok'], ['execve ["/usr/bin/git", "git"] ok']]
+        assert trace("") == expected
+        assert difference(expected, trace(read_marker), "host marker read")
+        assert difference(expected, trace('execve("/Applications/Orca/bin/orca", ["orca"], 0x0) = 0\n'),
+                          "absolute program")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=shutil.which("wg"))
     parser.add_argument("--managed-binary", type=Path, help="also check rollback with a release build")
+    parser.add_argument("--reference-binary", type=Path, help="also compare a BASE build on this runner")
+    parser.add_argument("--managed-reference-binary", type=Path)
     parser.add_argument("--strace", action="store_true")
     parser.add_argument("--update", action="store_true", help="record the pinned PR 1 baseline")
     parser.add_argument("--case", action="append", help="run only the named case (repeatable)")
+    parser.add_argument("--probe", nargs=3, metavar=("CASE", "STEP", "CALL"), help=argparse.SUPPRESS)
     options = parser.parse_args()
     if not options.binary:
         parser.error("provide --binary or install wg on PATH")
@@ -643,19 +865,32 @@ def main():
     if options.strace and tracer is None:
         parser.error("--strace requires strace")
     cases = {case["name"]: case for case in read(GOLDEN / "cases.json")}
+    if options.probe:
+        name, step, call = options.probe
+        print(run_case(cases[name], Path(options.binary).resolve(strict=True), None, (int(step), int(call))))
+        return 0
     if options.case and set(options.case) - cases.keys():
         parser.error("unknown case: " + ", ".join(sorted(set(options.case) - cases.keys())))
-    passed = True
+    if options.reference_binary and not (
+        tracer and (not options.managed_binary or options.managed_reference_binary)
+    ):
+        parser.error("the reference comparison requires --strace and a matching managed build")
+    comparison_self_test()
+    if tracer:
+        syscall_self_test()
+    runs = []
     for name in options.case or cases:
-        binary = options.binary
-        if cases[name].get("managed"):
-            if not options.managed_binary:
-                if options.case:
-                    parser.error(f"{name} requires --managed-binary")
-                continue
-            binary = options.managed_binary
+        binary = options.managed_binary if cases[name].get("managed") else options.binary
+        if binary is None:
+            if options.case:
+                parser.error(f"{name} requires --managed-binary")
+            continue
+        binary = Path(binary).resolve(strict=True)
+        runs.append((name, binary, run_case(cases[name], binary, tracer)))
+    probe_timeouts(runs)
+    passed = True
+    for name, _, actual in runs:
         target = GOLDEN / f"{name}.json"
-        actual = run_case(cases[name], Path(binary).resolve(strict=True), tracer)
         expected = read(target) if target.exists() else []
         if options.update:
             if not tracer:
@@ -667,10 +902,16 @@ def main():
         if not tracer:
             for step in expected:
                 step.pop("strace", None)
-        if expected != actual:
-            before, after = (json.dumps(value, indent=2, ensure_ascii=False).splitlines(True)
-                             for value in (expected, actual))
-            sys.stderr.writelines(difflib.unified_diff(before, after, fromfile=name, tofile="actual"))
+        reference = options.managed_reference_binary if cases[name].get("managed") else options.reference_binary
+        if reference:
+            baseline = run_case(cases[name], reference.resolve(strict=True), tracer)
+            if len(expected) != len(baseline):
+                raise AssertionError(f"{name}: BASE and the checked-in record have different command counts")
+            for step, recorded in zip(expected, baseline):
+                step["strace"] = recorded["strace"]
+        diff = difference(expected, actual, name)
+        if diff:
+            sys.stderr.writelines(diff)
             passed = False
         else:
             print(f"ok {name}", flush=True)

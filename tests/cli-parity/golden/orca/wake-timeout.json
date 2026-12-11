@@ -13,12 +13,13 @@
           "--json"
         ],
         "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
         "timeout_class": "30s"
       }
     ],
     "processes": [
       {
-        "tool": "orca",
+        "tool": "orca-override",
         "argv": [
           "agent",
           "list",
@@ -40,11 +41,7 @@
     "strace": [
       [
         "execve [\"<TMP>/bin/wg\", \"<TMP>/bin/wg\", \"wake\", \"<TMP>/sample-core\"] ok",
-        "newfstatat [\"/etc/gnutls/config\"] ok",
-        "openat [\"/etc/gnutls/config\"] O_RDONLY O_CLOEXEC ok",
-        "openat [\"/proc/sys/crypto/fips_enabled\"] O_RDONLY ENOENT",
         "openat [\"<HOME>/config.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<HOME>/config.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -72,7 +69,6 @@
         "openat [\"<TMP>/sample-core/.gitignore\"] O_RDONLY O_CLOEXEC ENOENT",
         "openat [\"<TMP>/sample-core/.gitignore\"] O_WRONLY O_CREAT O_APPEND O_CLOEXEC ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -84,7 +80,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/plan.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/plan.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -96,7 +91,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -108,20 +102,13 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "readlinkat [\"/tmp\"] EINVAL",
         "readlinkat [\"<TMP>\"] EINVAL",
         "readlinkat [\"<TMP>/sample-core\"] EINVAL",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH1>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH1>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH2>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH2>\"] ok",
         "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok"
       ],
       [
-        "execve [\"<TMP>/bin/orca\", \"<TMP>/bin/orca\", \"agent\", \"list\", \"--json\"] ok"
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"agent\", \"list\", \"--json\"] ok"
       ]
     ]
   }

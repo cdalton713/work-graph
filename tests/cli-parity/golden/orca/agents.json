@@ -17,6 +17,7 @@
           "--json"
         ],
         "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
         "timeout_class": "30s"
       },
       {
@@ -28,6 +29,7 @@
           "--json"
         ],
         "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
         "timeout_class": "30s"
       },
       {
@@ -40,6 +42,7 @@
           "--json"
         ],
         "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
         "timeout_class": "30s"
       },
       {
@@ -54,6 +57,7 @@
           "--json"
         ],
         "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
         "timeout_class": "30s"
       },
       {
@@ -65,6 +69,7 @@
           "--json"
         ],
         "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
         "timeout_class": "30s"
       },
       {
@@ -82,13 +87,14 @@
           "--json"
         ],
         "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "timeout_class": "3s",
-        "body_file_sha256": "9bdba6b4804d235827b6622f78a0c461fbb3d98abc721023857863b740f95a04"
+        "lookup": "orca-override",
+        "body_file_sha256": "9bdba6b4804d235827b6622f78a0c461fbb3d98abc721023857863b740f95a04",
+        "timeout_class": "3s"
       }
     ],
     "processes": [
       {
-        "tool": "orca",
+        "tool": "orca-override",
         "argv": [
           "agent",
           "list",
@@ -98,7 +104,7 @@
         ]
       },
       {
-        "tool": "orca",
+        "tool": "orca-override",
         "argv": [
           "agent",
           "list",
@@ -108,7 +114,7 @@
         ]
       },
       {
-        "tool": "orca",
+        "tool": "orca-override",
         "argv": [
           "terminal",
           "list",
@@ -119,7 +125,7 @@
         ]
       },
       {
-        "tool": "orca",
+        "tool": "orca-override",
         "argv": [
           "terminal",
           "read",
@@ -132,7 +138,7 @@
         ]
       },
       {
-        "tool": "orca",
+        "tool": "orca-override",
         "argv": [
           "agent",
           "list",
@@ -142,7 +148,7 @@
         ]
       },
       {
-        "tool": "orca",
+        "tool": "orca-override",
         "argv": [
           "orchestration",
           "send",
@@ -161,8 +167,8 @@
     "stdout": "Example: coordinator codex done <TIME>: \nExample: coordinator codex done <TIME>: \nExample: coordinator codex done <TIME>: \n",
     "stderr": "wg: added .wg/ to <TMP>/sample-core/.gitignore\n",
     "files": {
-      "<HOME>/.local/state/work-graph/agent-sends/<PLAN_HASH2>.json": "{\n  \"at\": \"<TIME>\"\n}\n",
       "<HOME>/.local/state/work-graph/agent-sends/<PLAN_HASH3>.json": "{\n  \"at\": \"<TIME>\"\n}\n",
+      "<HOME>/.local/state/work-graph/agent-sends/<PLAN_HASH2>.json": "{\n  \"at\": \"<TIME>\"\n}\n",
       "<HOME>/.local/state/work-graph/agent-sends/<PLAN_HASH1>.json": "{\n  \"at\": \"<TIME>\"\n}\n",
       "<HOME>/.local/state/work-graph/agents.lock": "",
       "<TMP>/sample-core/.gitignore": ".wg/\n"
@@ -184,11 +190,7 @@
     "strace": [
       [
         "execve [\"<TMP>/bin/wg\", \"<TMP>/bin/wg\", \"agents\", \"--once\", \"--root\", \"<TMP>\"] ok",
-        "newfstatat [\"/etc/gnutls/config\"] ok",
-        "openat [\"/etc/gnutls/config\"] O_RDONLY O_CLOEXEC ok",
-        "openat [\"/proc/sys/crypto/fips_enabled\"] O_RDONLY ENOENT",
         "openat [\"<HOME>/config.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<HOME>/config.json\"] ok",
         "readlinkat [\"/proc/self/exe\", \"<TMP>/install/wg\"] ok",
         "statx [\"<TMP>/install/wg\"] ok",
         "mkdirat [\"<HOME>/.local/state/work-graph\"] ENOENT",
@@ -199,17 +201,8 @@
         "openat [\"<HOME>/.local/state/work-graph/agents.lock\"] O_RDWR O_CREAT O_CLOEXEC ok",
         "statx [\"<TMP>/install/wg\"] ok",
         "openat [\"<HOME>/config.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<HOME>/config.json\"] ok",
         "openat [\"<HOME>/.local/state/work-graph/agents.json\"] O_RDONLY O_CLOEXEC ENOENT",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH2>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH2>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH3>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH3>\"] ok",
         "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/temp/<SCRATCH2>\"] ok",
-        "statx [\"<TMP>/temp/<SCRATCH3>\"] ok",
         "openat [\"<TMP>\"] O_RDONLY O_NONBLOCK O_CLOEXEC O_DIRECTORY ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
@@ -317,7 +310,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -329,7 +321,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/plan.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/plan.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -341,7 +332,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -353,7 +343,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "readlinkat [\"/tmp\"] EINVAL",
         "readlinkat [\"<TMP>\"] EINVAL",
         "readlinkat [\"<TMP>/sample-core\"] EINVAL",
@@ -377,35 +366,12 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "readlinkat [\"/tmp\"] EINVAL",
         "readlinkat [\"<TMP>\"] EINVAL",
         "readlinkat [\"<TMP>/sample-core\"] EINVAL",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH4>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH4>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH5>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH5>\"] ok",
         "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/temp/<SCRATCH4>\"] ok",
-        "statx [\"<TMP>/temp/<SCRATCH5>\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<CERT>\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "statx [\"<CERT>\"] ok",
-        "statx [\"/etc/pki/tls/certs\"] ENOENT",
-        "statx [\"/etc/security/certificates\"] ENOENT",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH6>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH6>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH7>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH7>\"] ok",
+        "openat [\"/usr/share/zoneinfo/UTC\"] O_RDONLY O_CLOEXEC ok",
         "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/temp/<SCRATCH6>\"] ok",
-        "statx [\"<TMP>/temp/<SCRATCH7>\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -417,40 +383,15 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "readlinkat [\"/tmp\"] EINVAL",
         "readlinkat [\"<TMP>\"] EINVAL",
         "readlinkat [\"<TMP>/sample-core\"] EINVAL",
         "readlinkat [\"/tmp\"] EINVAL",
         "readlinkat [\"<TMP>\"] EINVAL",
         "readlinkat [\"<TMP>/sample-core\"] EINVAL",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH8>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH8>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH9>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH9>\"] ok",
         "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/temp/<SCRATCH8>\"] ok",
-        "statx [\"<TMP>/temp/<SCRATCH9>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH10>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH10>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH11>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH11>\"] ok",
         "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/temp/<SCRATCH10>\"] ok",
-        "statx [\"<TMP>/temp/<SCRATCH11>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH12>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH12>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH13>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH13>\"] ok",
         "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/temp/<SCRATCH12>\"] ok",
-        "statx [\"<TMP>/temp/<SCRATCH13>\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -462,7 +403,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "readlinkat [\"/tmp\"] EINVAL",
         "readlinkat [\"<TMP>\"] EINVAL",
         "readlinkat [\"<TMP>/sample-core\"] EINVAL",
@@ -470,22 +410,14 @@
         "readlinkat [\"<TMP>\"] EINVAL",
         "readlinkat [\"<TMP>/sample-core\"] EINVAL",
         "openat [\"<TMP>/temp/<SCRATCH1>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH14>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH14>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH15>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH15>\"] ok",
         "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/temp/<SCRATCH14>\"] ok",
-        "statx [\"<TMP>/temp/<SCRATCH15>\"] ok",
         "unlinkat [\"<TMP>/temp/<SCRATCH1>\"] ok",
         "readlinkat [\"/tmp\"] EINVAL",
         "readlinkat [\"<TMP>\"] EINVAL",
         "readlinkat [\"<TMP>/sample-core\"] EINVAL",
         "mkdirat [\"<HOME>/.local/state/work-graph/agent-sends\"] ok",
-        "openat [\"<HOME>/.local/state/work-graph/agent-sends/<SCRATCH16>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "renameat [\"<HOME>/.local/state/work-graph/agent-sends/<SCRATCH16>\", \"<HOME>/.local/state/work-graph/agent-sends/<PLAN_HASH1>.json\"] ok",
+        "openat [\"<HOME>/.local/state/work-graph/agent-sends/<SCRATCH2>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
+        "renameat [\"<HOME>/.local/state/work-graph/agent-sends/<SCRATCH2>\", \"<HOME>/.local/state/work-graph/agent-sends/<PLAN_HASH1>.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -497,7 +429,6 @@
         "statx [\"<TMP>/three-core\"] ok",
         "statx [\"<TMP>/three-core\"] ok",
         "openat [\"<TMP>/three-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/three-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -509,7 +440,6 @@
         "statx [\"<TMP>/three-core\"] ok",
         "statx [\"<TMP>/three-core\"] ok",
         "openat [\"<TMP>/three-core/.wg/plan.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/three-core/.wg/plan.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -521,7 +451,6 @@
         "statx [\"<TMP>/three-core\"] ok",
         "statx [\"<TMP>/three-core\"] ok",
         "openat [\"<TMP>/three-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/three-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -533,7 +462,6 @@
         "statx [\"<TMP>/three-core\"] ok",
         "statx [\"<TMP>/three-core\"] ok",
         "openat [\"<TMP>/three-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/three-core/.wg/keymap.json\"] ok",
         "readlinkat [\"/tmp\"] EINVAL",
         "readlinkat [\"<TMP>\"] EINVAL",
         "readlinkat [\"<TMP>/three-core\"] EINVAL",
@@ -557,30 +485,17 @@
         "statx [\"<TMP>/three-core\"] ok",
         "statx [\"<TMP>/three-core\"] ok",
         "openat [\"<TMP>/three-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/three-core/.wg/keymap.json\"] ok",
         "readlinkat [\"/tmp\"] EINVAL",
         "readlinkat [\"<TMP>\"] EINVAL",
         "readlinkat [\"<TMP>/three-core\"] EINVAL",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH17>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH17>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH18>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH18>\"] ok",
         "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/temp/<SCRATCH17>\"] ok",
-        "statx [\"<TMP>/temp/<SCRATCH18>\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<CERT>\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
         "readlinkat [\"/tmp\"] EINVAL",
         "readlinkat [\"<TMP>\"] EINVAL",
         "readlinkat [\"<TMP>/three-core\"] EINVAL",
         "mkdirat [\"<HOME>/.local/state/work-graph/agent-sends\"] EEXIST",
         "statx [\"<HOME>/.local/state/work-graph/agent-sends\"] ok",
-        "openat [\"<HOME>/.local/state/work-graph/agent-sends/<SCRATCH19>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "renameat [\"<HOME>/.local/state/work-graph/agent-sends/<SCRATCH19>\", \"<HOME>/.local/state/work-graph/agent-sends/<PLAN_HASH3>.json\"] ok",
+        "openat [\"<HOME>/.local/state/work-graph/agent-sends/<SCRATCH3>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
+        "renameat [\"<HOME>/.local/state/work-graph/agent-sends/<SCRATCH3>\", \"<HOME>/.local/state/work-graph/agent-sends/<PLAN_HASH3>.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -592,7 +507,6 @@
         "statx [\"<TMP>/two-core\"] ok",
         "statx [\"<TMP>/two-core\"] ok",
         "openat [\"<TMP>/two-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/two-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -604,7 +518,6 @@
         "statx [\"<TMP>/two-core\"] ok",
         "statx [\"<TMP>/two-core\"] ok",
         "openat [\"<TMP>/two-core/.wg/plan.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/two-core/.wg/plan.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -616,7 +529,6 @@
         "statx [\"<TMP>/two-core\"] ok",
         "statx [\"<TMP>/two-core\"] ok",
         "openat [\"<TMP>/two-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/two-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -628,7 +540,6 @@
         "statx [\"<TMP>/two-core\"] ok",
         "statx [\"<TMP>/two-core\"] ok",
         "openat [\"<TMP>/two-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/two-core/.wg/keymap.json\"] ok",
         "readlinkat [\"/tmp\"] EINVAL",
         "readlinkat [\"<TMP>\"] EINVAL",
         "readlinkat [\"<TMP>/two-core\"] EINVAL",
@@ -652,51 +563,38 @@
         "statx [\"<TMP>/two-core\"] ok",
         "statx [\"<TMP>/two-core\"] ok",
         "openat [\"<TMP>/two-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/two-core/.wg/keymap.json\"] ok",
         "readlinkat [\"/tmp\"] EINVAL",
         "readlinkat [\"<TMP>\"] EINVAL",
         "readlinkat [\"<TMP>/two-core\"] EINVAL",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH20>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH20>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH21>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH21>\"] ok",
         "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/temp/<SCRATCH20>\"] ok",
-        "statx [\"<TMP>/temp/<SCRATCH21>\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<CERT>\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
         "readlinkat [\"/tmp\"] EINVAL",
         "readlinkat [\"<TMP>\"] EINVAL",
         "readlinkat [\"<TMP>/two-core\"] EINVAL",
         "mkdirat [\"<HOME>/.local/state/work-graph/agent-sends\"] EEXIST",
         "statx [\"<HOME>/.local/state/work-graph/agent-sends\"] ok",
-        "openat [\"<HOME>/.local/state/work-graph/agent-sends/<SCRATCH22>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "renameat [\"<HOME>/.local/state/work-graph/agent-sends/<SCRATCH22>\", \"<HOME>/.local/state/work-graph/agent-sends/<PLAN_HASH2>.json\"] ok"
+        "openat [\"<HOME>/.local/state/work-graph/agent-sends/<SCRATCH4>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
+        "renameat [\"<HOME>/.local/state/work-graph/agent-sends/<SCRATCH4>\", \"<HOME>/.local/state/work-graph/agent-sends/<PLAN_HASH2>.json\"] ok"
       ],
       [
-        "execve [\"<TMP>/bin/orca\", \"<TMP>/bin/orca\", \"agent\", \"list\", \"--environment\", \"local\", \"--json\"] ok"
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"agent\", \"list\", \"--environment\", \"local\", \"--json\"] ok"
       ],
       [
         "execve [\"/usr/bin/uname\", \"/usr/bin/uname\", \"-n\"] ok"
       ],
       [
-        "execve [\"<TMP>/bin/orca\", \"<TMP>/bin/orca\", \"agent\", \"list\", \"--environment\", \"local\", \"--json\"] ok"
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"agent\", \"list\", \"--environment\", \"local\", \"--json\"] ok"
       ],
       [
-        "execve [\"<TMP>/bin/orca\", \"<TMP>/bin/orca\", \"terminal\", \"list\", \"--include-visual-layouts\", \"--environment\", \"local\", \"--json\"] ok"
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"terminal\", \"list\", \"--include-visual-layouts\", \"--environment\", \"local\", \"--json\"] ok"
       ],
       [
-        "execve [\"<TMP>/bin/orca\", \"<TMP>/bin/orca\", \"terminal\", \"read\", \"--terminal\", \"<ID1>\", \"--screen\", \"--environment\", \"local\", \"--json\"] ok"
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"terminal\", \"read\", \"--terminal\", \"<ID1>\", \"--screen\", \"--environment\", \"local\", \"--json\"] ok"
       ],
       [
-        "execve [\"<TMP>/bin/orca\", \"<TMP>/bin/orca\", \"agent\", \"list\", \"--environment\", \"local\", \"--json\"] ok"
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"agent\", \"list\", \"--environment\", \"local\", \"--json\"] ok"
       ],
       [
-        "execve [\"<TMP>/bin/orca\", \"<TMP>/bin/orca\", \"orchestration\", \"send\", \"--to\", \"orca_session_id:<ID2>\", \"--subject\", \"Reply from the project page\", \"--body-file\", \"<TMP>/temp/<SCRATCH1>\", \"--environment\", \"local\", \"--json\"] ok"
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"orchestration\", \"send\", \"--to\", \"orca_session_id:<ID2>\", \"--subject\", \"Reply from the project page\", \"--body-file\", \"<TMP>/temp/<SCRATCH1>\", \"--environment\", \"local\", \"--json\"] ok"
       ],
       [
         "execve [\"/usr/bin/uname\", \"/usr/bin/uname\", \"-n\"] ok"

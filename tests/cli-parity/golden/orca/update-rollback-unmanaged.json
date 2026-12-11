@@ -18,10 +18,7 @@
     },
     "strace": [
       [
-        "execve [\"<TMP>/bin/wg\", \"<TMP>/bin/wg\", \"update\", \"rollback\"] ok",
-        "newfstatat [\"/etc/gnutls/config\"] ok",
-        "openat [\"/etc/gnutls/config\"] O_RDONLY O_CLOEXEC ok",
-        "openat [\"/proc/sys/crypto/fips_enabled\"] O_RDONLY ENOENT"
+        "execve [\"<TMP>/bin/wg\", \"<TMP>/bin/wg\", \"update\", \"rollback\"] ok"
       ]
     ]
   }

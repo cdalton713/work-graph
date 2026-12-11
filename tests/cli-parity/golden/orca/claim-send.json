@@ -24,13 +24,14 @@
           "--json"
         ],
         "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "timeout_class": "unbounded",
-        "body_file_sha256": "efe8cc5dc4cb4dbc0fb2893776cfdffe052500bcaa83ecc3a81613c26929304b"
+        "lookup": "orca-override",
+        "body_file_sha256": "efe8cc5dc4cb4dbc0fb2893776cfdffe052500bcaa83ecc3a81613c26929304b",
+        "timeout_class": "unbounded"
       }
     ],
     "processes": [
       {
-        "tool": "orca",
+        "tool": "orca-override",
         "argv": [
           "orchestration",
           "send",
@@ -75,11 +76,7 @@
     "strace": [
       [
         "execve [\"<TMP>/bin/wg\", \"<TMP>/bin/wg\", \"claim\", \"<TMP>/sample-core\", \"a\", \"review\", \"--send\", \"--work-file\", \"<TMP>/work-file\"] ok",
-        "newfstatat [\"/etc/gnutls/config\"] ok",
-        "openat [\"/etc/gnutls/config\"] O_RDONLY O_CLOEXEC ok",
-        "openat [\"/proc/sys/crypto/fips_enabled\"] O_RDONLY ENOENT",
         "openat [\"<HOME>/config.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<HOME>/config.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -107,7 +104,6 @@
         "openat [\"<TMP>/sample-core/.gitignore\"] O_RDONLY O_CLOEXEC ENOENT",
         "openat [\"<TMP>/sample-core/.gitignore\"] O_WRONLY O_CREAT O_APPEND O_CLOEXEC ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -119,7 +115,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/plan.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/plan.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -131,9 +126,7 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "openat [\"<TMP>/work-file\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/work-file\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -158,8 +151,7 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
+        "openat [\"/usr/share/zoneinfo/UTC\"] O_RDONLY O_CLOEXEC ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -182,7 +174,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -212,8 +203,6 @@
         "statx [\"<TMP>/sample-core/.wg/journal.jsonl\"] ENOENT",
         "statx [\"<TMP>/sample-core/.wg/journal.jsonl\"] ENOENT",
         "openat [\"<TMP>/sample-core/.wg/journal.jsonl\"] O_WRONLY O_CREAT O_APPEND O_CLOEXEC ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -236,7 +225,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -262,7 +250,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "readlinkat [\"/tmp\"] EINVAL",
         "readlinkat [\"<TMP>\"] EINVAL",
         "readlinkat [\"<TMP>/sample-core\"] EINVAL",
@@ -292,10 +279,7 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "openat [\"<HOME>/config.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<HOME>/config.json\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -333,7 +317,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -386,7 +369,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -427,8 +409,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -451,7 +431,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -503,10 +482,7 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "openat [\"<HOME>/config.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<HOME>/config.json\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -532,11 +508,10 @@
         "statx [\"<TMP>/.wg\"] ENOENT",
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
-        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok"
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok"
       ],
       [
-        "execve [\"<TMP>/bin/orca\", \"<TMP>/bin/orca\", \"orchestration\", \"send\", \"--to\", \"dispatch:<ID1>\", \"--subject\", \"review: #1\", \"--body-file\", \"<TMP>/sample-core/.wg/specs/a-review.md\", \"--json\"] ok"
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"orchestration\", \"send\", \"--to\", \"dispatch:<ID1>\", \"--subject\", \"review: #1\", \"--body-file\", \"<TMP>/sample-core/.wg/specs/a-review.md\", \"--json\"] ok"
       ]
     ]
   }

@@ -11,6 +11,7 @@
           "--version"
         ],
         "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
         "timeout_class": "30s"
       },
       {
@@ -20,6 +21,7 @@
           "--json"
         ],
         "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
         "timeout_class": "30s"
       }
     ],
@@ -38,13 +40,13 @@
         ]
       },
       {
-        "tool": "orca",
+        "tool": "orca-override",
         "argv": [
           "--version"
         ]
       },
       {
-        "tool": "orca",
+        "tool": "orca-override",
         "argv": [
           "plugin",
           "list",
@@ -52,7 +54,7 @@
         ]
       }
     ],
-    "stdout": "ok key default: accepted (LINEAR_DEFAULT_API_KEY); no budget headers\nok EX workflow and agent labels\nok gh auth: gh auth status\nok st: st --version\nok orca: <TMP>/bin/orca --version\nok page: https://page.invalid, contract <CONTRACT>\nok link token for https://page.invalid: accepted\nwarn tick: not configured on this runner\nok installation: skill and plugin at <TMP>/install\nwarn agents: the Orca plugin is not installed (wg agents --install); the page does not show the agents\nwarn agents: service stopped; last send: none\nok agent replies: on; this Orca terminal can run the watcher\nok autostart: off for each loaded effort\nok health: off for each loaded effort\nwarn settings <TMP>/sample-core: .claude/settings.local.json lacks the configured values; wg doctor <TMP>/sample-core --fix\nok plan: wg check is clean\nok keymap: 3 node(s) agree with Linear\nok worktrees: each path in the run rows exists\nwarn link: WG_LINK is off\n",
+    "stdout": "ok key default: accepted (LINEAR_DEFAULT_API_KEY); no budget headers\nok EX workflow and agent labels\nok gh auth: gh auth status\nok st: st --version\nok orca: <TMP>/override/orca --version\nok page: https://page.invalid, contract <CONTRACT>\nok link token for https://page.invalid: accepted\nwarn tick: not configured on this runner\nok installation: skill and plugin at <TMP>/install\nwarn agents: the Orca plugin is not installed (wg agents --install); the page does not show the agents\nwarn agents: service stopped; last send: none\nok agent replies: on; this Orca terminal can run the watcher\nok autostart: off for each loaded effort\nok health: off for each loaded effort\nwarn settings <TMP>/sample-core: .claude/settings.local.json lacks the configured values; wg doctor <TMP>/sample-core --fix\nok plan: wg check is clean\nok keymap: 3 node(s) agree with Linear\nok worktrees: each path in the run rows exists\nwarn link: WG_LINK is off\n",
     "stderr": "wg: added .wg/ to <TMP>/sample-core/.gitignore\n",
     "files": {
       "<TMP>/sample-core/.gitignore": ".wg/\n"
@@ -77,11 +79,7 @@
     "strace": [
       [
         "execve [\"<TMP>/bin/wg\", \"<TMP>/bin/wg\", \"doctor\", \"<TMP>/sample-core\"] ok",
-        "newfstatat [\"/etc/gnutls/config\"] ok",
-        "openat [\"/etc/gnutls/config\"] O_RDONLY O_CLOEXEC ok",
-        "openat [\"/proc/sys/crypto/fips_enabled\"] O_RDONLY ENOENT",
         "openat [\"<HOME>/config.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<HOME>/config.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -119,7 +117,6 @@
         "openat [\"<TMP>/sample-core/.gitignore\"] O_RDONLY O_CLOEXEC ENOENT",
         "openat [\"<TMP>/sample-core/.gitignore\"] O_WRONLY O_CREAT O_APPEND O_CLOEXEC ok",
         "openat [\"<TMP>/sample-core/.wg/plan.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/plan.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -131,7 +128,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "openat [\"<HOME>/Projects\"] O_RDONLY O_NONBLOCK O_CLOEXEC O_DIRECTORY ENOENT",
         "readlinkat [\"/tmp\"] EINVAL",
         "readlinkat [\"<TMP>\"] EINVAL",
@@ -152,42 +148,10 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<CERT>\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<CERT>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH1>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH1>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH2>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH2>\"] ok",
+        "openat [\"/usr/share/zoneinfo/UTC\"] O_RDONLY O_CLOEXEC ok",
         "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/temp/<SCRATCH1>\"] ok",
-        "statx [\"<TMP>/temp/<SCRATCH2>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH3>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH3>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH4>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH4>\"] ok",
         "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/temp/<SCRATCH3>\"] ok",
-        "statx [\"<TMP>/temp/<SCRATCH4>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH5>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH5>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH6>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH6>\"] ok",
         "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/temp/<SCRATCH5>\"] ok",
-        "statx [\"<TMP>/temp/<SCRATCH6>\"] ok",
         "statx [\"<HOME>/config.json\"] ok",
         "statx [\"<HOME>/.config/work-graph/rules.md\"] ENOENT",
         "readlinkat [\"/proc/self/exe\", \"<TMP>/install/wg\"] ok",
@@ -197,15 +161,7 @@
         "readlinkat [\"<HOME>/.local\"] ENOENT",
         "statx [\"<TMP>/install/skills/work-graph/SKILL.md\"] ok",
         "statx [\"<TMP>/install/orca-plugin/orca-plugin.json\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH7>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH7>\"] ok",
-        "openat [\"<TMP>/temp\"] O_RDWR O_CLOEXEC O_TMPFILE EOPNOTSUPP",
-        "openat [\"<TMP>/temp/<SCRATCH8>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
-        "unlinkat [\"<TMP>/temp/<SCRATCH8>\"] ok",
         "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/temp/<SCRATCH7>\"] ok",
-        "statx [\"<TMP>/temp/<SCRATCH8>\"] ok",
         "openat [\"<HOME>/.local/state/work-graph/agents.lock\"] O_RDONLY O_CLOEXEC ENOENT",
         "statx [\"<TMP>/sample-core\"] ok",
         "readlinkat [\"/tmp\"] EINVAL",
@@ -227,7 +183,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -239,7 +194,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -251,22 +205,9 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
         "openat [\"<TMP>/sample-core/.wg/journal.1.jsonl\"] O_RDONLY O_CLOEXEC ENOENT",
         "openat [\"<TMP>/sample-core/.wg/journal.jsonl\"] O_RDONLY O_CLOEXEC ENOENT",
         "statx [\"<TMP>/work\"] ok"
-      ],
-      [
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "statx [\"<CERT>\"] ok",
-        "statx [\"/etc/pki/tls/certs\"] ENOENT",
-        "statx [\"/etc/security/certificates\"] ENOENT",
-        "openat [\"<CERT>\"] O_RDONLY ok"
-      ],
-      [
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok"
       ],
       [
         "execve [\"<TMP>/bin/gh\", \"gh\", \"auth\", \"status\"] ok"
@@ -275,10 +216,10 @@
         "execve [\"<TMP>/bin/st\", \"st\", \"--version\"] ok"
       ],
       [
-        "execve [\"<TMP>/bin/orca\", \"<TMP>/bin/orca\", \"--version\"] ok"
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"--version\"] ok"
       ],
       [
-        "execve [\"<TMP>/bin/orca\", \"<TMP>/bin/orca\", \"plugin\", \"list\", \"--json\"] ok"
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"plugin\", \"list\", \"--json\"] ok"
       ]
     ]
   }

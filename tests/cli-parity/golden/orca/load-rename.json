@@ -16,6 +16,7 @@
           "--json"
         ],
         "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
         "timeout_class": "unbounded"
       },
       {
@@ -29,12 +30,13 @@
           "--json"
         ],
         "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
         "timeout_class": "unbounded"
       }
     ],
     "processes": [
       {
-        "tool": "orca",
+        "tool": "orca-override",
         "argv": [
           "worktree",
           "list",
@@ -44,7 +46,7 @@
         ]
       },
       {
-        "tool": "orca",
+        "tool": "orca-override",
         "argv": [
           "worktree",
           "set",
@@ -104,11 +106,7 @@
     "strace": [
       [
         "execve [\"<TMP>/bin/wg\", \"<TMP>/bin/wg\", \"load\", \"<TMP>/sample-core\", \"--apply\"] ok",
-        "newfstatat [\"/etc/gnutls/config\"] ok",
-        "openat [\"/etc/gnutls/config\"] O_RDONLY O_CLOEXEC ok",
-        "openat [\"/proc/sys/crypto/fips_enabled\"] O_RDONLY ENOENT",
         "openat [\"<HOME>/config.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<HOME>/config.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -136,7 +134,6 @@
         "openat [\"<TMP>/sample-core/.gitignore\"] O_RDONLY O_CLOEXEC ENOENT",
         "openat [\"<TMP>/sample-core/.gitignore\"] O_WRONLY O_CREAT O_APPEND O_CLOEXEC ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -148,7 +145,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/plan.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/plan.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -160,7 +156,6 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -185,9 +180,7 @@
         "statx [\"<TMP>/sample-core\"] ok",
         "statx [\"<TMP>/sample-core\"] ok",
         "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
+        "openat [\"/usr/share/zoneinfo/UTC\"] O_RDONLY O_CLOEXEC ok",
         "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
         "readlinkat [\"/tmp\"] EINVAL",
         "readlinkat [\"<TMP>\"] EINVAL",
@@ -205,24 +198,13 @@
         "statx [\"<TMP>/work/.git/info\"] ok",
         "openat [\"<TMP>/work/.git/info/exclude\"] O_RDWR O_CREAT O_APPEND O_CLOEXEC ok",
         "openat [\"<TMP>/work/.git/info/exclude\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<TMP>/work/.git/info/exclude\"] ok",
         "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
         "openat [\"<TMP>/sample-core/.claude/settings.local.json\"] O_RDONLY O_CLOEXEC ENOENT",
         "mkdirat [\"<TMP>/sample-core/.claude\"] ok",
         "openat [\"<TMP>/sample-core/.claude/<SCRATCH1>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
         "statx [\"<TMP>/sample-core/.claude/settings.local.json\"] ENOENT",
         "renameat [\"<TMP>/sample-core/.claude/<SCRATCH1>\", \"<TMP>/sample-core/.claude/settings.local.json\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
         "openat [\"<HOME>/config.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<HOME>/config.json\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -239,8 +221,6 @@
         "renameat [\"<TMP>/sample-core/.wg/<SCRATCH2>\", \"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "openat [\"<TMP>/sample-core/.wg\"] O_RDONLY O_CLOEXEC ok",
         "openat [\"<HOME>/config.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<HOME>/config.json\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -257,8 +237,6 @@
         "renameat [\"<TMP>/sample-core/.wg/<SCRATCH3>\", \"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "openat [\"<TMP>/sample-core/.wg\"] O_RDONLY O_CLOEXEC ok",
         "openat [\"<HOME>/config.json\"] O_RDONLY O_CLOEXEC ok",
-        "statx [\"<HOME>/config.json\"] ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
         "statx [\"/tmp\"] ok",
         "statx [\"/.wg\"] ENOENT",
         "statx [\"/tmp\"] ok",
@@ -273,20 +251,13 @@
         "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
         "openat [\"<TMP>/sample-core/.wg/<SCRATCH4>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
         "renameat [\"<TMP>/sample-core/.wg/<SCRATCH4>\", \"<TMP>/sample-core/.wg/keymap.json\"] ok",
-        "openat [\"<TMP>/sample-core/.wg\"] O_RDONLY O_CLOEXEC ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok",
-        "openat [\"<CERT>\"] O_RDONLY ok"
+        "openat [\"<TMP>/sample-core/.wg\"] O_RDONLY O_CLOEXEC ok"
       ],
       [
-        "execve [\"<TMP>/bin/orca\", \"<TMP>/bin/orca\", \"worktree\", \"list\", \"--limit\", \"10000\", \"--json\"] ok"
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"worktree\", \"list\", \"--limit\", \"10000\", \"--json\"] ok"
       ],
       [
-        "execve [\"<TMP>/bin/orca\", \"<TMP>/bin/orca\", \"worktree\", \"set\", \"--worktree\", \"id:<ID1>\", \"--display-name\", \"Example\", \"--json\"] ok"
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"worktree\", \"set\", \"--worktree\", \"id:<ID1>\", \"--display-name\", \"Example\", \"--json\"] ok"
       ],
       [
         "chdir [\"<TMP>/sample-core\"] ok",

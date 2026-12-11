@@ -21,15 +21,28 @@ jobs:
       - run: sh tests/cli-parity/check-candidate.sh
   orca-trace:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y strace
       - name: Compare Orca calls and Linux system calls
         run: |
+          base=$(cat tests/cli-parity/golden/orca/BASE)
+          git fetch --no-tags --depth=1 origin "$base"
+          mkdir "$RUNNER_TEMP/wg-base"
+          git archive "$base" | tar -x -C "$RUNNER_TEMP/wg-base"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/wg-target"
+          base_manifest="$RUNNER_TEMP/wg-base/cli/Cargo.toml"
+          cargo build --locked --manifest-path "$base_manifest"
+          cp "$CARGO_TARGET_DIR/debug/wg" "$RUNNER_TEMP/base-wg"
+          WG_RELEASE_VERSION=9.8.7 WG_RELEASE_REPOSITORY=fixture/release \
+            cargo build --locked --manifest-path "$base_manifest"
+          cp "$CARGO_TARGET_DIR/debug/wg" "$RUNNER_TEMP/base-managed-wg"
           cargo build --locked --manifest-path cli/Cargo.toml
-          cp cli/target/debug/wg "$RUNNER_TEMP/wg-golden"
+          cp "$CARGO_TARGET_DIR/debug/wg" "$RUNNER_TEMP/candidate-wg"
           WG_RELEASE_VERSION=9.8.7 WG_RELEASE_REPOSITORY=fixture/release \
             cargo build --locked --manifest-path cli/Cargo.toml
-          python3 tests/cli-parity/orca_trace.py --binary "$RUNNER_TEMP/wg-golden" \
-            --managed-binary cli/target/debug/wg --strace
+          python3 tests/cli-parity/orca_trace.py --binary "$RUNNER_TEMP/candidate-wg" \
+            --managed-binary "$CARGO_TARGET_DIR/debug/wg" --strace \
+            --reference-binary "$RUNNER_TEMP/base-wg" \
+            --managed-reference-binary "$RUNNER_TEMP/base-managed-wg"

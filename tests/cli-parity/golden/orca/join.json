@@ -1,0 +1,398 @@
+[
+  {
+    "command": [
+      "join",
+      "--repo",
+      "{work}"
+    ],
+    "exit": 0,
+    "orca": [
+      {
+        "argv": [
+          "worktree",
+          "create",
+          "--name",
+          "sample-core",
+          "--branch",
+          "wg/sample-core",
+          "--repo",
+          "path:<TMP>/work",
+          "--no-parent",
+          "--base-branch",
+          "origin/main",
+          "--setup",
+          "skip",
+          "--json"
+        ],
+        "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
+        "timeout_class": "none below 125s"
+      }
+    ],
+    "processes": [
+      {
+        "tool": "git",
+        "argv": [
+          "worktree",
+          "list",
+          "--porcelain",
+          "-z"
+        ]
+      },
+      {
+        "tool": "git",
+        "argv": [
+          "rev-parse",
+          "--show-toplevel"
+        ]
+      },
+      {
+        "tool": "orca-override",
+        "argv": [
+          "worktree",
+          "create",
+          "--name",
+          "sample-core",
+          "--branch",
+          "wg/sample-core",
+          "--repo",
+          "path:<TMP>/work",
+          "--no-parent",
+          "--base-branch",
+          "origin/main",
+          "--setup",
+          "skip",
+          "--json"
+        ]
+      },
+      {
+        "tool": "git",
+        "argv": [
+          "worktree",
+          "list",
+          "--porcelain",
+          "-z"
+        ]
+      },
+      {
+        "tool": "git",
+        "argv": [
+          "status",
+          "--porcelain",
+          "--untracked-files=normal"
+        ]
+      },
+      {
+        "tool": "git",
+        "argv": [
+          "rev-parse",
+          "--git-dir"
+        ]
+      },
+      {
+        "tool": "gh",
+        "argv": [
+          "auth",
+          "status"
+        ]
+      },
+      {
+        "tool": "st",
+        "argv": [
+          "--version"
+        ]
+      },
+      {
+        "tool": "git",
+        "argv": [
+          "cat-file",
+          "-p",
+          "refs/stax/trunk"
+        ]
+      }
+    ],
+    "stdout": "Joined <TMP>/sample-core\nThe owner keeps merge points, ship points, and deploys.\nok plan: valid\nok tools: git, gh, st\nok linear: EX workflow and agent labels\nok trunk: phase 1 targets main: stax trunk\nphase 1: 1 task, 0 code done, 0 reviewed, 0 merged\nnote autonomy @effort -: standard\nnote review @effort -: thorough\ndo wave: pick the next wave from a\nwait owner merge\nwait owner ship\nnote page https://page.invalid/?project=Example\n",
+    "stderr": "wg: added .wg/ to <TMP>/sample-core/.gitignore\n",
+    "files": {
+      "<TMP>/sample-core/.git": "gitdir: <TMP>/work/.git/worktrees/sample-core\n",
+      "<TMP>/sample-core/.gitignore": ".wg/\n",
+      "<TMP>/sample-core/.wg/PLAN.md": "# Example by Owner\n",
+      "<TMP>/sample-core/.wg/keymap.json": "{\n  \"nodes\": {\n    \"a\": {\n      \"id\": \"issue-a\",\n      \"identifier\": \"EX-1\"\n    },\n    \"merge\": {\n      \"id\": \"issue-merge\",\n      \"identifier\": \"EX-2\"\n    },\n    \"ship\": {\n      \"id\": \"issue-ship\",\n      \"identifier\": \"EX-3\"\n    }\n  },\n  \"milestones\": {\n    \"1\": \"milestone\"\n  },\n  \"project\": {\n    \"id\": \"project\"\n  },\n  \"collab\": {\n    \"page\": \"https://page.invalid\",\n    \"workspace\": \"shared:one\",\n    \"project\": \"project\",\n    \"name\": \"Example\",\n    \"settings\": {\n      \"workspace\": \"default\",\n      \"slug\": \"sample\",\n      \"team\": \"EX\"\n    },\n    \"remote_settings\": {\n      \"slug\": \"sample\",\n      \"workspace\": \"default\",\n      \"team\": \"EX\"\n    },\n    \"version\": 1,\n    \"plan_sha\": \"7ca25e4898b2254d01a6942090e70fb3952c73b24050c5bffab64517b4c0d971\"\n  }\n}\n",
+      "<TMP>/sample-core/.wg/plan.json": "{\n  \"effort\": {\n    \"name\": \"Example\",\n    \"slug\": \"sample\",\n    \"team\": \"EX\",\n    \"workspace\": \"default\"\n  },\n  \"phases\": [\n    {\n      \"key\": \"1\",\n      \"name\": \"Build\",\n      \"target\": \"main\"\n    }\n  ],\n  \"nodes\": [\n    {\n      \"key\": \"a\",\n      \"kind\": \"task\",\n      \"phase\": \"1\",\n      \"title\": \"Add a file\",\n      \"lane\": \"local\",\n      \"owns\": [\n        \"src/**\"\n      ],\n      \"shares\": [\n        \"README.md\"\n      ]\n    },\n    {\n      \"key\": \"merge\",\n      \"kind\": \"merge-point\",\n      \"phase\": \"1\",\n      \"title\": \"Merge\"\n    },\n    {\n      \"key\": \"ship\",\n      \"kind\": \"ship-point\",\n      \"phase\": \"1\",\n      \"title\": \"Ship\"\n    }\n  ],\n  \"edges\": [\n    {\n      \"from\": \"merge\",\n      \"to\": \"a\"\n    },\n    {\n      \"from\": \"ship\",\n      \"to\": \"merge\"\n    }\n  ]\n}\n"
+    },
+    "run": {
+      "<TMP>/sample-core": {}
+    },
+    "strace": [
+      [
+        "execve [\"<TMP>/bin/wg\", \"<TMP>/bin/wg\", \"join\", \"--repo\", \"<TMP>/work\"] ok",
+        "openat [\"<HOME>/config.json\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"<HOME>/.config/work-graph/pages/page.invalid-token\"] O_RDONLY O_CLOEXEC ENOENT",
+        "statx [\"<HOME>/config.json\"] ok",
+        "statx [\"<HOME>/.config/work-graph/rules.md\"] ENOENT",
+        "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
+        "readlinkat [\"/tmp\"] EINVAL",
+        "readlinkat [\"<TMP>\"] EINVAL",
+        "readlinkat [\"<TMP>/sample-core\"] EINVAL",
+        "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core/plan.json\"] ENOENT",
+        "statx [\"<TMP>/sample-core/keymap.json\"] ENOENT",
+        "statx [\"<TMP>/sample-core/.wg\"] ENOENT",
+        "openat [\"<TMP>/sample-core\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"<TMP>/sample-core/plan.json\"] ENOENT",
+        "statx [\"<TMP>/sample-core/.wg/plan.json\"] ENOENT",
+        "statx [\"<TMP>/sample-core/keymap.json\"] ENOENT",
+        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ENOENT",
+        "statx [\"<TMP>/sample-core/PLAN.md\"] ENOENT",
+        "statx [\"<TMP>/sample-core/.wg/PLAN.md\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ENOENT",
+        "openat [\"<TMP>/sample-core/.wg/plan.json\"] O_RDONLY O_CLOEXEC ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core/.wg\"] ENOENT",
+        "mkdirat [\"<TMP>/sample-core/.wg\"] ok",
+        "statx [\"<TMP>/sample-core/.wg\"] ok",
+        "statx [\"<TMP>/sample-core/.git\"] ok",
+        "openat [\"<TMP>/sample-core/.gitignore\"] O_RDONLY O_CLOEXEC ENOENT",
+        "openat [\"<TMP>/sample-core/.gitignore\"] O_WRONLY O_CREAT O_APPEND O_CLOEXEC ok",
+        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ENOENT",
+        "openat [\"<TMP>/sample-core/.wg/<SCRATCH1>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
+        "renameat [\"<TMP>/sample-core/.wg/<SCRATCH1>\", \"<TMP>/sample-core/.wg/keymap.json\"] ok",
+        "openat [\"<TMP>/sample-core/.wg\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"<TMP>/sample-core/.wg/plan.json\"] O_RDONLY O_CLOEXEC ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core/.wg\"] ok",
+        "statx [\"<TMP>/sample-core/.wg/plan.json\"] ENOENT",
+        "openat [\"<TMP>/sample-core/.wg/<SCRATCH2>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
+        "renameat [\"<TMP>/sample-core/.wg/<SCRATCH2>\", \"<TMP>/sample-core/.wg/plan.json\"] ok",
+        "openat [\"<TMP>/sample-core/.wg\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core/.wg\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/<SCRATCH3>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
+        "renameat [\"<TMP>/sample-core/.wg/<SCRATCH3>\", \"<TMP>/sample-core/.wg/PLAN.md\"] ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core/.wg\"] ok",
+        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/<SCRATCH4>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
+        "renameat [\"<TMP>/sample-core/.wg/<SCRATCH4>\", \"<TMP>/sample-core/.wg/keymap.json\"] ok",
+        "openat [\"<TMP>/sample-core/.wg\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"<HOME>/config.json\"] ok",
+        "statx [\"<HOME>/.config/work-graph/rules.md\"] ENOENT",
+        "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"<HOME>/config.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"<TMP>/sample-core/.wg/plan.json\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"<HOME>/.config/work-graph/pages/page.invalid-token\"] O_RDONLY O_CLOEXEC ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/plan.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"<HOME>/.config/work-graph/pages/page.invalid-token\"] O_RDONLY O_CLOEXEC ENOENT",
+        "readlinkat [\"/tmp\"] EINVAL",
+        "readlinkat [\"<TMP>\"] EINVAL",
+        "readlinkat [\"<TMP>/sample-core\"] EINVAL"
+      ],
+      [
+        "chdir [\"<TMP>/work\"] ok",
+        "execve [\"<TMP>/bin/git\", \"git\", \"worktree\", \"list\", \"--porcelain\", \"-z\"] ok",
+        "execve [\"/usr/bin/git\", \"git\", \"worktree\", \"list\", \"--porcelain\", \"-z\"] ok"
+      ],
+      [
+        "chdir [\"<TMP>/work\"] ok",
+        "execve [\"<TMP>/bin/git\", \"git\", \"rev-parse\", \"--show-toplevel\"] ok",
+        "execve [\"/usr/bin/git\", \"git\", \"rev-parse\", \"--show-toplevel\"] ok"
+      ],
+      [
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"worktree\", \"create\", \"--name\", \"sample-core\", \"--branch\", \"wg/sample-core\", \"--repo\", \"path:<TMP>/work\", \"--no-parent\", \"--base-branch\", \"origin/main\", \"--setup\", \"skip\", \"--json\"] ok"
+      ],
+      [
+        "execve [\"/usr/bin/git\", \"/usr/bin/git\", \"worktree\", \"add\", \"-qb\", \"wg/sample-core\", \"<TMP>/sample-core\"] ok"
+      ],
+      [
+        "chdir [\"<TMP>/work\"] ok",
+        "execve [\"<TMP>/bin/git\", \"git\", \"worktree\", \"list\", \"--porcelain\", \"-z\"] ok",
+        "execve [\"/usr/bin/git\", \"git\", \"worktree\", \"list\", \"--porcelain\", \"-z\"] ok"
+      ],
+      [
+        "chdir [\"<TMP>/sample-core\"] ok",
+        "execve [\"<TMP>/bin/git\", \"git\", \"status\", \"--porcelain\", \"--untracked-files=normal\"] ok",
+        "execve [\"/usr/bin/git\", \"git\", \"status\", \"--porcelain\", \"--untracked-files=normal\"] ok"
+      ],
+      [
+        "chdir [\"<TMP>/sample-core\"] ok",
+        "execve [\"<TMP>/bin/git\", \"git\", \"rev-parse\", \"--git-dir\"] ok",
+        "execve [\"/usr/bin/git\", \"git\", \"rev-parse\", \"--git-dir\"] ok"
+      ],
+      [
+        "chdir [\"<TMP>/sample-core\"] ok",
+        "execve [\"<TMP>/bin/gh\", \"gh\", \"auth\", \"status\"] ok"
+      ],
+      [
+        "chdir [\"<TMP>/sample-core\"] ok",
+        "execve [\"<TMP>/bin/st\", \"st\", \"--version\"] ok"
+      ],
+      [
+        "chdir [\"<TMP>/sample-core\"] ok",
+        "execve [\"<TMP>/bin/git\", \"git\", \"cat-file\", \"-p\", \"refs/stax/trunk\"] ok",
+        "execve [\"/usr/bin/git\", \"git\", \"cat-file\", \"-p\", \"refs/stax/trunk\"] ok"
+      ],
+      [
+        "openat [\"/usr/share/zoneinfo/UTC\"] O_RDONLY O_CLOEXEC ok"
+      ]
+    ]
+  }
+]

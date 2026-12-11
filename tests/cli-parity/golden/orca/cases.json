@@ -1,0 +1,22 @@
+[
+  {"name":"dispatch-fresh","scenario":"jobs.py","commands":[["dispatch","{plan}","a","--run"]],"exit":[0],"orca":{"worktree create":1,"worktree set":1,"orchestration worker-start":1}},
+  {"name":"dispatch-replay","scenario":"jobs.py","commands":[["dispatch","{plan}","a"],["dispatch","{plan}","a","--worktree","{work}"],["dispatch","{plan}","a","--run"],["dispatch","{plan}","a","--run"]],"exit":[0,0,1,0],"orca":{"orchestration worker-start":2}},
+  {"name":"dispatch-refused","scenario":"jobs.py","commands":[["dispatch","{plan}","a"],["dispatch","{plan}","a","--worktree","{work}"],["dispatch","{plan}","a","--run"]],"exit":[0,0,1],"orca":{"orchestration worker-start":1}},
+  {"name":"dispatch-ok-false","scenario":"jobs.py","commands":[["dispatch","{plan}","a"],["dispatch","{plan}","a","--worktree","{work}"],["dispatch","{plan}","a","--run"]],"exit":[0,0,1],"orca":{"orchestration worker-start":1}},
+  {"name":"dispatch-stop-unknown","scenario":"jobs.py","commands":[["dispatch","{plan}","a"],["dispatch","{plan}","a","--worktree","{work}"],["dispatch","{plan}","a","--run"]],"exit":[0,0,1],"orca":{"orchestration worker-start":1}},
+  {"name":"claim-send","scenario":"jobs.py","commands":[["claim","{plan}","a","review","--send","--work-file","{tmp}/work-file"]],"exit":[0],"orca":{"orchestration send":1}},
+  {"name":"next","scenario":"automation.py","commands":[["next","{plan}","--all","--no-publish"]],"exit":[0],"orca":{"orchestration inbox":1,"orchestration reply":1}},
+  {"name":"agents","scenario":"automation.py","commands":[["agents","--once","--root","{tmp}"]],"exit":[0],"orca":{"agent list":3,"terminal list":1,"terminal read":1,"orchestration send":1}},
+  {"name":"wake","scenario":"automation.py","commands":[["wake","{plan}"]],"exit":[0],"orca":{"agent list":1}},
+  {"name":"wake-path","scenario":"automation.py","orca_path":true,"commands":[["wake","{plan}"]],"exit":[0],"orca":{"agent list":1}},
+  {"name":"wake-timeout","scenario":"automation.py","commands":[["wake","{plan}"]],"limit":45,"exit":[1],"orca":{"agent list":1}},
+  {"name":"health","scenario":"automation.py","commands":[["health","{plan}","--install"],["health","{plan}"]],"exit":[0,0],"orca":{"worktree create":1,"automations create":1,"automations show":1}},
+  {"name":"autostart","scenario":"automation.py","commands":[["autostart","{plan}","--install"],["autostart","{plan}"]],"exit":[0,0],"orca":{"automations create":1,"automations show":1}},
+  {"name":"cleanup","scenario":"jobs.py","commands":[["cleanup","{plan}"]],"exit":[0],"orca":{"worktree rm":1}},
+  {"name":"move-merged","scenario":"jobs.py","commands":[["move","{plan}","a","Merged"]],"exit":[0],"orca":{"worktree rm":1}},
+  {"name":"load-rename","scenario":"jobs.py","commands":[["load","{plan}","--apply"]],"exit":[0],"orca":{"worktree set":1}},
+  {"name":"join","scenario":"jobs.py","commands":[["join","--repo","{work}"]],"exit":[0],"orca":{"worktree create":1}},
+  {"name":"doctor","scenario":"automation.py","commands":[["doctor","{plan}"]],"exit":[0],"orca":{"plugin list":1}},
+  {"name":"update-rollback-unmanaged","scenario":"automation.py","commands":[["update","rollback"]],"exit":[2]},
+  {"name":"update-rollback","scenario":"automation.py","managed":true,"commands":[["update","rollback"]],"exit":[0]}
+]

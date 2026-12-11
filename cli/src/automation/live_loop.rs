@@ -340,8 +340,9 @@ impl Run<'_> {
         let asks = if host.name() == "orca" {
             host.open_asks(&e).into_result().unwrap_or_default()
         } else {
+            use crate::host::SenderHealth;
             match crate::host::sender_health() {
-                Ok(Some(age)) if age > 120 => extra.push((
+                Ok(SenderHealth::LastRan(age)) if age > 120 => extra.push((
                     "warn".into(),
                     format!(
                         "sender: {} sender last ran {} ago",
@@ -350,7 +351,10 @@ impl Run<'_> {
                     ),
                 )),
                 Err(error) => extra.push(("fail".into(), format!("sender: {error}"))),
-                Ok(None) if host.name() == "herdr" => {
+                Ok(SenderHealth::SessionListFailed(error)) => {
+                    extra.push(("warn".into(), format!("sender: {error}")));
+                }
+                Ok(SenderHealth::MissingHeartbeat) if host.name() == "herdr" => {
                     extra.push((
                         "warn".into(),
                         "sender: herdr sender has no heartbeat".into(),

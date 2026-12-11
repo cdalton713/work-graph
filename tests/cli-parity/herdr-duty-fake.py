@@ -33,11 +33,14 @@ match args[:2]:
         running.touch()
         raise SystemExit(0)
     case ["session", "list"]:
+        if os.environ.get("FIXTURE_SESSION_LIST_ERROR"):
+            print("fixture could not list sessions", file=sys.stderr)
+            raise SystemExit(1)
         print(json.dumps({"sessions": [{"name": session, "running": running.exists()}]}))
     case ["worktree", "list"]:
         print(json.dumps({"result": {
             "source": {"repo_key": "fixture"},
-            "worktrees": [{"path": str(health), "branch": "cd/example-health",
+            "worktrees": [{"path": str(health), "branch": "wg/example-health",
                            "is_linked_worktree": True, "open_workspace_id": "w5"}],
         }}))
     case ["agent", "list"]:

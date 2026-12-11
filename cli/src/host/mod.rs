@@ -10,6 +10,12 @@ pub(crate) use commands::Commands;
 mod herdr;
 pub(crate) use herdr::{diagnostics as sender_diagnostics, run_sender, sender_health};
 
+pub(crate) enum SenderHealth {
+    MissingHeartbeat,
+    LastRan(i64),
+    SessionListFailed(String),
+}
+
 pub(crate) fn hosted_precheck_command(
     session: Option<&str>,
     command: &str,

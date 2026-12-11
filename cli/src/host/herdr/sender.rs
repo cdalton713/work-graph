@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     automation::{activity, arguments::Agents, machine::*, production::Effort, scheduled, sender},
     host::{
-        ScheduleKind,
+        ScheduleKind, SenderHealth,
         fill::{
             duties,
             mailbox::{Kind, Mailbox, Message, Worker, stable_id},
@@ -148,10 +148,17 @@ fn pass(
             .filter_map(|path| Path::new(path).canonicalize().ok())
             .filter(|dir| crate::state::files(dir).join("keymap.json").is_file()),
     );
-    let running = Error::outcome(session_inventory())
-        .into_result()?
-        .into_iter()
-        .collect::<BTreeMap<_, _>>();
+    let running: BTreeMap<_, _> = match Error::outcome(session_inventory()).into_result() {
+        Ok(sessions) => {
+            state["session_list_error"] = Value::Null;
+            sessions.into_iter().collect()
+        }
+        Err(error) => {
+            let error = format!("herdr session list failed: {error}");
+            state["session_list_error"] = json!(error);
+            return Err(error.into());
+        }
+    };
     let mut sessions = BTreeMap::new();
     let mut unavailable = serde_json::Map::new();
     for name in names {
@@ -415,9 +422,11 @@ fn agent_rows(
                         && row["binding"]["herdr_session"] == *session
                         && row["binding"]["agent_name"] == name
                         && row["binding"]["pane"] == binding["pane"]
-                        && row["path"]
-                            .as_str()
-                            .is_some_and(|candidate| Path::new(candidate) == path)
+                        && row["path"].as_str().is_some_and(|candidate| {
+                            Path::new(candidate)
+                                .canonicalize()
+                                .is_ok_and(|candidate| candidate == path)
+                        })
                 });
                 if let Some((_, key, row)) = expected {
                     let Some(dispatch) = row["dispatch"].as_str() else {
@@ -583,8 +592,11 @@ fn deliver_reply(host: &dyn Host, effort: &Path, targets: &[ReplyTarget], reply:
     }
 }
 
-pub(crate) fn sender_health() -> SenderResult<Option<i64>> {
+pub(crate) fn sender_health() -> SenderResult<SenderHealth> {
     let state = read_state(&state_path()?)?;
+    if let Some(error) = state["session_list_error"].as_str() {
+        return Ok(SenderHealth::SessionListFailed(error.into()));
+    }
     if (super::ENTRY.detect)()
         && let Some(error) = state["unavailable"][session()].as_str()
     {
@@ -592,7 +604,9 @@ pub(crate) fn sender_health() -> SenderResult<Option<i64>> {
     }
     Ok(DateTime::parse_from_rfc3339(text(&state["heartbeat"]))
         .ok()
-        .map(|last| (Utc::now().timestamp() - last.timestamp()).max(0)))
+        .map_or(SenderHealth::MissingHeartbeat, |last| {
+            SenderHealth::LastRan((Utc::now().timestamp() - last.timestamp()).max(0))
+        }))
 }
 
 pub(crate) fn diagnostics(config: &crate::state::Config) -> crate::diagnostics::Lines {
@@ -633,17 +647,18 @@ pub(crate) fn diagnostics(config: &crate::state::Config) -> crate::diagnostics::
         Err(error) => lines.push(("FAIL".into(), format!("herdr sessions: {error}"))),
     }
     lines.push(match sender_health() {
-        Ok(Some(age)) => (
+        Ok(SenderHealth::LastRan(age)) => (
             (if age <= 120 { "ok" } else { "warn" }).into(),
             format!(
                 "sender: herdr sender last ran {} ago",
                 crate::automation::precheck::duration(age)
             ),
         ),
-        Ok(None) => (
+        Ok(SenderHealth::MissingHeartbeat) => (
             "warn".into(),
             "sender: herdr sender has no heartbeat".into(),
         ),
+        Ok(SenderHealth::SessionListFailed(error)) => ("FAIL".into(), format!("sender: {error}")),
         Err(error) => ("FAIL".into(), format!("sender: {error}")),
     });
     let mut open_work = false;

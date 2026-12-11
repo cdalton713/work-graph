@@ -156,7 +156,7 @@ def scenario(root, herdr=False):
             return proc.stdout
 
         if herdr:
-            config.update(branch_prefix="cd/", health_agent="codex")
+            config.update(health_agent="codex")
             cfg.write_text(json.dumps(config))
             check_herdr_duties(root, plan, cfg, env, run)
             return
@@ -358,6 +358,32 @@ def check_herdr_duties(root, plan, cfg, env, run):
     assert sum(args == ["server"] for args in calls()) == 1
     assert not (state_dir / "wake-reservations.json").exists()
     assert not (state_dir / "wake.json").exists()
+
+    env["FIXTURE_SESSION_LIST_ERROR"] = "1"
+    run("agents", "--once", code=2, contains="herdr session list failed")
+    state = json.loads(state_path.read_text())
+    assert "herdr session list failed" in state["session_list_error"]
+    assert "warn sender: herdr session list failed" in run("next", plan, "--no-publish")
+    del env["FIXTURE_SESSION_LIST_ERROR"]
+
+    worker = root / "worker"
+    worker.mkdir()
+    worker_alias = root / "worker-alias"
+    worker_alias.symlink_to(worker, target_is_directory=True)
+    worker_name = "wg-abcdef012345"
+    km = json.loads(keymap.read_text())
+    km["run"]["hosted"]["herdr"]["nodes"] = {"a": {
+        "state": "running", "dispatch": worker_name, "path": str(worker_alias),
+        "binding": {"herdr_session": "duty", "agent_name": worker_name, "pane": "w1:p5"},
+    }}
+    keymap.write_text(json.dumps(km))
+    inventory.write_text(json.dumps([dict(coordinator, name=worker_name, cwd=str(worker), pane_id="w1:p5")]))
+    worker_row, = json.loads(run("agents", "--once"))
+    assert worker_row["id"].endswith(f":duty:{worker_name}"), worker_row
+    assert (worker_row["role"], worker_row["key"], worker_row["issue"], worker_row["ready"]) == (
+        "worker", "a", "EX-1", True,
+    ), worker_row
+    assert "warn sender: herdr session list failed" not in run("next", plan, "--no-publish")
 
 
 with tempfile.TemporaryDirectory() as tmp:

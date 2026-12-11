@@ -92,12 +92,18 @@ pub fn command() -> ExitCode {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn run_test_command(args: &[&str]) {
+    let args = Args::parse_from(std::iter::once("wg").chain(args.iter().copied()));
+    let _ = execute(args.command);
+}
+
 fn execute(job: Job) -> Result<u8, String> {
     if matches!(
         job,
         Job::Dispatch { .. } | Job::Claim { .. } | Job::Cleanup { .. }
     ) {
-        let _hosts = crate::host::installed();
+        crate::host::gate();
     }
     let install = Installation::load()?;
     let dir = match &job {

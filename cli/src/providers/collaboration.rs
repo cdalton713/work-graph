@@ -79,7 +79,7 @@ impl Collaboration for Installation {
         plan: &Value,
         _membership: &str,
     ) -> Result<(PathBuf, Box<dyn LockedEffort + '_>)> {
-        let _hosts = crate::host::installed();
+        crate::host::gate();
         let name = format!("{}-core", field(&plan["effort"], "slug")?);
         let branch = format!(
             "{}{}",

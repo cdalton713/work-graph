@@ -5,13 +5,13 @@ mod orca;
 mod testhost;
 
 pub use crate::{automation::production::Effort, jobs::lifecycle::Context};
+use crate::{diagnostics::Lines, state::Config};
 use serde_json::Value;
 use std::{
     env,
     error::Error,
     ffi::OsString,
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -48,18 +48,8 @@ pub enum Scope {
     All,
 }
 
-/// The existing Orca paths use different process and response handling.
-#[derive(Clone, Copy)]
-pub enum WorkspaceScope {
-    Dispatch,
-    Workflow,
-    Cleanup,
-    Schedule,
-}
-
 pub enum WorkspaceParent<'a> {
     Child(&'a Value),
-    Schedule(&'a str),
     Core { repo: &'a Path, selector: &'a str },
 }
 
@@ -83,25 +73,25 @@ pub enum StartKind {
 }
 
 pub struct StartRequest<'a> {
-    pub row: &'a Value,
-    pub spec: &'a str,
+    row: &'a Value,
+    spec: &'a Path,
     pub title: &'a str,
-    pub agent: &'a str,
     pub kind: StartKind,
 }
 
 impl<'a> StartRequest<'a> {
-    pub(crate) fn new(
+    pub fn new(
         row: &'a Value,
         spec: &'a Path,
         title: &'a str,
         kind: StartKind,
     ) -> Result<Self, String> {
+        spec.to_str().ok_or("invalid spec path")?;
+        crate::jobs::lifecycle::field(row, "agent")?;
         Ok(Self {
             row,
-            spec: spec.to_str().ok_or("invalid spec path")?,
+            spec,
             title,
-            agent: crate::jobs::lifecycle::field(row, "agent")?,
             kind,
         })
     }
@@ -112,6 +102,7 @@ pub struct FollowUp<'a> {
     pub dispatch: &'a str,
     pub spec: &'a Path,
     pub subject: &'a str,
+    pub(crate) orca_args: fn(&Self) -> Vec<String>,
 }
 
 pub enum WorkerCommand<'a> {
@@ -125,7 +116,7 @@ pub struct DispatchCommands<'a> {
     pub branch: &'a str,
     pub lower: &'a str,
     pub lane: Option<LaneCommands<'a>>,
-    pub child: &'a str,
+    pub child: Option<&'a str>,
     pub display: &'a str,
     pub stax_parent: Option<&'a str>,
 }
@@ -141,49 +132,36 @@ pub struct Ask<'a> {
     pub run: Option<&'a str>,
 }
 
-pub enum ScheduleInstall<'a> {
-    Create {
-        name: &'a str,
-        trigger: &'a str,
-        prompt: &'a str,
-        provider: &'a str,
-        workspace: &'a str,
-        precheck: &'a str,
-        extra: &'a str,
-    },
-    Edit {
-        id: &'a str,
-        precheck: &'a str,
-        prompt: &'a str,
-        agent: Option<(&'a str, &'a str)>,
-    },
+pub type MsgRef = Option<String>;
+
+#[derive(Clone, Copy)]
+pub enum ScheduleKind {
+    Autostart,
+    Health,
 }
 
-pub enum SenderProbe<'a> {
-    Registration,
-    Bundle(&'a str),
-}
-
-pub struct SenderInstall<'a> {
+pub struct EffortRef<'a> {
     pub dir: &'a Path,
-    pub label: &'a str,
-    pub uninstall: bool,
-    pub approval: Option<&'a str>,
+    pub config: &'a Config,
+    pub program: &'a Path,
+    pub agent: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
 }
 
-pub trait Host: Sync {
+pub trait Host {
     fn name(&self) -> &'static str;
 
-    fn list_workspaces(&self, _scope: WorkspaceScope) -> Outcome<Inventory<Value>> {
+    fn list_workspaces(&self, _repo: &Path) -> Outcome<Inventory<Workspace>> {
         not_used(self)
     }
-    fn workspace_for(&self, _path: &str) -> Outcome<Option<Value>> {
+    fn workspace_for(&self, _path: &Path) -> Outcome<Option<Workspace>> {
         not_used(self)
     }
     fn create_workspace(&self, _request: &WorkspaceRequest<'_>) -> Outcome<Workspace> {
         not_used(self)
     }
-    fn name_workspace(&self, _scope: WorkspaceScope, _id: &str, _display: &str) -> Outcome<()> {
+    fn name_workspace(&self, _id: &str, _display: &str) -> Outcome<()> {
         not_used(self)
     }
     fn remove_workspace(&self, _id: &str) -> Outcome<()> {
@@ -244,30 +222,39 @@ pub trait Host: Sync {
     fn open_asks(&self, _effort: &Effort<'_>) -> Outcome<Vec<Value>> {
         not_used(self)
     }
-    fn reply(&self, _ask: &Ask<'_>, _body: &str) -> io::Result<Outcome<()>> {
-        Ok(not_used(self))
+    fn reply(&self, _ask: &Ask<'_>, _body: &str) -> Outcome<MsgRef> {
+        not_used(self)
     }
     fn deliver_page_reply(&self, _effort: &Effort<'_>, reply: &Value) -> Value {
         serde_json::json!({"id": reply["id"], "status": "refused", "reason": unused_reason(self)})
     }
 
-    fn installed_agents(&self) -> Outcome<Vec<Value>> {
-        not_used(self)
+    fn install_schedule(
+        &self,
+        _kind: ScheduleKind,
+        _effort: &EffortRef<'_>,
+    ) -> Result<String, String> {
+        not_used_error(self)
     }
-    fn install_schedule(&self, _request: &ScheduleInstall<'_>) -> Outcome<String> {
-        not_used(self)
+    fn show_schedule(
+        &self,
+        _kind: ScheduleKind,
+        _effort: &EffortRef<'_>,
+    ) -> Result<String, String> {
+        not_used_error(self)
     }
-    fn show_schedule(&self, _id: &str) -> Outcome<Value> {
-        not_used(self)
+    fn remove_schedule(
+        &self,
+        _kind: ScheduleKind,
+        _effort: &EffortRef<'_>,
+    ) -> Result<String, String> {
+        not_used_error(self)
     }
-    fn remove_schedule(&self, _id: &str) -> Outcome<()> {
-        not_used(self)
+    fn sender_status(&self) -> Lines {
+        Vec::new()
     }
-    fn sender_status(&self, _probe: SenderProbe<'_>) -> Outcome<Option<Value>> {
-        not_used(self)
-    }
-    fn install_sender(&self, _request: &SenderInstall<'_>, _out: &mut dyn Write) -> Outcome<u8> {
-        not_used(self)
+    fn install_sender(&self, _approve: Option<&str>) -> Result<String, String> {
+        not_used_error(self)
     }
     fn resolve_machine(&self, _label: &str) -> Outcome<Value> {
         not_used(self)
@@ -289,7 +276,7 @@ fn not_used_error<T>(host: &(impl Host + ?Sized)) -> Result<T, String> {
 pub struct HostEntry {
     pub name: &'static str,
     pub detect: fn() -> bool,
-    pub host: &'static dyn Host,
+    pub host: &'static (dyn Host + Sync),
     pub row_binding: fn(&Value) -> Option<Value>,
     pub agent_kind: fn(&str) -> Option<&'static str>,
     pub skill_reference: &'static str,
@@ -320,8 +307,28 @@ pub fn for_row(row: &Value) -> Option<&'static dyn Host> {
     HOSTS
         .iter()
         .find(|entry| entry.name == name)
-        .map(|entry| entry.host)
+        .map(|entry| entry.host as &dyn Host)
 }
+
+pub(crate) fn for_workflow() -> &'static dyn Host {
+    let host = for_caller();
+    if host.name() == orca::ENTRY.name {
+        &orca::WORKFLOW
+    } else {
+        host
+    }
+}
+
+pub(crate) fn for_cleanup() -> &'static dyn Host {
+    let host = for_caller();
+    if host.name() == orca::ENTRY.name {
+        &orca::CLEANUP
+    } else {
+        host
+    }
+}
+
+pub(crate) use orca::{install_sender, reply, sender_status};
 
 fn shared_agent_kind(kind: &str) -> Option<&'static str> {
     AGENT_KINDS.into_iter().find(|&shared| shared == kind)
@@ -355,15 +362,37 @@ fn read_marker(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static MARKER_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MARKER_STATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MARKER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn marker(home: Option<OsString>) -> Marker {
+    #[cfg(test)]
+    MARKER_CHECKS.with(|count| count.set(count.get() + 1));
     home.filter(|home| !home.is_empty())
         .map_or(Marker::Missing, |home| {
             read_marker(
                 &PathBuf::from(home).join(MARKER_PATH),
-                |path| fs::symlink_metadata(path).map(|_| ()),
-                |path| fs::read(path),
+                |path| {
+                    #[cfg(test)]
+                    MARKER_STATS.with(|count| count.set(count.get() + 1));
+                    fs::symlink_metadata(path).map(|_| ())
+                },
+                |path| {
+                    #[cfg(test)]
+                    MARKER_READS.with(|count| count.set(count.get() + 1));
+                    fs::read(path)
+                },
             )
         })
+}
+
+/// Read the marker at the command boundary. Admission will use this snapshot.
+pub(crate) fn gate() {
+    let _hosts = installed();
 }
 
 /// Take one snapshot at a command boundary, or at the start of a sender pass.
@@ -382,24 +411,71 @@ pub fn installed() -> impl Iterator<Item = &'static HostEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::process::Command;
 
     #[test]
     fn absent_marker_costs_one_stat_and_no_state_reads_per_command() {
-        let path = Path::new(MARKER_PATH);
-        let checks = Cell::new(0);
-        for command in 1..=2 {
-            let found = read_marker(
-                path,
-                |checked| {
-                    assert_eq!(checked, path);
-                    checks.set(checks.get() + 1);
-                    Err(io::ErrorKind::NotFound.into())
-                },
-                |_| panic!("a missing marker must not read state"),
+        const CHILD: &str = "WG_MARKER_COST_TEST";
+        if env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let out = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "host::tests::absent_marker_costs_one_stat_and_no_state_reads_per_command",
+                ])
+                .env_clear()
+                .env("HOME", home.path())
+                .env("PATH", home.path())
+                .env("ORCA_CLI_COMMAND", "/usr/bin/false")
+                .env(CHILD, "1")
+                .current_dir(home.path())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
             );
-            assert!(matches!(found, Marker::Missing));
-            assert_eq!(checks.get(), command);
+            return;
+        }
+
+        // Use the real command handlers. The private home has no plans or marker
+        // and its PATH keeps the commands from calling the installed host.
+        let counts = || (MARKER_CHECKS.get(), MARKER_STATS.get(), MARKER_READS.get());
+        for arguments in [
+            &["dispatch", "missing-core", "task"][..],
+            &["claim", "missing-core", "task", "dispatch"],
+            &["cleanup", "missing-core"],
+            &["move", "missing-core", "task", "Merged"],
+            &["load", "missing-core"],
+            &["next", "missing-core"],
+            &["watch", "missing-core"],
+            &["wake", "missing-core"],
+            &["tick"],
+            &["autostart", "missing-core"],
+            &["health", "missing-core", "--due"],
+            &["health", "missing-core"],
+            &["agents", "--once"],
+            &["agents", "--uninstall"],
+            &["doctor"],
+        ] {
+            let (checks, stats, reads) = counts();
+            match arguments[0] {
+                "dispatch" | "claim" | "cleanup" => crate::jobs::run_test_command(arguments),
+                "move" | "load" => crate::workflow::run_test_command(arguments),
+                "doctor" => {
+                    let _ =
+                        crate::integration::command(arguments.iter().map(OsString::from)).unwrap();
+                }
+                _ => {
+                    let args = std::iter::once("wg")
+                        .chain(arguments.iter().copied())
+                        .map(OsString::from)
+                        .collect::<Vec<_>>();
+                    let _ = crate::automation::local_command(&args).unwrap();
+                }
+            }
+            assert_eq!(counts(), (checks + 1, stats + 1, reads), "{arguments:?}");
         }
     }
 

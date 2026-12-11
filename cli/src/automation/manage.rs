@@ -3,10 +3,7 @@ use super::{
     arguments::{Autostart, Health},
     machine::*,
 };
-use crate::{
-    host::{ScheduleInstall, WorkspaceParent, WorkspaceRequest, WorkspaceScope, for_caller},
-    state::{Config, load_keymap},
-};
+use crate::state::{Config, load_keymap};
 use serde_json::{Value, json};
 use std::{env, path::Path, process::Command, time::Duration};
 
@@ -16,7 +13,7 @@ fn required<'a>(obj: &'a Value, key: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("missing {key}").into())
 }
-pub(crate) fn call(args: &[String]) -> Result<Value> {
+fn call(args: &[String]) -> Result<Value> {
     orca(&args.iter().map(String::as_str).collect::<Vec<_>>())
 }
 fn precheck(program: &Path, args: &[&str]) -> String {
@@ -37,13 +34,13 @@ fn precheck(program: &Path, args: &[&str]) -> String {
         quote(&orca_path().to_string_lossy())
     )
 }
-pub(crate) fn installed() -> Result<Vec<Value>> {
+fn installed() -> Result<Vec<Value>> {
     orca(&["agent", "installed"])?["agents"]
         .as_array()
         .cloned()
         .ok_or_else(|| "missing installed agents".into())
 }
-pub(crate) fn create(
+fn create(
     name: &str,
     trigger: &str,
     prompt: &str,
@@ -85,14 +82,13 @@ pub(crate) fn create(
 }
 
 pub fn autostart(args: &Autostart, config: &Config, program: &Path) -> Result<String> {
-    let host = for_caller();
     let dir = &args.dir;
     let here = dir.canonicalize()?.display().to_string();
     let row = &load_keymap(dir)?["run"]["effort"];
     let current = row["autostart"].as_str();
     if args.uninstall {
         if let Some(id) = current {
-            host.remove_schedule(id).into_result()?;
+            orca(&["automations", "remove", id])?;
             save_fields(
                 dir,
                 &[
@@ -139,7 +135,7 @@ pub fn autostart(args: &Autostart, config: &Config, program: &Path) -> Result<St
             result = format!("coordinator settings: {pairs}\n");
         }
         if let Some(id) = current {
-            let shown = host.show_schedule(id).into_result()?;
+            let shown = orca(&["automations", "show", id])?;
             let state = if shown["automation"]["enabled"] == false {
                 "disabled"
             } else {
@@ -160,9 +156,7 @@ pub fn autostart(args: &Autostart, config: &Config, program: &Path) -> Result<St
         if let Some(agent) = settings["agent"].as_str() {
             return Ok(agent.into());
         }
-        Ok(host
-            .installed_agents()
-            .into_result()?
+        Ok(installed()?
             .iter()
             .find(|a| a["default"] == true)
             .and_then(|a| a["id"].as_str())
@@ -188,16 +182,28 @@ pub fn autostart(args: &Autostart, config: &Config, program: &Path) -> Result<St
     };
     let configured_value = if configured { json!(true) } else { Value::Null };
     if let Some(id) = current {
-        let change = configured || row["autostart_configured"] == true;
-        let provider = change.then(provider).transpose()?;
-        let extra = provider.as_deref().map(extra);
-        host.install_schedule(&ScheduleInstall::Edit {
+        let mut args = [
+            "automations",
+            "edit",
             id,
-            precheck: &check,
-            prompt: &prompt,
-            agent: provider.as_deref().zip(extra.as_deref()),
-        })
-        .into_result()?;
+            "--precheck",
+            &check,
+            "--prompt",
+            &prompt,
+            "--enabled",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let change = configured || row["autostart_configured"] == true;
+        if change {
+            let agent = provider()?;
+            args.extend([
+                "--provider".into(),
+                agent.clone(),
+                format!("--extra-agent-args={}", extra(&agent)),
+            ]);
+        }
+        call(&args)?;
         if change {
             save_fields(dir, &[("autostart_configured", configured_value)])?
         }
@@ -205,22 +211,17 @@ pub fn autostart(args: &Autostart, config: &Config, program: &Path) -> Result<St
             "autostart on: automation {id}, every 5 minutes (updated)"
         ));
     }
-    let tree = host
-        .workspace_for(&here)
-        .into_result()?
-        .unwrap_or(Value::Null);
+    let tree = orca(&["worktree", "show", "--worktree", &format!("path:{here}")])?;
     let agent = provider()?;
-    let id = host
-        .install_schedule(&ScheduleInstall::Create {
-            name: &format!("wg coordinator: {}", text(&plan["effort"]["name"])),
-            trigger: "*/5 * * * *",
-            prompt: &prompt,
-            provider: &agent,
-            workspace: required(&tree, "id")?,
-            precheck: &check,
-            extra: &extra(&agent),
-        })
-        .into_result()?;
+    let id = create(
+        &format!("wg coordinator: {}", text(&plan["effort"]["name"])),
+        "*/5 * * * *",
+        &prompt,
+        &agent,
+        required(&tree["worktree"], "id")?,
+        &check,
+        &extra(&agent),
+    )?;
     save_fields(
         dir,
         &[
@@ -250,7 +251,6 @@ fn repo(tree: &Value) -> &str {
 }
 
 pub fn health_schedule(args: &Health, config: &Config, program: &Path) -> Result<String> {
-    let host = for_caller();
     let dir = &args.dir;
     let here = dir.canonicalize()?;
     let km = load_keymap(dir)?;
@@ -260,7 +260,7 @@ pub fn health_schedule(args: &Health, config: &Config, program: &Path) -> Result
     let cfg = &report["config"];
     if args.uninstall {
         if let Some(id) = current {
-            host.remove_schedule(id).into_result()?;
+            orca(&["automations", "remove", id])?;
         }
         save_fields(dir, &[("health_automation", Value::Null)])?;
         let tail = row["health_worktree"]
@@ -281,7 +281,7 @@ pub fn health_schedule(args: &Health, config: &Config, program: &Path) -> Result
         let Some(id) = current else {
             return Ok(format!("health off; {last}"));
         };
-        let shown = host.show_schedule(id).into_result()?;
+        let shown = orca(&["automations", "show", id])?;
         let state = if shown["automation"]["enabled"] == false {
             "disabled"
         } else {
@@ -298,13 +298,11 @@ pub fn health_schedule(args: &Health, config: &Config, program: &Path) -> Result
     let slug = plan["effort"]["slug"]
         .as_str()
         .ok_or("effort.slug is missing in plan.json")?;
-    let listed = host
-        .list_workspaces(WorkspaceScope::Schedule)
-        .into_result()?;
-    if !listed.complete {
+    let listed = orca(&["worktree", "list", "--limit", "10000"])?;
+    if listed["truncated"] == true {
         return Err("orca worktree list is truncated".into());
     }
-    let trees = listed.items;
+    let trees = listed["worktrees"].as_array().ok_or("missing worktrees")?;
     let core = trees
         .iter()
         .find(|t| {
@@ -331,23 +329,27 @@ pub fn health_schedule(args: &Health, config: &Config, program: &Path) -> Result
         } else {
             current.trim()
         };
-        host.create_workspace(&WorkspaceRequest {
-            name: &format!("{slug}-health"),
-            branch: &branch,
-            parent: WorkspaceParent::Schedule(required(core, "id")?),
+        orca(&[
+            "worktree",
+            "create",
+            "--name",
+            &format!("{slug}-health"),
+            "--branch",
+            &branch,
+            "--parent-worktree",
+            &format!("id:{}", required(core, "id")?),
+            "--base-branch",
             base,
-            setup: "skip",
-        })
-        .into_result()?
-        .details
+            "--setup",
+            "skip",
+        ])?["worktree"]
+            .clone()
     };
     let worktree = std::path::absolute(required(&tree, "path")?)?
         .display()
         .to_string();
     let agent = required(cfg, "health_agent")?;
-    let mut agents = host
-        .installed_agents()
-        .into_result()?
+    let mut agents = installed()?
         .iter()
         .filter_map(|a| a["id"].as_str().map(String::from))
         .collect::<Vec<_>>();
@@ -367,29 +369,30 @@ pub fn health_schedule(args: &Health, config: &Config, program: &Path) -> Result
     let check = precheck(program, &["health", &here, "--due"]);
     let prompt = health_prompt(&here, &worktree);
     if let Some(id) = current {
-        host.install_schedule(&ScheduleInstall::Edit {
+        orca(&[
+            "automations",
+            "edit",
             id,
-            precheck: &check,
-            prompt: &prompt,
-            agent: None,
-        })
-        .into_result()?;
+            "--precheck",
+            &check,
+            "--prompt",
+            &prompt,
+            "--enabled",
+        ])?;
         save_fields(dir, &[("health_worktree", json!(worktree))])?;
         return Ok(format!(
             "health on: automation {id}, each hour (updated), worktree {worktree}"
         ));
     }
-    let id = host
-        .install_schedule(&ScheduleInstall::Create {
-            name: &format!("wg health: {}", text(&plan["effort"]["name"])),
-            trigger: "0 * * * *",
-            prompt: &prompt,
-            provider: agent,
-            workspace: required(&tree, "id")?,
-            precheck: &check,
-            extra: "",
-        })
-        .into_result()?;
+    let id = create(
+        &format!("wg health: {}", text(&plan["effort"]["name"])),
+        "0 * * * *",
+        &prompt,
+        agent,
+        required(&tree, "id")?,
+        &check,
+        "",
+    )?;
     save_fields(
         dir,
         &[

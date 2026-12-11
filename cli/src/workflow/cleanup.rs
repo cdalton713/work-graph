@@ -1,6 +1,6 @@
 //! Remove settled worktrees by Orca ID. Keep branches and live or dirty worktrees.
 use super::*;
-use crate::host::{WorkspaceScope, for_caller};
+use crate::host::for_cleanup;
 use crate::state::{PlanLock, load_keymap};
 use serde::Deserialize;
 use std::{
@@ -49,7 +49,7 @@ fn remove(tree: &Tree, label: &str, dry: bool) -> Result<(), String> {
         return Err("it has uncommitted changes".into());
     }
     if !dry {
-        for_caller()
+        for_cleanup()
             .remove_workspace(&tree.id)
             .into_result()
             .map_err(|err| err.to_string())?;
@@ -117,15 +117,17 @@ fn cleanup(
     if let Some((k, s)) = target {
         statuses.insert(k.into(), s.into());
     }
-    let list = for_caller()
-        .list_workspaces(WorkspaceScope::Cleanup)
+    let list = for_cleanup()
+        .list_workspaces(dir)
         .into_result()
         .map_err(|err| err.to_string())?;
     if !list.complete {
         return Err("orca worktree list is truncated".into());
     }
-    let mut trees: Vec<Tree> =
-        serde_json::from_value(Value::Array(list.items)).map_err(|e| e.to_string())?;
+    let mut trees: Vec<Tree> = serde_json::from_value(Value::Array(
+        list.items.into_iter().map(|tree| tree.details).collect(),
+    ))
+    .map_err(|e| e.to_string())?;
     let nodes = plan["nodes"].as_array().ok_or("missing nodes")?;
     let mut lanes: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     let mut keys = BTreeSet::new();

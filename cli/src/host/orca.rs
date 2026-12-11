@@ -1,14 +1,25 @@
 use super::*;
 use crate::{
-    automation::{activity, live_loop, machine, manage, notices, precheck, sender},
+    automation::{
+        activity,
+        arguments::{Autostart, Health},
+        machine, manage, notices, precheck, sender,
+    },
     diagnostics::services,
     jobs::{launch, worktree},
     providers::collaboration,
     workflow::cleanup,
 };
-use std::fmt::Write as _;
+use std::{cell::Cell, fmt::Write as _};
 
-struct Orca;
+pub(super) enum Orca {
+    Dispatch,
+    Workflow,
+    Cleanup,
+}
+
+pub(super) const WORKFLOW: Orca = Orca::Workflow;
+pub(super) const CLEANUP: Orca = Orca::Cleanup;
 
 pub(super) const ENTRY: HostEntry = HostEntry {
     name: "orca",
@@ -17,7 +28,7 @@ pub(super) const ENTRY: HostEntry = HostEntry {
             .iter()
             .any(|key| env::var_os(key).is_some_and(|value| !value.is_empty()))
     },
-    host: &Orca,
+    host: &Orca::Dispatch,
     row_binding: |row| row.get("worktree").filter(|id| id.is_string()).cloned(),
     agent_kind: shared_agent_kind,
     skill_reference: "references/host-orca.md",
@@ -39,50 +50,13 @@ fn write<T, E: std::fmt::Display>(result: Result<T, E>) -> Outcome<T> {
     }
 }
 
-fn start_args(request: &StartRequest<'_>) -> Vec<String> {
-    let row = request.row;
-    let location = if let Some(id) = row["worktree"].as_str() {
-        format!("id:{id}")
-    } else if let Some(path) = row["path"].as_str() {
-        format!("path:{path}")
-    } else {
-        "id:<child-id>".into()
-    };
-    let mut args = [
-        "orchestration",
-        "worker-start",
-        "--spec-file",
-        request.spec,
-        "--task-title",
-        request.title,
-        "--worktree",
-        &location,
-        "--agent",
-        request.agent,
-        "--environment",
-        "local",
-    ]
-    .map(str::to_owned)
-    .to_vec();
-    for field in ["model", "effort"] {
-        if let Some(value) = row[field].as_str() {
-            args.extend([format!("--{field}"), value.into()]);
+impl Workspace {
+    fn from_details(details: Value) -> Self {
+        Self {
+            details,
+            local_path: None,
         }
     }
-    args
-}
-
-fn follow_up_args(request: &FollowUp<'_>) -> Vec<String> {
-    vec![
-        "orchestration".into(),
-        "send".into(),
-        "--to".into(),
-        format!("dispatch:{}", request.dispatch),
-        "--subject".into(),
-        request.subject.into(),
-        "--body-file".into(),
-        request.spec.to_string_lossy().into_owned(),
-    ]
 }
 
 impl Host for Orca {
@@ -90,36 +64,46 @@ impl Host for Orca {
         ENTRY.name
     }
 
-    fn list_workspaces(&self, scope: WorkspaceScope) -> Outcome<Inventory<Value>> {
+    fn list_workspaces(&self, _repo: &Path) -> Outcome<Inventory<Workspace>> {
         let list = || -> machine::Result<_> {
             let args = ["worktree", "list", "--limit", "10000"];
-            let mut response = match scope {
-                WorkspaceScope::Dispatch => worktree::request(&args)?,
-                WorkspaceScope::Workflow | WorkspaceScope::Cleanup => cleanup::orca(&args)?,
-                WorkspaceScope::Schedule => machine::orca(&args)?,
+            let mut response = match self {
+                Self::Dispatch => worktree::request(&args)?,
+                Self::Workflow | Self::Cleanup => cleanup::orca(&args)?,
             };
             let complete = response["truncated"] != true;
             let items = if !complete {
                 Vec::new()
             } else {
-                match (response.get_mut("worktrees").map(Value::take), scope) {
+                match (response.get_mut("worktrees").map(Value::take), self) {
                     (Some(Value::Array(items)), _) => items,
-                    (value, WorkspaceScope::Cleanup) => {
-                        serde_json::from_value(value.unwrap_or_default())?
-                    }
-                    (_, WorkspaceScope::Dispatch) => return Err("expected an array".into()),
+                    (value, Self::Cleanup) => serde_json::from_value(value.unwrap_or_default())?,
+                    (_, Self::Dispatch) => return Err("expected an array".into()),
                     _ => return Err("missing worktrees".into()),
                 }
             };
-            Ok(Inventory { complete, items })
+            Ok(Inventory {
+                complete,
+                items: items.into_iter().map(Workspace::from_details).collect(),
+            })
         };
         read(list())
     }
 
-    fn workspace_for(&self, path: &str) -> Outcome<Option<Value>> {
+    fn workspace_for(&self, path: &Path) -> Outcome<Option<Workspace>> {
         read(
-            machine::orca(&["worktree", "show", "--worktree", &format!("path:{path}")])
-                .map(|mut reply| reply.get_mut("worktree").map(Value::take)),
+            machine::orca(&[
+                "worktree",
+                "show",
+                "--worktree",
+                &format!("path:{}", path.display()),
+            ])
+            .map(|mut reply| {
+                reply
+                    .get_mut("worktree")
+                    .map(Value::take)
+                    .map(Workspace::from_details)
+            }),
         )
     }
 
@@ -143,22 +127,6 @@ impl Host for Orca {
                     ),
                 );
             }
-            WorkspaceParent::Schedule(id) => machine::orca(&[
-                "worktree",
-                "create",
-                "--name",
-                name,
-                "--branch",
-                branch,
-                "--parent-worktree",
-                &format!("id:{id}"),
-                "--base-branch",
-                base,
-                "--setup",
-                setup,
-            ])
-            .map(|mut reply| reply["worktree"].take())
-            .map_err(|err| err.to_string()),
         };
         write(result.map(|details| Workspace {
             details,
@@ -166,7 +134,7 @@ impl Host for Orca {
         }))
     }
 
-    fn name_workspace(&self, scope: WorkspaceScope, id: &str, display: &str) -> Outcome<()> {
+    fn name_workspace(&self, id: &str, display: &str) -> Outcome<()> {
         let args = [
             "worktree",
             "set",
@@ -176,10 +144,9 @@ impl Host for Orca {
             display,
         ];
         write(
-            match scope {
-                WorkspaceScope::Dispatch => worktree::request(&args),
-                WorkspaceScope::Workflow | WorkspaceScope::Cleanup => cleanup::orca(&args),
-                WorkspaceScope::Schedule => machine::orca(&args).map_err(|err| err.to_string()),
+            match self {
+                Self::Dispatch => worktree::request(&args),
+                Self::Workflow | Self::Cleanup => cleanup::orca(&args),
             }
             .map(|_| ()),
         )
@@ -199,7 +166,8 @@ impl Host for Orca {
             StartKind::Dispatch => ("dispatch", "start"),
             StartKind::Claim => ("claim", "send"),
         };
-        launch::launch(ctx, key, command, step, request.row, start_args(request))
+        let args = launch::start_args(request.row, request.spec, request.title)?;
+        launch::launch(ctx, key, command, step, request.row, args)
     }
 
     fn follow_up(
@@ -214,7 +182,7 @@ impl Host for Orca {
             "claim",
             "send",
             request.row,
-            follow_up_args(request),
+            (request.orca_args)(request),
         )
     }
 
@@ -232,6 +200,9 @@ impl Host for Orca {
         let mut text = format!(
             "branch {branch} on {lower}{tracking}\nRun these in order. Each <...> is an id or a path from Orca's output:\n  orca worktree list --json    # find the coordinator at {plan_dir}\n"
         );
+        let Some(child) = request.child else {
+            return text;
+        };
         if let Some(lane) = &request.lane {
             let stack = quote(lane.name);
             let stack_branch = quote(lane.branch);
@@ -242,7 +213,7 @@ impl Host for Orca {
         }
         writeln!(text,
             "  orca worktree create --name {} --branch {branch} --base-branch {lower} --parent-worktree id:<parent-id> --setup run --json",
-            quote(request.child)
+            quote(child)
         ).unwrap();
         writeln!(
             text,
@@ -271,13 +242,16 @@ impl Host for Orca {
 
         let (spec, args, extra) = match command {
             WorkerCommand::Start(request) => (
-                std::borrow::Cow::Borrowed(request.spec),
-                start_args(request),
+                request.spec.to_string_lossy(),
+                launch::start_args(request.row, request.spec, request.title)
+                    .expect("validated worker start request"),
                 " worktree=<worktree-id> run_id=<run_id>",
             ),
-            WorkerCommand::FollowUp(request) => {
-                (request.spec.to_string_lossy(), follow_up_args(request), "")
-            }
+            WorkerCommand::FollowUp(request) => (
+                request.spec.to_string_lossy(),
+                (request.orca_args)(request),
+                "",
+            ),
         };
         let command = args
             .iter()
@@ -321,91 +295,189 @@ impl Host for Orca {
         Outcome::Done(notices::asks(effort))
     }
 
-    fn reply(&self, ask: &Ask<'_>, body: &str) -> io::Result<Outcome<()>> {
-        Ok(write(live_loop::reply(ask.id, ask.run, body)?.and_then(
-            |out| {
-                if out.status.success() {
-                    Ok(())
-                } else {
-                    Err(machine::process_error(&out).into())
-                }
-            },
-        )))
-    }
-
     fn deliver_page_reply(&self, effort: &Effort<'_>, reply: &Value) -> Value {
         sender::deliver(effort, reply)
     }
 
-    fn installed_agents(&self) -> Outcome<Vec<Value>> {
-        read(manage::installed())
+    fn install_schedule(
+        &self,
+        kind: ScheduleKind,
+        effort: &EffortRef<'_>,
+    ) -> Result<String, String> {
+        schedule(kind, effort, true, false)
     }
 
-    fn install_schedule(&self, request: &ScheduleInstall<'_>) -> Outcome<String> {
-        write(match request {
-            ScheduleInstall::Create {
-                name,
-                trigger,
-                prompt,
-                provider,
-                workspace,
-                precheck,
-                extra,
-            } => manage::create(name, trigger, prompt, provider, workspace, precheck, extra),
-            ScheduleInstall::Edit {
-                id,
-                precheck,
-                prompt,
-                agent,
-            } => {
-                let args = [
-                    "automations",
-                    "edit",
-                    id,
-                    "--precheck",
-                    precheck,
-                    "--prompt",
-                    prompt,
-                    "--enabled",
-                ];
-                if let Some((agent, extra)) = agent {
-                    let mut args = args.map(str::to_owned).to_vec();
-                    args.extend([
-                        "--provider".into(),
-                        (*agent).into(),
-                        format!("--extra-agent-args={extra}"),
-                    ]);
-                    manage::call(&args)
+    fn show_schedule(&self, kind: ScheduleKind, effort: &EffortRef<'_>) -> Result<String, String> {
+        schedule(kind, effort, false, false)
+    }
+
+    fn remove_schedule(
+        &self,
+        kind: ScheduleKind,
+        effort: &EffortRef<'_>,
+    ) -> Result<String, String> {
+        schedule(kind, effort, false, true)
+    }
+}
+
+fn schedule(
+    kind: ScheduleKind,
+    effort: &EffortRef<'_>,
+    install: bool,
+    uninstall: bool,
+) -> Result<String, String> {
+    match kind {
+        ScheduleKind::Autostart => manage::autostart(
+            &Autostart {
+                dir: effort.dir.into(),
+                install,
+                uninstall,
+                agent: effort.agent.map(str::to_owned),
+                model: effort.model.map(str::to_owned),
+                effort: effort.effort.map(str::to_owned),
+            },
+            effort.config,
+            effort.program,
+        ),
+        ScheduleKind::Health => manage::health_schedule(
+            &Health {
+                dir: effort.dir.into(),
+                install,
+                uninstall,
+                due: false,
+                report: None,
+            },
+            effort.config,
+            effort.program,
+        ),
+    }
+    .map_err(|error| error.to_string())
+}
+
+// This context belongs to the Orca plugin code. The Host method accepts only approval.
+struct SenderInstall<'a> {
+    dir: &'a Path,
+    label: &'a str,
+    status: Cell<u8>,
+}
+
+impl Host for SenderInstall<'_> {
+    fn name(&self) -> &'static str {
+        ENTRY.name
+    }
+
+    fn install_sender(&self, approve: Option<&str>) -> Result<String, String> {
+        let status = activity::plugin(
+            self.dir,
+            self.label,
+            false,
+            approve,
+            &mut std::io::stdout().lock(),
+        )
+        .map_err(|error| error.to_string())?;
+        self.status.set(status);
+        Ok(String::new())
+    }
+}
+
+pub(crate) fn install_sender(
+    dir: &Path,
+    label: &str,
+    approve: Option<&str>,
+) -> machine::Result<u8> {
+    let orca = SenderInstall {
+        dir,
+        label,
+        status: Cell::new(0),
+    };
+    let selected = for_caller();
+    let host: &dyn Host = if selected.name() == ENTRY.name {
+        &orca
+    } else {
+        selected
+    };
+    let message = host.install_sender(approve)?;
+    if !message.is_empty() {
+        println!("{message}");
+    }
+    Ok(orca.status.get())
+}
+
+struct SenderStatus<'a> {
+    dir: Option<&'a Path>,
+    config: &'a Config,
+    settings: &'a Value,
+    resources: Option<&'a Path>,
+}
+
+impl Host for SenderStatus<'_> {
+    fn name(&self) -> &'static str {
+        ENTRY.name
+    }
+
+    fn sender_status(&self) -> Lines {
+        services::sender_status(self.dir, self.config, self.settings, self.resources)
+    }
+}
+
+pub(crate) fn sender_status(
+    dir: Option<&Path>,
+    config: &Config,
+    settings: &Value,
+    resources: Option<&Path>,
+) -> Lines {
+    let selected = for_caller();
+    let orca = SenderStatus {
+        dir,
+        config,
+        settings,
+        resources,
+    };
+    let host: &dyn Host = if selected.name() == ENTRY.name {
+        &orca
+    } else {
+        selected
+    };
+    host.sender_status()
+}
+
+struct Reply<'a, F> {
+    send: &'a F,
+}
+
+impl<F> Host for Reply<'_, F>
+where
+    F: Fn(&str) -> io::Result<machine::Result<std::process::Output>>,
+{
+    fn name(&self) -> &'static str {
+        ENTRY.name
+    }
+
+    fn reply(&self, _ask: &Ask<'_>, body: &str) -> Outcome<MsgRef> {
+        match (self.send)(body) {
+            Err(error) => Outcome::Unavailable(error.into()),
+            Ok(result) => write(result.and_then(|out| {
+                if out.status.success() {
+                    Ok(None)
                 } else {
-                    machine::orca(&args)
+                    Err(machine::process_error(&out).into())
                 }
-                .map(|_| (*id).to_owned())
-            }
-        })
+            })),
+        }
     }
+}
 
-    fn show_schedule(&self, id: &str) -> Outcome<Value> {
-        read(machine::orca(&["automations", "show", id]))
-    }
-
-    fn remove_schedule(&self, id: &str) -> Outcome<()> {
-        write(machine::orca(&["automations", "remove", id]).map(|_| ()))
-    }
-
-    fn sender_status(&self, probe: SenderProbe<'_>) -> Outcome<Option<Value>> {
-        read(match probe {
-            SenderProbe::Registration => services::plugin(),
-            SenderProbe::Bundle(folder) => machine::orca(&["plugin", "inspect", folder]).map(Some),
-        })
-    }
-
-    fn install_sender(&self, request: &SenderInstall<'_>, out: &mut dyn Write) -> Outcome<u8> {
-        write(activity::plugin(
-            request.dir,
-            request.label,
-            request.uninstall,
-            request.approval,
-            out,
-        ))
-    }
+pub(crate) fn reply(
+    ask: &Ask<'_>,
+    body: &str,
+    send: impl Fn(&str) -> io::Result<machine::Result<std::process::Output>>,
+) -> Outcome<MsgRef> {
+    let selected = for_caller();
+    let orca = Reply { send: &send };
+    let host: &dyn Host = if selected.name() == ENTRY.name {
+        &orca
+    } else {
+        selected
+    };
+    host.reply(ask, body)
 }

@@ -2,7 +2,7 @@
 use super::{activity, arguments::Agents, machine::*, production::Effort};
 use crate::{
     ConfigProvider,
-    host::{Scope, SenderInstall, for_caller},
+    host::{Scope, for_caller},
     linear::Installation,
     page::{link::Link, page_credential},
     providers::PageSettings,
@@ -290,23 +290,18 @@ fn plugin_folder() -> Result<PathBuf> {
 pub(super) fn run(args: &Agents) -> Result<u8> {
     let install = Installation::load()?;
     if args.install || args.uninstall {
-        let _hosts = crate::host::installed();
-        let dir = if args.uninstall {
-            PathBuf::new()
-        } else {
-            plugin_folder()?
-        };
-        return for_caller()
-            .install_sender(
-                &SenderInstall {
-                    dir: &dir,
-                    label: text(&install.config.settings()["tick_label"]),
-                    uninstall: args.uninstall,
-                    approval: args.approve.as_deref(),
-                },
+        crate::host::gate();
+        let label = text(&install.config.settings()["tick_label"]);
+        if args.uninstall {
+            return activity::plugin(
+                PathBuf::new().as_path(),
+                label,
+                true,
+                args.approve.as_deref(),
                 &mut std::io::stdout().lock(),
-            )
-            .into_result();
+            );
+        }
+        return crate::host::install_sender(&plugin_folder()?, label, args.approve.as_deref());
     }
     let mut beats: HashMap<PathBuf, activity::Heartbeat> = HashMap::new();
     let mut unsupported = HashSet::new();
@@ -319,7 +314,7 @@ pub(super) fn run(args: &Agents) -> Result<u8> {
         args.wait,
         &env::current_exe()?,
         || {
-            let _hosts = crate::host::installed();
+            crate::host::gate();
             let host = for_caller();
             let install = Installation::load()?;
             let settings = install.config.settings();

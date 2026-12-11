@@ -1,6 +1,6 @@
 use super::lifecycle::{Context, field};
 use super::*;
-use crate::host::{WorkspaceParent, WorkspaceRequest, WorkspaceScope, for_caller};
+use crate::host::{WorkspaceParent, WorkspaceRequest, for_caller};
 use crate::workflow::Snapshot;
 use serde_json::json;
 use std::collections::HashSet;
@@ -152,7 +152,7 @@ pub(crate) fn request(args: &[&str]) -> Result<Value, String> {
 }
 pub(super) fn path_for_id(id: &str) -> Result<PathBuf, String> {
     let response = for_caller()
-        .list_workspaces(WorkspaceScope::Dispatch)
+        .list_workspaces(Path::new("."))
         .into_result()
         .map_err(|err| err.to_string())?;
     if !response.complete {
@@ -161,6 +161,7 @@ pub(super) fn path_for_id(id: &str) -> Result<PathBuf, String> {
     let tree = response
         .items
         .iter()
+        .map(|tree| &tree.details)
         .find(|tree| tree["id"] == id)
         .ok_or_else(|| format!("no local path for worktree {id}"))?;
     Ok(PathBuf::from(field(tree, "path")?))
@@ -248,13 +249,17 @@ pub(super) fn fetch_shared_parent(dir: &Path, branch: &str) -> Result<(), String
 pub(super) fn prepare(ctx: &Context, k: &str, n: &Names) -> Result<(), String> {
     let host = for_caller();
     let found = host
-        .list_workspaces(WorkspaceScope::Dispatch)
+        .list_workspaces(ctx.dir)
         .into_result()
         .map_err(|err| err.to_string())?;
     if !found.complete {
         return Err("orca worktree list is truncated".into());
     }
-    let trees = found.items;
+    let trees = found
+        .items
+        .into_iter()
+        .map(|tree| tree.details)
+        .collect::<Vec<_>>();
     let dir = ctx.dir.canonicalize().map_err(|e| e.to_string())?;
     let core = trees
         .iter()
@@ -335,7 +340,7 @@ pub(super) fn prepare(ctx: &Context, k: &str, n: &Names) -> Result<(), String> {
         r["step"] = "track".into();
         Ok(())
     })?;
-    host.name_workspace(WorkspaceScope::Dispatch, id, &n.display)
+    host.name_workspace(id, &n.display)
         .into_result()
         .map_err(|err| err.to_string())?;
     if !tracked(&path, n) {

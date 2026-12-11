@@ -15,34 +15,6 @@ use std::{
     time::Duration,
 };
 
-pub(crate) fn reply(
-    ask: &str,
-    run: Option<&str>,
-    body: &str,
-) -> std::io::Result<Result<std::process::Output>> {
-    let mut input = tempfile::tempfile()?;
-    std::io::Write::write_all(&mut input, body.as_bytes())?;
-    std::io::Seek::rewind(&mut input)?;
-    let mut cmd = std::process::Command::new(orca_path());
-    cmd.args([
-        "orchestration",
-        "reply",
-        "--id",
-        ask,
-        "--body-file",
-        "-",
-        "--json",
-    ]);
-    if let Some(run) = run {
-        cmd.args(["--run", run]);
-    }
-    Ok(capture_with_input(
-        &mut cmd,
-        Duration::from_secs(30),
-        input.into(),
-    ))
-}
-
 fn note(a: &mut Actions, l: &str, s: String) {
     a.lines.push((l.into(), s))
 }
@@ -387,11 +359,36 @@ impl Run<'_> {
                     let run = payload["run"]
                         .as_str()
                         .or_else(|| asks.iter().find(|q| q["id"] == ask)?.get("run")?.as_str());
-                    match crate::host::for_caller()
-                        .reply(&crate::host::Ask { id: ask, run }, body)?
-                        .into_result()
-                    {
-                        Ok(()) => {
+                    let orca_reply = |body: &str| {
+                        let mut input = tempfile::tempfile()?;
+                        std::io::Write::write_all(&mut input, body.as_bytes())?;
+                        std::io::Seek::rewind(&mut input)?;
+                        let mut cmd = std::process::Command::new(orca_path());
+                        cmd.args([
+                            "orchestration",
+                            "reply",
+                            "--id",
+                            ask,
+                            "--body-file",
+                            "-",
+                            "--json",
+                        ]);
+                        if let Some(run) = run {
+                            cmd.args(["--run", run]);
+                        }
+                        Ok(capture_with_input(
+                            &mut cmd,
+                            Duration::from_secs(30),
+                            input.into(),
+                        ))
+                    };
+                    let reply =
+                        crate::host::reply(&crate::host::Ask { id: ask, run }, body, orca_reply);
+                    if let crate::host::Outcome::Unavailable(error) = reply {
+                        return Err(error);
+                    }
+                    match reply.into_result() {
+                        Ok(_) => {
                             extra.push(("note".into(), format!("replied {key} {issue}: {body}")))
                         }
                         Err(err) => {

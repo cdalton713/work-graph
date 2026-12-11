@@ -222,7 +222,7 @@ fn schedules(dirs: &BTreeSet<PathBuf>, hourly: bool) -> Result<Lines> {
             machine::quote(&dir.to_string_lossy())
         );
         let title = format!("{name} {}: automation {id}", dir.display());
-        let shown = match crate::host::for_caller().show_schedule(id).into_result() {
+        let shown = match machine::orca(&["automations", "show", id]) {
             Ok(result) => result,
             Err(e) => {
                 lines.push(line("FAIL", format!("{title}: {e}; {fix}")));
@@ -311,7 +311,7 @@ pub(crate) fn collect_ordered(
     before_effort: Lines,
     fetch: impl FnOnce(&Value) -> Result<BTreeMap<String, MappedIssue>>,
 ) -> Lines {
-    let _hosts = crate::host::installed();
+    crate::host::gate();
     let hosted = hosted::inspect(dir, plan, install).unwrap_or_else(|e| hosted::Hosted {
         page: vec![failure("hosted diagnostics", e)],
         ..Default::default()

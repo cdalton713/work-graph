@@ -263,7 +263,7 @@ pub fn plugin(
     label: &str,
     uninstall: bool,
     approval: Option<&str>,
-    out: &mut dyn Write,
+    out: &mut impl Write,
 ) -> Result<u8> {
     let label = format!("{label}.agents");
     let legacy = home()?

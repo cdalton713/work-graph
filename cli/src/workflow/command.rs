@@ -86,9 +86,15 @@ pub fn command() -> ExitCode {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn run_test_command(args: &[&str]) {
+    let args = Args::parse_from(std::iter::once("wg").chain(args.iter().copied()));
+    let _ = execute(args.verb);
+}
+
 fn execute(verb: Verb) -> Result<u8, String> {
     if matches!(verb, Verb::Load { .. } | Verb::Move { .. }) {
-        let _hosts = crate::host::installed();
+        crate::host::gate();
     }
     let installation = Installation::load()?;
     let dir = match &verb {

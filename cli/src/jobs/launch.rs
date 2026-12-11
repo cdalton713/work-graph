@@ -163,6 +163,38 @@ fn apply_worker_settings(ctx: &Context, row: &Value) {
         eprintln!("warning: worker_settings: {error}; the worker starts without them");
     }
 }
+pub(crate) fn start_args(row: &Value, spec: &Path, title: &str) -> Result<Vec<String>, String> {
+    let location = if let Some(id) = row["worktree"].as_str() {
+        format!("id:{id}")
+    } else if let Some(path) = row["path"].as_str() {
+        format!("path:{path}")
+    } else {
+        "id:<child-id>".into()
+    };
+    let mut args = [
+        "orchestration",
+        "worker-start",
+        "--spec-file",
+        spec.to_str().ok_or("invalid spec path")?,
+        "--task-title",
+        title,
+        "--worktree",
+        &location,
+        "--agent",
+        field(row, "agent")?,
+        "--environment",
+        "local",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    for f in ["model", "effort"] {
+        if let Some(v) = row[f].as_str() {
+            args.extend([format!("--{f}"), v.into()]);
+        }
+    }
+    Ok(args)
+}
+
 fn refused_start(ctx: &Context, k: &str, cmd: &str, step: &str) -> Result<(), String> {
     ctx.change(k, cmd, |r| {
         if step == "start" {
@@ -430,12 +462,11 @@ pub(super) fn dispatch(
             })?;
             let lane_branch;
             let lane_base;
-            let lane = if node["kind"] != "spike" {
-                lane_branch = format!(
-                    "{}{}",
-                    field(ctx.install.config.settings(), "branch_prefix")?,
-                    n.stack
-                );
+            let prefix = (node["kind"] != "spike")
+                .then(|| field(ctx.install.config.settings(), "branch_prefix"))
+                .transpose();
+            let lane = if let Ok(Some(prefix)) = prefix {
+                lane_branch = format!("{}{}", prefix, n.stack);
                 lane_base = if n.lower.starts_with("origin/") {
                     n.lower.clone()
                 } else {
@@ -457,11 +488,12 @@ pub(super) fn dispatch(
                     branch: &n.branch,
                     lower: &n.lower,
                     lane,
-                    child: &n.child,
+                    child: prefix.is_ok().then_some(n.child.as_str()),
                     display: &n.display,
                     stax_parent: n.track.then_some(n.parent.as_str()),
                 })
             );
+            prefix?;
             return Ok(0);
         }
         let retry = row["retry_request"].is_string();
@@ -992,6 +1024,18 @@ pub(super) fn claim(
             dispatch: field(&row, "dispatch")?,
             spec: &spec,
             subject: &subject,
+            orca_args: |request| {
+                vec![
+                    "orchestration".into(),
+                    "send".into(),
+                    "--to".into(),
+                    format!("dispatch:{}", request.dispatch),
+                    "--subject".into(),
+                    request.subject.into(),
+                    "--body-file".into(),
+                    request.spec.to_string_lossy().into_owned(),
+                ]
+            },
         })
     };
     println!(

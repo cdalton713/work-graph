@@ -165,7 +165,7 @@ pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCo
     };
     let result = (|| -> machine::Result<Option<u8>> {
         if !matches!(&parsed, Operation::Agents(_)) {
-            let _hosts = crate::host::installed();
+            crate::host::gate();
         }
         match parsed {
             Operation::Tick(tick) if tick.install || tick.uninstall => {
@@ -182,10 +182,12 @@ pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCo
             Operation::Health(health) if !health.due && health.report.is_none() => {
                 println!(
                     "{}",
-                    manage::health_schedule(
-                        &health,
-                        &crate::state::Config::discover()?,
-                        &machine::scheduled_program()?
+                    schedule(
+                        crate::host::ScheduleKind::Health,
+                        &health.dir,
+                        health.install,
+                        health.uninstall,
+                        [None, None, None],
                     )?
                 );
             }
@@ -214,10 +216,16 @@ pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCo
             Operation::Autostart(auto) => {
                 println!(
                     "{}",
-                    manage::autostart(
-                        &auto,
-                        &crate::state::Config::discover()?,
-                        &machine::scheduled_program()?
+                    schedule(
+                        crate::host::ScheduleKind::Autostart,
+                        &auto.dir,
+                        auto.install,
+                        auto.uninstall,
+                        [
+                            auto.agent.as_deref(),
+                            auto.model.as_deref(),
+                            auto.effort.as_deref()
+                        ],
                     )?
                 );
             }
@@ -240,6 +248,33 @@ pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCo
             Some(ExitCode::from(2))
         }
     }
+}
+
+fn schedule(
+    kind: crate::host::ScheduleKind,
+    dir: &std::path::Path,
+    install: bool,
+    uninstall: bool,
+    [agent, model, effort]: [Option<&str>; 3],
+) -> machine::Result<String> {
+    let config = crate::state::Config::discover()?;
+    let program = machine::scheduled_program()?;
+    let effort = crate::host::EffortRef {
+        dir,
+        config: &config,
+        program: &program,
+        agent,
+        model,
+        effort,
+    };
+    let host = crate::host::for_caller();
+    Ok(if install {
+        host.install_schedule(kind, &effort)
+    } else if uninstall {
+        host.remove_schedule(kind, &effort)
+    } else {
+        host.show_schedule(kind, &effort)
+    }?)
 }
 
 mod actions;

@@ -2,6 +2,8 @@
 use crate::linear::{Client, Installation, LinearHttp, SystemTiming};
 mod command;
 pub use command::command;
+#[cfg(test)]
+pub(crate) use command::run_test_command;
 pub(crate) use command::{archive, ordered};
 
 use serde_json::{Value, json};

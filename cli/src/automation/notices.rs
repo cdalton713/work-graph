@@ -130,7 +130,7 @@ pub(super) fn send(
     Ok(())
 }
 
-pub(super) fn asks(e: &Effort) -> Vec<Value> {
+pub(crate) fn asks(e: &Effort) -> Vec<Value> {
     let rows = e.km["run"]["nodes"]
         .as_object()
         .into_iter()

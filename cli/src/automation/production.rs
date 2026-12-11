@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-pub(super) struct Effort<'a> {
+pub struct Effort<'a> {
     pub install: &'a Installation,
     pub dir: &'a Path,
     pub plan: Value,

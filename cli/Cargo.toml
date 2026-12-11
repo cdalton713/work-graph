@@ -43,6 +43,7 @@ path = "../tests/cli-parity/workflow.rs"
 
 [features]
 update-fixture = []
+testhost = []
 
 [[test]]
 name = "jobs"

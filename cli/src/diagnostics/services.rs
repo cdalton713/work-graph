@@ -153,6 +153,23 @@ pub(super) fn inspect(dir: Option<&Path>, config: &crate::state::Config) -> Resu
         ),
         Err(e) => line("warn", format!("installation: {e}")),
     });
+    let context = crate::host::SenderContext {
+        dir,
+        config,
+        settings,
+        resources: resources.as_deref().ok(),
+    };
+    lines.extend(crate::host::for_caller().sender_status(&context));
+    Ok(lines)
+}
+
+pub(crate) fn sender_status(
+    dir: Option<&Path>,
+    config: &crate::state::Config,
+    settings: &Value,
+    resources: Option<&Path>,
+) -> Lines {
+    let mut lines = Vec::new();
     let installed = plugin();
     let finding = match &installed {
         Err(e) => line(
@@ -172,7 +189,7 @@ pub(super) fn inspect(dir: Option<&Path>, config: &crate::state::Config) -> Resu
                         "agents: the Orca plugin {key} needs a new approval (wg agents --install)"
                     ),
                 )
-            } else if let Ok(root) = &resources
+            } else if let Some(root) = resources
                 && let Some(folder) = root.join("orca-plugin").to_str()
                 && let Ok(local) = machine::orca(&["plugin", "inspect", folder])
                 && local["contentHash"].is_string()
@@ -208,5 +225,5 @@ pub(super) fn inspect(dir: Option<&Path>, config: &crate::state::Config) -> Resu
         else if ["ORCA_AGENT_SESSION_ID","ORCA_TERMINAL_HANDLE"].iter().any(|k|std::env::var_os(k).is_some_and(|s|!s.is_empty())){line("ok","agent replies: on; this Orca terminal can run the watcher")}
         else if let Ok(Some(p))=installed && p["needsReconsent"]!=true{line("ok",format!("agent replies: on; the Orca plugin {} runs the watcher in an Orca terminal",text(&p["pluginKey"])))}
         else{line("warn","agent replies: on in config; install the Orca plugin (wg agents --install) to take replies")});
-    Ok(lines)
+    lines
 }

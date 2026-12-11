@@ -10,8 +10,8 @@ use std::{
 mod base;
 mod evidence;
 pub(crate) use evidence::full_suite_valid;
-mod launch;
-mod lifecycle;
+pub(crate) mod launch;
+pub(crate) mod lifecycle;
 mod verify;
 
 #[derive(Parser)]
@@ -92,7 +92,19 @@ pub fn command() -> ExitCode {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn run_test_command(args: &[&str]) -> Result<u8, String> {
+    let args = Args::parse_from(std::iter::once("wg").chain(args.iter().copied()));
+    execute(args.command)
+}
+
 fn execute(job: Job) -> Result<u8, String> {
+    if matches!(
+        job,
+        Job::Dispatch { .. } | Job::Claim { .. } | Job::Cleanup { .. }
+    ) {
+        crate::host::gate();
+    }
     let install = Installation::load()?;
     let dir = match &job {
         Job::Dispatch { dir, .. }
@@ -203,7 +215,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 fn list(v: &Value) -> Result<&Vec<Value>, String> {
     v.as_array().ok_or_else(|| "expected an array".to_string())
 }
-mod worktree;
+pub(crate) mod worktree;
 
 fn phase_matches(key: &Value, text: &str) -> bool {
     key.as_str() == Some(text) || key.as_number().is_some_and(|n| n.to_string() == text)

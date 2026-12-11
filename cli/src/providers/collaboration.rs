@@ -31,6 +31,44 @@ fn existing(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
     }
     Ok(None)
 }
+pub(crate) fn create_core_worktree(
+    repo: &Path,
+    name: &str,
+    branch: &str,
+    repo_arg: &str,
+    base: &str,
+) -> Result<PathBuf> {
+    let out = Command::new(env::var_os("ORCA_CLI_COMMAND").unwrap_or_else(|| "orca".into()))
+        .args([
+            "worktree",
+            "create",
+            "--name",
+            name,
+            "--branch",
+            branch,
+            "--repo",
+            repo_arg,
+            "--no-parent",
+            "--base-branch",
+            base,
+            "--setup",
+            "skip",
+            "--json",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into());
+    }
+    let response: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    let created = PathBuf::from(field(&response["result"]["worktree"], "path")?)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if existing(repo, branch)?.as_deref() != Some(created.as_path()) {
+        return Err("unexpected coordinator worktree".into());
+    }
+    Ok(created)
+}
 impl Collaboration for Installation {
     fn lock(&self, dir: &Path) -> Result<Box<dyn LockedEffort + '_>> {
         Ok(Box::new(Effort::open(dir)?))
@@ -41,6 +79,7 @@ impl Collaboration for Installation {
         plan: &Value,
         _membership: &str,
     ) -> Result<(PathBuf, Box<dyn LockedEffort + '_>)> {
+        crate::host::gate();
         let name = format!("{}-core", field(&plan["effort"], "slug")?);
         let branch = format!(
             "{}{}",
@@ -67,38 +106,21 @@ impl Collaboration for Installation {
                         .trim_end()
                 );
                 let target = plan["phases"][0]["target"].as_str().unwrap_or("main");
-                let out =
-                    Command::new(env::var_os("ORCA_CLI_COMMAND").unwrap_or_else(|| "orca".into()))
-                        .args([
-                            "worktree",
-                            "create",
-                            "--name",
-                            &name,
-                            "--branch",
-                            &branch,
-                            "--repo",
-                            &repo_arg,
-                            "--no-parent",
-                            "--base-branch",
-                            &format!("origin/{target}"),
-                            "--setup",
-                            "skip",
-                            "--json",
-                        ])
-                        .output()
-                        .map_err(|e| e.to_string())?;
-                if !out.status.success() {
-                    return Err(String::from_utf8_lossy(&out.stderr).into());
-                }
-                let response: Value =
-                    serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-                let created = PathBuf::from(field(&response["result"]["worktree"], "path")?)
-                    .canonicalize()
-                    .map_err(|e| e.to_string())?;
-                if existing(repo, &branch)?.as_deref() != Some(created.as_path()) {
-                    return Err("unexpected coordinator worktree".into());
-                }
-                created
+                crate::host::for_caller()
+                    .create_workspace(&crate::host::WorkspaceRequest {
+                        name: &name,
+                        branch: &branch,
+                        parent: crate::host::WorkspaceParent::Core {
+                            repo,
+                            selector: &repo_arg,
+                        },
+                        base: &format!("origin/{target}"),
+                        setup: "skip",
+                    })
+                    .into_result()
+                    .map_err(|err| err.to_string())?
+                    .local_path
+                    .ok_or("missing coordinator path")?
             }
         };
         let lock = self.lock(&path)?;

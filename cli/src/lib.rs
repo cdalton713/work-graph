@@ -79,6 +79,7 @@ pub mod state;
 pub mod release;
 pub mod usage;
 
+pub mod host;
 pub mod providers;
 
 pub mod automation;

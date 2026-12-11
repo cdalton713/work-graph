@@ -96,9 +96,9 @@ pub mod arguments;
 pub(crate) mod machine;
 pub mod manage;
 pub mod precheck;
-mod production;
+pub(crate) mod production;
 pub mod scheduled;
-mod sender;
+pub(crate) mod sender;
 
 /// Run machine operations that do not need a live effort connection.
 pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCode> {
@@ -164,6 +164,9 @@ pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCo
         }
     };
     let result = (|| -> machine::Result<Option<u8>> {
+        if !matches!(&parsed, Operation::Agents(_)) {
+            crate::host::gate();
+        }
         match parsed {
             Operation::Tick(tick) if tick.install || tick.uninstall => {
                 let config = crate::state::Config::discover()?.report(None)?;
@@ -179,10 +182,12 @@ pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCo
             Operation::Health(health) if !health.due && health.report.is_none() => {
                 println!(
                     "{}",
-                    manage::health_schedule(
-                        &health,
-                        &crate::state::Config::discover()?,
-                        &machine::scheduled_program()?
+                    schedule(
+                        crate::host::ScheduleKind::Health,
+                        &health.dir,
+                        health.install,
+                        health.uninstall,
+                        [None, None, None],
                     )?
                 );
             }
@@ -211,10 +216,16 @@ pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCo
             Operation::Autostart(auto) => {
                 println!(
                     "{}",
-                    manage::autostart(
-                        &auto,
-                        &crate::state::Config::discover()?,
-                        &machine::scheduled_program()?
+                    schedule(
+                        crate::host::ScheduleKind::Autostart,
+                        &auto.dir,
+                        auto.install,
+                        auto.uninstall,
+                        [
+                            auto.agent.as_deref(),
+                            auto.model.as_deref(),
+                            auto.effort.as_deref()
+                        ],
                     )?
                 );
             }
@@ -239,15 +250,42 @@ pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCo
     }
 }
 
+fn schedule(
+    kind: crate::host::ScheduleKind,
+    dir: &std::path::Path,
+    install: bool,
+    uninstall: bool,
+    [agent, model, effort]: [Option<&str>; 3],
+) -> machine::Result<String> {
+    let config = crate::state::Config::discover()?;
+    let program = machine::scheduled_program()?;
+    let effort = crate::host::EffortRef {
+        dir,
+        config: &config,
+        program: &program,
+        agent,
+        model,
+        effort,
+    };
+    let host = crate::host::for_caller();
+    Ok(if install {
+        host.install_schedule(kind, &effort)
+    } else if uninstall {
+        host.remove_schedule(kind, &effort)
+    } else {
+        host.show_schedule(kind, &effort)
+    }?)
+}
+
 mod actions;
 pub mod activity;
 pub mod findings;
 mod hold;
-mod live_loop;
+pub(crate) mod live_loop;
 mod page_agents;
 mod publish;
 
-mod notices;
+pub(crate) mod notices;
 
 pub(crate) fn joined_next(path: &std::path::Path) -> crate::page::Result<crate::page::Output> {
     let args = arguments::Next {

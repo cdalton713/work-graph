@@ -68,16 +68,34 @@ impl<'a> Coordinator<'a> {
         }))
     }
 
-    pub(super) fn record_launch(&self, agent: &Value) -> Result<()> {
-        if !self.binding.matches(agent) || !self.matches(agent) {
-            return Ok(());
+    pub(super) fn observe_launch(&self, recovered: bool, pane_busy: bool) {
+        if let Err(error) = self.record_launch(recovered, pane_busy) {
+            eprintln!(
+                "warn herdr coordinator {}: cannot record launch: {}",
+                self.binding.name,
+                reason(&error)
+            );
         }
-        if let (Ok(terminal), Some(group)) = (field(agent, "terminal_id"), self.foreground_group()?)
+    }
+
+    fn record_launch(&self, recovered: bool, pane_busy: bool) -> Result<()> {
+        let Some(agent) = self.occupant()?.filter(|agent| {
+            self.matches(agent) && (agent["name"].is_null() || agent["name"] == self.binding.name)
+        }) else {
+            return Ok(());
+        };
+        // A busy reply rejects the request before creating a process. A
+        // different occupant won the race with the empty-pane check.
+        if !pane_busy
+            && let (Ok(terminal), Some(group)) =
+                (field(&agent, "terminal_id"), self.foreground_group()?)
         {
             let mut record = self.read_record()?;
+            // The replacement inherits the consumed attempt. Another name
+            // loss on that process must be reported rather than restarted.
             record["launch"] = json!({
                 "terminal": terminal, "group": group, "pane": self.pane(),
-                "cwd": self.cwd, "at": Utc::now().timestamp()
+                "cwd": self.cwd, "at": Utc::now().timestamp(), "recovered": recovered
             });
             machine::save_state(self.record, &record).map_err(Error::unavailable)?;
         }
@@ -93,7 +111,7 @@ impl<'a> Coordinator<'a> {
     }
 
     pub(super) fn recover(&self) -> Result<bool> {
-        let record = self.read_record()?;
+        let mut record = self.read_record()?;
         let launch = &record["launch"];
         let Some(group) = launch["group"].as_u64().filter(|_| {
             launch["pane"] == self.pane()
@@ -104,11 +122,15 @@ impl<'a> Coordinator<'a> {
         }) else {
             return Ok(false);
         };
+        let terminal = launch["terminal"].clone();
         let matches_launch = |agent: &Value| {
             self.matches(agent)
                 && agent["name"].is_null()
                 && agent["terminal_id"].is_string()
-                && agent["terminal_id"] == launch["terminal"]
+                && agent["terminal_id"] == terminal
+        };
+        let eligible = |agent: &Value| {
+            matches_launch(agent) && matches!(agent["agent_status"].as_str(), Some("idle" | "done"))
         };
         let mut interrupted = false;
         for _ in 0..4 {
@@ -116,10 +138,22 @@ impl<'a> Coordinator<'a> {
             if agent.as_ref().is_some_and(|agent| !matches_launch(agent)) {
                 break;
             }
-            if agent.is_some()
-                && self.foreground_group()? == Some(group)
-                && self.occupant()?.as_ref().is_some_and(matches_launch)
-            {
+            if agent.as_ref().is_some_and(eligible) && self.foreground_group()? == Some(group) {
+                if !interrupted {
+                    if record["launch"]["recovered"] == true {
+                        return Err(Error::Refused(format!(
+                            "agent step: recovery already attempted for pane {}",
+                            self.pane()
+                        )));
+                    }
+                    // Consume recovery before sending input in case the reply
+                    // is lost or the sender exits during the stop.
+                    record["launch"]["recovered"] = json!(true);
+                    machine::save_state(self.record, &record).map_err(Error::unavailable)?;
+                }
+                if !self.occupant()?.as_ref().is_some_and(eligible) {
+                    break;
+                }
                 self.target
                     .invoke(&["agent", "send-keys", self.pane(), "ctrl+c"])?;
                 interrupted = true;
@@ -146,7 +180,7 @@ impl<'a> Coordinator<'a> {
     }
 
     pub(super) fn finish(&self, result: Result<Value>, require_ready: bool) -> Result<Value> {
-        let result = result.and_then(|binding| {
+        let mut result = result.and_then(|binding| {
             let agent = self.target.agent(&self.binding.name)?;
             if agent
                 .as_ref()
@@ -160,29 +194,74 @@ impl<'a> Coordinator<'a> {
                 ))
             }
         });
-        let mut record = self.read_record()?;
-        if result.is_ok() {
-            if record["problem"].is_string() {
-                record
-                    .as_object_mut()
-                    .expect("launch state")
-                    .remove("problem");
-                machine::save_state(self.record, &record).map_err(Error::unavailable)?;
+        let problem = match &result {
+            Ok(_) => None,
+            Err(error) => {
+                let detail = reason(error);
+                let readiness = require_ready || detail == NOT_READY;
+                let anonymous = || {
+                    self.occupant().is_ok_and(|agent| {
+                        agent.is_some_and(|agent| {
+                            agent["name"].is_null() && agent["agent"] == "claude"
+                        })
+                    })
+                };
+                if !readiness && !anonymous() {
+                    return result;
+                }
+                let detail = if readiness && detail != NOT_READY {
+                    format!("{NOT_READY} ({detail})")
+                } else {
+                    detail.to_owned()
+                };
+                let problem = format!(
+                    "herdr coordinator {} in pane {} ({}): {detail}",
+                    self.binding.name,
+                    self.pane(),
+                    self.cwd
+                );
+                if readiness {
+                    result = Err(Error::Unconfirmed(
+                        problem.clone(),
+                        Some(self.binding.name.clone()),
+                    ));
+                }
+                Some(problem)
             }
-        } else if require_ready
-            || matches!(&result, Err(Error::Unconfirmed(reason, _)) if reason == NOT_READY)
-        {
-            let problem = format!(
-                "herdr coordinator {} in pane {} ({}): {NOT_READY}",
+        };
+        if let Err(error) = self.store_problem(problem.as_deref()) {
+            eprintln!(
+                "warn herdr coordinator {}: cannot update startup problem: {}",
                 self.binding.name,
-                self.pane(),
-                self.cwd
+                reason(&error)
             );
-            record["problem"] = json!(problem);
-            machine::save_state(self.record, &record).map_err(Error::unavailable)?;
-            return Err(Error::Unconfirmed(problem, Some(self.binding.name.clone())));
         }
         result
+    }
+
+    fn store_problem(&self, problem: Option<&str>) -> Result<()> {
+        let mut record = self.read_record()?;
+        if record["problem"].as_str() == problem {
+            return Ok(());
+        }
+        if let Some(problem) = problem {
+            record["problem"] = json!(problem);
+        } else {
+            record
+                .as_object_mut()
+                .expect("launch state")
+                .remove("problem");
+        }
+        machine::save_state(self.record, &record).map_err(Error::unavailable)
+    }
+}
+
+fn reason(error: &Error) -> &str {
+    match error {
+        Error::Refused(reason)
+        | Error::Rejected { reason, .. }
+        | Error::Unconfirmed(reason, _)
+        | Error::Unavailable(reason) => reason,
     }
 }
 

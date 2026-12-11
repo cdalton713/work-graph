@@ -470,6 +470,8 @@ decision 17 and F3).
     Inside the herdr adapter: a startup that stops at an unknown dialog (`agent_not_ready`) is reported with the
     screen tail and the step, never answered; if the screen shows the trust dialog, the adapter sets the trust
     entry again once (section 7) and retries the start once.
+    For a coordinator, herdr stops an idle or done anonymous Claude only when it matches the coordinator's
+    recorded launch, then starts it once more under its name.
 *   **Observe.** `herdr agent list` gives name, pane, cwd, state, and title. `said` comes from an `agent read`
     tail, else empty (the page treats it as optional). States: `working` and `blocked` as today; `idle` and
     `done` ready only together with `interactive_ready: true` and the expected name in the expected pane;

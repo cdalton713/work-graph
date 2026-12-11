@@ -156,10 +156,12 @@ if COMMAND == ["tab", "create"]:
     respond(TAB_CREATE)
 
 if COMMAND == ["pane", "process-info"]:
+    if state.get("fail_process_info"):
+        reject("fixture_read_error", "process info unavailable")
     def pane_cwd(reply):
         info = reply["result"]["process_info"]
         info["foreground_processes"][0]["cwd"] = CWD
-        if COORDINATOR and agent and "group" in state:
+        if COORDINATOR and agent and "group" in state and not state.get("stale_row"):
             info["foreground_process_group_id"] = state["group"]
             info["foreground_processes"][0]["pid"] = state["group"]
     if CODEX_DIALOG:
@@ -189,11 +191,11 @@ if COMMAND == ["agent", "send-keys"]:
             save()
             respond("claude-escape")
         assert TAIL == [WORKER, "esc"]
-        state["agent"].update(agent_status="done")
-        for key in ("name", "launch_pending"):
-            del state["agent"][key]
         if SCENARIO == "coordinator-stale-row":
+            state["agent"].pop("name")
             state["stale_row"] = True
+        else:
+            del state["agent"]
         save()
         respond("claude-escape")
     if CODEX_DIALOG and TAIL == [WORKER, "esc"]:
@@ -236,6 +238,7 @@ if COMMAND == ["agent", "start"]:
             save()
             reject("agent_pane_busy", "pane has a foreground process")
         state["retried"] = True
+        state["group"] = 15856
         state["agent"] = dict(
             CAPTURES["claude-blocked-get"]["output"]["result"]["agent"],
             name=WORKER, cwd=CWD,
@@ -243,11 +246,27 @@ if COMMAND == ["agent", "start"]:
         save()
         respond("claude-blocked")
     if COORDINATOR:
+        state["group"] = state.get("group", 15856) + 1
+        if SCENARIO in ("coordinator-name-lost", "coordinator-timeout", "coordinator-repeat-loss"):
+            first_failure = not state.get("relaunch_failed")
+            if first_failure or SCENARIO == "coordinator-repeat-loss":
+                state["relaunch_failed"] = True
+                replacement = dict(CAPTURES["claude-retry"]["output"]["result"]["agent"], cwd=CWD)
+                replacement.pop("name")
+                replacement.pop("interactive_ready")
+                replacement["agent_status"] = "working" if first_failure else "done"
+                state["agent"] = replacement
+                save()
+                if SCENARIO == "coordinator-timeout":
+                    reject("timeout", "timed out waiting for agent startup")
+                reject("agent_name_not_found", "named agent no longer owns the target terminal")
         def relaunched(reply):
             agent = reply["result"]["agent"]
             agent.update(cwd=CWD, name=WORKER)
             if SCENARIO == "coordinator-not-ready":
                 del agent["interactive_ready"]
+            if SCENARIO == "coordinator-record-error":
+                state["fail_process_info"] = True
             state["agent"] = agent
             save()
         respond("claude-retry", relaunched)

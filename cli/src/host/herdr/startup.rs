@@ -87,111 +87,95 @@ pub(super) fn start(request: &Value) -> Result<Value> {
     binding.tab = Some(tab);
     binding.pane = Some(pane.clone());
     let coordinator = Coordinator::new(&target, &binding, kind, cwd, &record);
-    let finish = |result, require_ready| match &coordinator {
-        Some(coordinator) => coordinator.finish(result, require_ready),
-        None => result,
-    };
-    if let Some(agent) = target.agent(&binding.name)? {
-        return finish(existing(&target, &binding, &agent), false);
-    }
-    let recovered = match &coordinator {
-        Some(coordinator) => match coordinator.recover() {
-            Ok(recovered) => recovered,
-            Err(error) => return finish(Err(error), true),
-        },
-        None => false,
-    };
-    if let Err(error) = confirm_empty(&target, &pane)
-        .and_then(|()| wait_shell(&target, &pane, cwd, Duration::from_secs(30)))
-    {
-        return finish(Err(error), recovered);
-    }
-    if let Some(agent) = target.agent(&binding.name)? {
-        return finish(existing(&target, &binding, &agent), recovered);
-    }
-    if let Err(error) = confirm_empty(&target, &pane) {
-        return finish(Err(error), recovered);
-    }
-    let args: Vec<String> = match request.get("args") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(args) => serde_json::from_value(args.clone()).map_err(Error::unavailable)?,
-    };
-    // A running Claude can overwrite its config while the setup script or tab starts.
-    let trust_args = trust_args
-        .filter(|_| kind != "claude" || binding.machine.is_some())
-        .map_or_else(prepare_trust, Ok)?;
-    let launch = |trust_args: &[String]| {
-        let mut command = vec![
-            "agent",
-            "start",
-            &binding.name,
-            "--kind",
-            kind,
-            "--pane",
-            &pane,
-            "--timeout",
-            "60000",
-            "--",
-        ];
-        command.extend(args.iter().map(String::as_str));
-        command.extend(trust_args.iter().map(String::as_str));
-        if let Some(prompt) = request["prompt"].as_str() {
-            command.push(prompt);
+    let mut recovered = false;
+    let result = (|| {
+        if let Some(agent) = target.agent(&binding.name)? {
+            return existing(&target, &binding, &agent);
         }
-        let reply = target.json(&command, Duration::from_secs(65), true);
         if let Some(coordinator) = &coordinator {
-            match &reply {
-                Ok(reply) => coordinator.record_launch(&reply["result"]["agent"])?,
-                // 0.9.5 returns only the code and message for this error.
-                // Read the just-started name to get its terminal identity.
-                Err(error) if error.code("agent_not_ready") => {
-                    if let Some(agent) = target.agent(&binding.name)? {
-                        coordinator.record_launch(&agent)?;
-                    }
+            recovered = coordinator.recover()?;
+        }
+        confirm_empty(&target, &pane)?;
+        wait_shell(&target, &pane, cwd, Duration::from_secs(30))?;
+        if let Some(agent) = target.agent(&binding.name)? {
+            return existing(&target, &binding, &agent);
+        }
+        let args: Vec<String> = match request.get("args") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(args) => serde_json::from_value(args.clone()).map_err(Error::unavailable)?,
+        };
+        // A running Claude can overwrite its config while the setup script or tab starts.
+        let trust_args = trust_args
+            .filter(|_| kind != "claude" || binding.machine.is_some())
+            .map_or_else(prepare_trust, Ok)?;
+        let launch = |trust_args: &[String], recovered| {
+            let mut command = vec![
+                "agent",
+                "start",
+                &binding.name,
+                "--kind",
+                kind,
+                "--pane",
+                &pane,
+                "--timeout",
+                "60000",
+                "--",
+            ];
+            command.extend(args.iter().map(String::as_str));
+            command.extend(trust_args.iter().map(String::as_str));
+            if let Some(prompt) = request["prompt"].as_str() {
+                command.push(prompt);
+            }
+            confirm_empty(&target, &pane)?;
+            let reply = target.json(&command, Duration::from_secs(65), true);
+            if let Some(coordinator) = &coordinator {
+                let busy = reply
+                    .as_ref()
+                    .is_err_and(|error| error.code("agent_pane_busy"));
+                coordinator.observe_launch(recovered, busy);
+            }
+            existing(&target, &binding, &reply?["result"]["agent"])
+        };
+        let result = match launch(&trust_args, recovered) {
+            Err(error) if !recovered && error.code("agent_not_ready") => {
+                retry_trust(&target, &binding, kind, &pane, cwd, || {
+                    launch(&prepare_trust()?, false)
+                })
+            }
+            result => result,
+        };
+        if !recovered
+            && result.is_err()
+            && let Some(coordinator) = &coordinator
+            && coordinator.recover()?
+        {
+            recovered = true;
+            return launch(&prepare_trust()?, true);
+        }
+        match result {
+            Err(Error::Unconfirmed(reason, _)) => {
+                if let Some(agent) = target.agent(&binding.name)? {
+                    return existing(&target, &binding, &agent);
                 }
-                _ => {}
+                if coordinator.is_none() {
+                    confirm_empty(&target, &pane)?;
+                }
+                Err(Error::Unconfirmed(reason, Some(binding.name.clone())))
             }
-        }
-        existing(&target, &binding, &reply?["result"]["agent"])
-    };
-    let result = match launch(&trust_args) {
-        Err(error) if !recovered && error.code("agent_not_ready") => {
-            retry_trust(&target, &binding, kind, &pane, cwd, || {
-                launch(&prepare_trust()?)
-            })
-        }
-        Err(Error::Unconfirmed(reason, _)) => {
-            if let Some(agent) = target.agent(&binding.name)? {
-                return finish(existing(&target, &binding, &agent), recovered);
+            Err(error) if error.code("agent_pane_busy") => {
+                confirm_empty(&target, &pane)?;
+                Err(error)
             }
-            Err(Error::Unconfirmed(reason, Some(binding.name.clone())))
+            result => result,
         }
-        result => result,
-    };
-    if !recovered
-        && result.is_err()
-        && let Some(coordinator) = &coordinator
-    {
-        match coordinator.recover() {
-            Ok(true) => return finish(prepare_trust().and_then(|args| launch(&args)), true),
-            Err(error) => return finish(Err(error), true),
-            Ok(false) => {}
-        }
-    }
-    if result
-        .as_ref()
-        .is_err_and(|error| error.code("agent_pane_busy"))
-        && let Err(error) = confirm_empty(&target, &pane)
-    {
-        return finish(Err(error), recovered);
-    }
+    })();
     let lost_name = result
         .as_ref()
         .is_err_and(|error| error.code("agent_name_not_found"));
-    if coordinator.is_none() && matches!(&result, Err(Error::Unconfirmed(..))) {
-        confirm_empty(&target, &pane)?;
+    match coordinator {
+        Some(coordinator) => coordinator.finish(result, recovered || lost_name),
+        None => result,
     }
-    finish(result, recovered || lost_name)
 }
 
 fn location(tab: &Value, pane: &Value) -> Result<(String, String)> {

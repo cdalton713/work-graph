@@ -248,8 +248,11 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
     for (scenario, launches, cancel) in [
         ("lost", 1, 0),
         ("trust", 2, 1),
-        ("coordinator-name-lost", 2, 2),
-        ("coordinator-not-ready", 2, 2),
+        ("coordinator-name-lost", 3, 2),
+        ("coordinator-timeout", 3, 2),
+        ("coordinator-repeat-loss", 3, 2),
+        ("coordinator-not-ready", 2, 1),
+        ("coordinator-record-error", 2, 1),
         ("coordinator-stale-row", 2, 1),
         ("coordinator-busy", 1, 0),
         ("trust-overwritten", 1, 0),
@@ -469,11 +472,46 @@ fn herdr_start_fixture() {
         }
     }
     match scenario.as_str() {
-        "coordinator-busy" => {
+        "coordinator-name-lost" | "coordinator-timeout" | "coordinator-repeat-loss" => {
+            let expected = if scenario == "coordinator-timeout" {
+                "timed out waiting for agent startup"
+            } else {
+                "coordinator started without herdr readiness"
+            };
             assert!(
-                matches!(result, Outcome::Refused(ref text) if text.contains("pane w5:p2 already contains an agent")),
+                matches!(result, Outcome::Unconfirmed(ref text, _) if text.contains(expected)),
                 "{result:?}"
             );
+            assert_doctor_coordinator_failure(expected);
+
+            let state_file = PathBuf::from(env::var_os("HOME").unwrap()).join("fixture-state.json");
+            let mut state: Value = serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+            assert_eq!(state["agent"]["agent_status"], "working");
+            state["agent"]["agent_status"] = json!("done");
+            fs::write(state_file, state.to_string()).unwrap();
+
+            let retry = host.start_agent(&request);
+            if scenario == "coordinator-repeat-loss" {
+                assert!(matches!(retry, Outcome::Unconfirmed(..)), "{retry:?}");
+                let repeated = host.start_agent(&request);
+                assert!(
+                    matches!(repeated, Outcome::Refused(ref text) if text.contains("recovery already attempted")),
+                    "{repeated:?}"
+                );
+                assert_doctor_coordinator_failure("recovery already attempted");
+            } else {
+                let binding = retry.into_result().unwrap();
+                assert!(host.ready_for_input(&binding));
+                assert!(doctor_coordinator_failures().is_empty());
+            }
+        }
+        "coordinator-busy" => {
+            for result in [result, host.start_agent(&request)] {
+                assert!(
+                    matches!(result, Outcome::Refused(ref text) if text.contains("pane w5:p2 already contains an agent")),
+                    "{result:?}"
+                );
+            }
         }
         "coordinator-not-ready" => {
             let reason = "coordinator started without herdr readiness; wg cannot prompt it";
@@ -481,20 +519,7 @@ fn herdr_start_fixture() {
                 matches!(result, Outcome::Unconfirmed(ref text, _) if text.contains(reason)),
                 "{result:?}"
             );
-            let home = PathBuf::from(env::var_os("HOME").unwrap());
-            fs::write(
-                home.join(".local/state/work-graph/hosts.json"),
-                r#"{"version":1,"hosts":{"herdr":{"sessions":{},"plans":[]}}}"#,
-            )
-            .unwrap();
-            let output = Command::new(env!("CARGO_BIN_EXE_wg"))
-                .args(["doctor"])
-                .env("WG_CONFIG", home.join("config.json"))
-                .env("WG_UI_URL", "http://127.0.0.1:1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(stdout.lines().any(|line| line.starts_with("FAIL herdr coordinator") && line.contains(reason)), "{output:?}");
+            assert_doctor_coordinator_failure(reason);
         }
         "other-dialog" => {
             for result in [result, host.start_agent(&request)] {
@@ -538,6 +563,35 @@ fn herdr_start_fixture() {
             assert_eq!(host.start_agent(&request).into_result().unwrap(), binding);
         }
     }
+}
+
+fn assert_doctor_coordinator_failure(reason: &str) {
+    let failures = doctor_coordinator_failures();
+    assert!(
+        failures.iter().any(|line| line.contains(reason)),
+        "{failures:?}"
+    );
+}
+
+fn doctor_coordinator_failures() -> Vec<String> {
+    let home = PathBuf::from(env::var_os("HOME").unwrap());
+    fs::write(
+        home.join(".local/state/work-graph/hosts.json"),
+        r#"{"version":1,"hosts":{"herdr":{"sessions":{},"plans":[]}}}"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_wg"))
+        .args(["doctor"])
+        .env("WG_CONFIG", home.join("config.json"))
+        .env("WG_UI_URL", "http://127.0.0.1:1")
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with("FAIL herdr coordinator"))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn marked_home(fixture: &Fixture) -> PathBuf {

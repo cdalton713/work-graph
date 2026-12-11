@@ -268,6 +268,10 @@ fn schedule(
         effort,
     };
     let host = crate::host::for_caller();
+    // The Orca implementation checks the keymap it already reads in manage.
+    if host.name() != "orca" {
+        crate::host::check_caller(&crate::state::load_keymap(dir)?)?;
+    }
     Ok(if install {
         host.install_schedule(kind, &effort)
     } else if uninstall {

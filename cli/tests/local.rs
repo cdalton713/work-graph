@@ -366,6 +366,133 @@ fn journal_recovery_and_invalid_graph_match_reference() {
 }
 
 #[test]
+fn hosted_baselines_survive_two_rotations_and_a_torn_generation() {
+    let root = fixture();
+    let dir = root.path();
+    let folder = wgd(dir);
+    let journal = folder.join("journal.jsonl");
+    let previous = folder.join("journal.1.jsonl");
+    let mut original = km(dir);
+    let row = json!({"state":"failed","binding":{"agent_name":"fixture"}});
+    let effort = json!({"autostart":"schedule-1"});
+    original["run"]["hosted"]["testhost"] = json!({"nodes":{"a":row},"effort":effort});
+    fs::write(folder.join("keymap.json"), original.to_string()).unwrap();
+    let invoke = |args: &[&str]| {
+        let output = Command::new(BIN)
+            .env_clear()
+            .env("HOME", dir)
+            .env("WG_CONFIG", dir.join("config"))
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    for wave in ["a", "merge"] {
+        let mut file = fs::OpenOptions::new().write(true).open(&journal).unwrap();
+        use std::io::{Seek, Write};
+        file.seek(std::io::SeekFrom::End(0)).unwrap();
+        file.write_all(&vec![b' '; 5 * 1024 * 1024]).unwrap();
+        file.write_all(b"\n").unwrap();
+        invoke(&["run", "set", ".", "@effort", &format!("wave={wave}")]);
+        let lines = fs::read_to_string(&journal).unwrap();
+        assert!(
+            lines.lines().any(|line| {
+                serde_json::from_str::<Value>(line)
+                    .is_ok_and(|entry| entry["kind"] == "hosted-baseline")
+            }),
+            "{lines}"
+        );
+    }
+    let complete = fs::read_to_string(&journal).unwrap();
+    invoke(&["run", "rebuild", ".", "--apply"]);
+    assert_eq!(km(dir)["run"]["hosted"], original["run"]["hosted"]);
+
+    // Leave the legacy baseline but omit the hosted baseline that the frame promises.
+    fs::write(&previous, complete).unwrap();
+    let torn = [
+        json!({"kind":"hosted-generation","hosts":["testhost"]}),
+        json!({"kind":"baseline","time":"2026-01-01","command":"run set","key":"@baseline",
+               "changes":{},"run":{"effort":{"wave":"torn"},"nodes":{}}}),
+        json!({"kind":"run","time":"2026-01-01","command":"run set","key":"@effort",
+               "changes":{"wave":[null,"also torn"]}}),
+    ]
+    .map(|row| row.to_string())
+    .join("\n");
+    fs::write(&journal, torn).unwrap();
+    invoke(&["run", "rebuild", ".", "--apply"]);
+    assert_eq!(km(dir)["run"]["effort"]["wave"], "merge");
+    assert_eq!(km(dir)["run"]["hosted"], original["run"]["hosted"]);
+}
+
+#[test]
+fn run_reset_deletes_the_selected_hosted_row_without_copying_it_to_orca() {
+    let root = fixture();
+    let dir = root.path();
+    let mut original = km(dir);
+    original["run"]["hosted"]["testhost"]["nodes"]["a"] = json!({"state":"failed"});
+    fs::write(wgd(dir).join("keymap.json"), original.to_string()).unwrap();
+    let records = [
+        json!({"kind":"hosted-generation","hosts":["testhost"]}),
+        json!({"kind":"baseline","time":"2026-01-01","key":"@baseline","changes":{},
+               "run":{"effort":{},"nodes":{}}}),
+        json!({"kind":"hosted-baseline","host":"testhost","nodes":{"a":{"state":"failed"},"merge":{}},
+               "effort":{}}),
+    ];
+    fs::write(
+        wgd(dir).join("journal.jsonl"),
+        records
+            .iter()
+            .map(|record| format!("{record}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    for args in [
+        ["run", "reset", ".", "a"],
+        ["run", "rebuild", ".", "--apply"],
+    ] {
+        let output = Command::new(BIN)
+            .env_clear()
+            .env("HOME", dir)
+            .env("WG_CONFIG", dir.join("config"))
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let actual = km(dir);
+        assert!(actual["run"].get("hosted").is_none());
+        assert!(actual["run"]["nodes"]["a"].is_null());
+    }
+}
+
+#[test]
+fn legacy_fields_stay_in_the_orca_store_across_workflow_writes() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/cli-parity/reference/host_storage_trial.py");
+    assert!(
+        Command::new("python3")
+            .arg("-IB")
+            .arg(fixture)
+            .args(["legacy-rows", BIN])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
 fn contract_write_uses_the_selected_checkout() {
     let root = tempfile::tempdir().unwrap();
     let skill = root.path().join("skills/work-graph");

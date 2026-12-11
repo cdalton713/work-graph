@@ -18,7 +18,16 @@ pub struct Context<'a> {
 }
 impl Context<'_> {
     pub fn km(&self) -> Result<Value, String> {
-        load_keymap(self.dir).map_err(|e| e.to_string())
+        let km = load_keymap(self.dir).map_err(|e| e.to_string())?;
+        Ok(match crate::host::view(&km) {
+            std::borrow::Cow::Owned(view) => view,
+            std::borrow::Cow::Borrowed(_) => km,
+        })
+    }
+    pub(super) fn admitted_keymap(&self) -> Result<Value, String> {
+        let km = load_keymap(self.dir).map_err(|e| e.to_string())?;
+        crate::host::check_caller(&km)?;
+        Ok(km)
     }
     pub fn node(&self, k: &str) -> Result<&Value, String> {
         if Path::new(k).file_name().and_then(|s| s.to_str()) != Some(k) {
@@ -73,7 +82,7 @@ impl Context<'_> {
         f: impl FnOnce(&mut Value) -> Result<(), String>,
     ) -> Result<(), String> {
         let lock = PlanLock::acquire(self.dir, None).map_err(|e| e.to_string())?;
-        let mut km = self.km()?;
+        let mut km = load_keymap(self.dir).map_err(|e| e.to_string())?;
         let before = km.clone();
         f(&mut km)?;
         if before != km {
@@ -90,20 +99,39 @@ impl Context<'_> {
         cmd: &str,
         f: impl FnOnce(&mut Value) -> Result<(), String>,
     ) -> Result<(), String> {
+        self.change_on(k, cmd, None, f)
+    }
+    pub(super) fn change_on(
+        &self,
+        k: &str,
+        cmd: &str,
+        host: Option<&str>,
+        f: impl FnOnce(&mut Value) -> Result<(), String>,
+    ) -> Result<(), String> {
         self.save(cmd, |km| {
-            let row = &mut km["run"]["nodes"][k];
+            let (store, row) = match host {
+                Some("orca") => ("orca", &km["run"]["nodes"][k]),
+                Some(name) => (name, &km["run"]["hosted"][name]["nodes"][k]),
+                None => crate::host::selected_row(km, k),
+            };
+            let store = store.to_owned();
+            let mut row = row.clone();
             if row.is_null() {
-                *row = json!({});
+                row = json!({});
             }
             if !row.is_object() {
                 return Err("invalid run row".into());
             }
-            f(row)
+            if host.is_some_and(|name| name != "orca") && row["binding"].is_null() {
+                row["binding"] = json!({});
+            }
+            f(&mut row)?;
+            crate::host::write_row(km, &store, k, row)
         })
     }
     pub fn refresh_card(&self, k: &str) {
         let result = self.save("card", |km| {
-            let row = km["run"]["nodes"][k].clone();
+            let row = crate::host::selected_row(km, k).1.clone();
             let scope = self.scope()?;
             let mut writer = crate::providers::LinearCards::new(scope, &Value::Null);
             crate::local::refresh_card(self.node(k)?, &mut km["nodes"][k], &row, &mut writer)
@@ -215,7 +243,9 @@ pub(super) fn record(ctx: &Context, k: &str, cmd: &str, fields: &Value) -> Resul
         if !km["nodes"][k].is_object() {
             return Err(format!("{k}: not loaded"));
         }
-        let row = &mut km["run"]["nodes"][k];
+        let (host, row) = crate::host::selected_row(km, k);
+        let host = host.to_owned();
+        let mut row = row.clone();
         if row["state"] == "running" && row["step"] == "receipt" && row["dispatch"] == id {
             return Ok(());
         }
@@ -226,7 +256,10 @@ pub(super) fn record(ctx: &Context, k: &str, cmd: &str, fields: &Value) -> Resul
             ));
         }
         for (field, value) in fields.as_object().ok_or("invalid receipt")? {
-            if field != "run_id" && value.as_str().is_some_and(|s| !s.is_empty()) {
+            if field != "run_id"
+                && (host == "orca" || !matches!(field.as_str(), "host" | "binding"))
+                && value.as_str().is_some_and(|s| !s.is_empty())
+            {
                 row[field] = value.clone();
             }
         }
@@ -242,7 +275,7 @@ pub(super) fn record(ctx: &Context, k: &str, cmd: &str, fields: &Value) -> Resul
         if let Some(run) = fields["run_id"].as_str().filter(|s| !s.is_empty()) {
             km["run"]["effort"]["run_id"] = run.into();
         }
-        Ok(())
+        crate::host::write_row(km, &host, k, row)
     })?;
     receipt(ctx, k, cmd)
 }

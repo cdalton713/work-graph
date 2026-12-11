@@ -119,11 +119,15 @@ fn execute(verb: Verb) -> Result<u8, String> {
         crate::local::metrics::Metrics::read(dir, &plan, &km["run"], human)?.print(dir, &plan)?;
         return Ok(0);
     }
-    crate::page::refresh_workflow(
-        &installation,
-        dir,
-        matches!(verb, Verb::Load { apply: true, .. }),
-    )?;
+    if matches!(verb, Verb::Move { .. }) {
+        crate::page::refresh_admitted(&installation, dir)?;
+    } else {
+        crate::page::refresh_workflow(
+            &installation,
+            dir,
+            matches!(verb, Verb::Load { apply: true, .. }),
+        )?;
+    }
     let plan = installation
         .config
         .load_plan(dir)
@@ -305,6 +309,8 @@ fn print_status(
     snap: &Snapshot,
     phase: Option<&str>,
 ) -> Result<(), String> {
+    let view = crate::host::view(km);
+    let km = view.as_ref();
     for n in ordered(plan)? {
         let ph = display(&n["phase"]);
         if phase.is_some_and(|p| p != ph) {
@@ -358,6 +364,7 @@ pub(super) fn ready(
     quiet: bool,
     command: &str,
 ) -> Result<(), String> {
+    let view = crate::host::view(km);
     let snap = snapshot(installation, plan, km)?;
     let mut linear = client(installation, plan)?;
     let states = if apply {
@@ -409,7 +416,7 @@ pub(super) fn ready(
                 blocker,
                 n,
                 snap.statuses.get(b).map(String::as_str).unwrap_or("?"),
-                km["run"]["nodes"][b]["code_done_head"]
+                view["run"]["nodes"][b]["code_done_head"]
                     .as_str()
                     .is_some_and(|s| !s.is_empty()),
             ) {

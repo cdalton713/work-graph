@@ -140,10 +140,10 @@ pub(super) fn send(
 }
 
 pub(crate) fn asks(e: &Effort) -> Vec<Value> {
-    let rows = e.km["run"]["nodes"]
-        .as_object()
-        .into_iter()
-        .flatten()
+    // Orca's inbox can only read run IDs from Orca rows.
+    let rows = crate::host::rows(&e.km)
+        .filter(|(host, _, _)| *host == "orca")
+        .map(|(_, key, row)| (key, row))
         .collect::<Vec<_>>();
     let mut asks = vec![];
     for run in rows

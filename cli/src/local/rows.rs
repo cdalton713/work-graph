@@ -106,11 +106,13 @@ fn set(
     args: &[String],
     human: &str,
     level: &str,
+    host: &str,
 ) -> Result<()> {
     let mut fields = json!({});
     for a in args {
         let (f, v) = a.split_once('=').unwrap_or((a, ""));
         if !a.contains('=')
+            || (host != "orca" && matches!(f, "host" | "binding"))
             || !f.starts_with(|c: char| c.is_ascii_lowercase())
             || !f
                 .bytes()
@@ -290,7 +292,7 @@ fn rebuild(dir: &Path, p: &Value, km: &mut Value, apply: bool) -> Result<bool> {
             dir.display()
         )));
     }
-    let i=entries.iter().rposition(|e|e["kind"]=="baseline").ok_or_else(||failed("the journal has no baseline line, so it cannot give complete run rows; nothing is changed (recovery.md)"))?;
+    let (i, end) = journal::generation(&entries).ok_or_else(|| failed("the journal has no baseline line, so it cannot give complete run rows; nothing is changed (recovery.md)"))?;
     let base = &entries[i]["run"];
     let mut run = json!({"effort":baseline_row(&base["effort"])?,"nodes":{}});
     if truth(&base["nodes"]) {
@@ -301,7 +303,36 @@ fn rebuild(dir: &Path, p: &Value, km: &mut Value, apply: bool) -> Result<bool> {
             run["nodes"][key] = baseline_row(row)?;
         }
     }
-    for e in &entries[i + 1..] {
+    if i > 0 && entries[i - 1]["kind"] == "hosted-generation" {
+        run["hosted"] = json!({});
+    }
+    for e in &entries[i + 1..end] {
+        if e["kind"] == "hosted-baseline" {
+            let host = text(e, "host");
+            run["hosted"][host] = json!({"nodes":e["nodes"],"effort":e["effort"]});
+            continue;
+        }
+        if e["kind"] == "hosted" {
+            let host = text(e, "host");
+            let key = text(e, "key");
+            let store = &mut run["hosted"][host];
+            if key == "@effort" {
+                if e["row"].is_null() {
+                    if let Some(rows) = store.as_object_mut() {
+                        rows.shift_remove("effort");
+                    }
+                } else {
+                    store["effort"] = e["row"].clone();
+                }
+            } else if e["row"].is_null() {
+                if let Some(rows) = store.get_mut("nodes").and_then(Value::as_object_mut) {
+                    rows.shift_remove(key);
+                }
+            } else {
+                store["nodes"][key] = e["row"].clone();
+            }
+            continue;
+        }
         if !e["kind"].is_null() && e["kind"] != "run" {
             continue;
         }
@@ -328,6 +359,16 @@ fn rebuild(dir: &Path, p: &Value, km: &mut Value, apply: bool) -> Result<bool> {
         .as_object_mut()
         .unwrap()
         .retain(|k, v| node(p, k).is_ok() && v.as_object().is_some_and(|o| !o.is_empty()));
+    if let Some(hosted) = run.get_mut("hosted").and_then(Value::as_object_mut) {
+        for store in hosted.values_mut() {
+            if let Some(nodes) = store.get_mut("nodes").and_then(Value::as_object_mut) {
+                nodes.retain(|k, row| {
+                    node(p, k).is_ok() && row.as_object().is_some_and(|row| !row.is_empty())
+                });
+            }
+        }
+        crate::host::prune_empty_hosted(&mut run);
+    }
     println!(
         "from the baseline of {} and the changes after it",
         text(&entries[i], "time")
@@ -339,6 +380,20 @@ fn rebuild(dir: &Path, p: &Value, km: &mut Value, apply: bool) -> Result<bool> {
         let k = text(n, "key");
         if let Some(r) = run["nodes"].get(k) {
             println!("{k}\t{}", pairs(r).join(" "))
+        }
+    }
+    let rebuilt = json!({"run":run});
+    for (host, key, row) in crate::host::rows(&rebuilt).filter(|(host, _, _)| *host != "orca") {
+        println!("{host}/{key}\t{}", pairs(row).join(" "));
+    }
+    if let Some(hosted) = run["hosted"].as_object() {
+        for (host, store) in hosted {
+            if store["effort"]
+                .as_object()
+                .is_some_and(|row| !row.is_empty())
+            {
+                println!("{host}/@effort\t{}", pairs(&store["effort"]).join(" "));
+            }
         }
     }
     if !apply {
@@ -380,7 +435,7 @@ pub(super) fn run(
     let mut row = before.clone();
     defaults(&mut row)?;
     if mode == "show" {
-        return show(p, &row, args);
+        return show(p, &crate::host::view(&json!({"run":row}))["run"], args);
     }
     let lock = lock.ok_or_else(|| invalid("unknown run mode"))?;
     let journal_command = if mode == "rebuild" && args == ["--apply"] {
@@ -410,38 +465,53 @@ pub(super) fn run(
         }
         let mapped = !effort && km["nodes"].get(k).is_some();
         let level = text(&row["effort"], "review_seen").to_owned();
+        km["run"] = row;
+        let (host, selected) = if effort {
+            ("orca", &km["run"]["effort"])
+        } else {
+            crate::host::selected_row(&km, k)
+        };
+        let host = host.to_owned();
+        let mut selected = selected.clone();
         match mode {
             "reset" if fields.is_empty() => {
-                let state = text(&row["nodes"][k], "state");
+                let state = text(&selected, "state");
                 if matches!(state, "running" | "starting" | "creating") {
                     return Err(failed(format!(
                         "{k}: a job is live (state={state}): end it with wg done first"
                     )));
                 }
-                row["nodes"].as_object_mut().unwrap().shift_remove(k);
+                crate::host::write_row(&mut km, &host, k, Value::Null).map_err(failed)?;
                 printed = format!("{k}: run row removed")
             }
             "set" if !fields.is_empty() => {
-                let r = if effort {
-                    &mut row["effort"]
-                } else {
-                    &mut row["nodes"][k]
-                };
-                if r.is_null() {
-                    *r = json!({})
+                if selected.is_null() {
+                    selected = json!({})
                 }
-                set(r, dir, k, fields, text(&cfg["config"], "human"), &level)?;
-                printed = pairs(r).join(" ")
+                set(
+                    &mut selected,
+                    dir,
+                    k,
+                    fields,
+                    text(&cfg["config"], "human"),
+                    &level,
+                    &host,
+                )?;
+                printed = pairs(&selected).join(" ");
+                if effort {
+                    km["run"]["effort"] = selected;
+                } else {
+                    crate::host::write_row(&mut km, &host, k, selected).map_err(failed)?;
+                }
             }
             _ => return Err(invalid("invalid run arguments")),
         }
-        km["run"] = row;
         if mapped {
             crate::page::save_run_keymap(dir, lock, p, &mut km).map_err(failed)?;
             if let Err(e) = journal::record(dir, &journal_command, &before, &km["run"]) {
                 eprintln!("warn: journal not written ({e})")
             }
-            let r = km["run"]["nodes"][k].clone();
+            let r = crate::host::selected_row(&km, k).1.clone();
             let mut production =
                 crate::providers::LinearCards::new(text(&p["effort"], "workspace"), cfg);
             match card::refresh(

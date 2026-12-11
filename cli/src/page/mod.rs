@@ -290,7 +290,7 @@ pub(crate) use collaboration::publish_load;
 pub(crate) use collaboration::save_run_keymap;
 pub(crate) use collaboration::{ClaimSession, update_claim};
 
-pub(crate) use collaboration::{acquire_claim, refresh_workflow, shell_quote};
+pub(crate) use collaboration::{acquire_claim, refresh_admitted, refresh_workflow, shell_quote};
 
 /// Read-only probes use the same URL policy, credential scope and TLS roots as login.
 pub(crate) struct DiagnosticPage(Page);

@@ -739,13 +739,18 @@ def journal_value(field, value):
     return value
 
 
-def journal_baseline(plan_dir):
+def redacted_row(row):
+    return {field: redacted_row(value) if isinstance(value, dict) else journal_value(field, value)
+            for field, value in row.items() if not SECRET_FIELD.search(field)}
+
+
+def journal_baselines(plan_dir):
     """The run rows of keymap.json now, as the first line of a new journal file: a rebuild starts from it."""
     try:
         run = load_keymap(plan_dir).get("run") or {}
     except (OSError, ValueError) as e:
         print(f"warn: journal has no baseline ({e}); wg run rebuild needs one", file=sys.stderr)
-        return None
+        return []
     rows = {"effort": dict(run.get("effort") or {}), "nodes": {k: dict(r) for k, r in (run.get("nodes") or {}).items()}}
     for row in [rows["effort"], *rows["nodes"].values()]:
         for field in list(row):
@@ -753,8 +758,17 @@ def journal_baseline(plan_dir):
                 row.pop(field)
             else:
                 row[field] = journal_value(field, row[field])
-    return {"time": f"{utc_now():%Y-%m-%dT%H:%M:%SZ}", "command": journal_command("wg"), "key": "@baseline",
-            "kind": "baseline", "changes": {}, "run": rows}
+    header = {"time": f"{utc_now():%Y-%m-%dT%H:%M:%SZ}", "command": journal_command("wg"), "key": "@baseline"}
+    legacy = {**header, "kind": "baseline", "changes": {}, "run": rows}
+    hosted = run.get("hosted")
+    if not isinstance(hosted, dict):
+        return [legacy]
+    return [{"kind": "hosted-generation", "hosts": sorted(hosted)}, legacy, *(
+        {**header, "kind": "hosted-baseline", "host": host,
+         "nodes": {key: redacted_row(row) for key, row in store.get("nodes", {}).items()},
+         "effort": redacted_row(store.get("effort", {}))}
+        for host, store in sorted(hosted.items())
+    )]
 
 
 def journal(plan_dir, command, key, changes, kind="run"):
@@ -770,16 +784,33 @@ def journal(plan_dir, command, key, changes, kind="run"):
         return
     entry = {"time": f"{utc_now():%Y-%m-%dT%H:%M:%SZ}", "command": command or "wg", "key": key, "kind": kind,
              "changes": changes}
+    append_journal(plan_dir, entry)
+
+
+def append_journal(plan_dir, entry):
     try:
         line = json.dumps(entry, sort_keys=True) + "\n"
         with plan_lock(plan_dir, wait=JOURNAL_WAIT):
             path = effort_files_for_write(plan_dir) / JOURNAL
-            if path.exists() and path.stat().st_size + len(line) > JOURNAL_LIMIT:
-                path.replace(path.with_name(JOURNAL_OLD))
-            if not path.exists():
-                baseline = journal_baseline(plan_dir)
-                if baseline:
-                    line = json.dumps(baseline, sort_keys=True) + "\n" + line
+            rotate = path.exists() and path.stat().st_size + len(line.encode()) > JOURNAL_LIMIT
+            if rotate or not path.exists():
+                baselines = journal_baselines(plan_dir)
+                line = "".join(json.dumps(row, sort_keys=True) + "\n" for row in baselines) + line
+                if baselines and baselines[0]["kind"] == "hosted-generation":
+                    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+                        staged = Path(temp.name)
+                        try:
+                            temp.write(line.encode())
+                            temp.flush()
+                            os.fsync(temp.fileno())
+                            if rotate:
+                                path.replace(path.with_name(JOURNAL_OLD))
+                            staged.replace(path)
+                        finally:
+                            staged.unlink(missing_ok=True)
+                    return
+                if rotate:
+                    path.replace(path.with_name(JOURNAL_OLD))
             fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as f:
                 os.fchmod(fd, 0o600)
@@ -804,6 +835,17 @@ def journal_keymap(plan_dir, before, after):
             for key in sorted(set(old_rows) | set(new_rows)):
                 old, new = old_rows.get(key) or {}, new_rows.get(key) or {}
                 journal(plan_dir, command, key, {f: (old.get(f), new.get(f)) for f in sorted(set(old) | set(new))})
+        old_hosts, new_hosts = old_run.get("hosted", {}), new_run.get("hosted", {})
+        for host in sorted(old_hosts.keys() | new_hosts.keys()):
+            old_store, new_store = old_hosts.get(host, {}), new_hosts.get(host, {})
+            old = {"@effort": old_store.get("effort"), **old_store.get("nodes", {})}
+            new = {"@effort": new_store.get("effort"), **new_store.get("nodes", {})}
+            for key in sorted(old.keys() | new.keys()):
+                previous = redacted_row(old[key]) if old.get(key) is not None else None
+                row = redacted_row(new[key]) if new.get(key) is not None else None
+                if row != previous:
+                    append_journal(plan_dir, {"time": f"{utc_now():%Y-%m-%dT%H:%M:%SZ}", "command": command,
+                                               "kind": "hosted", "host": host, "key": key, "row": row})
         old_nodes, new_nodes = before.get("nodes") or {}, after.get("nodes") or {}
         for key in sorted(set(old_nodes) | set(new_nodes)):
             old, new = (old_nodes.get(key) or {}).get("identifier"), (new_nodes.get(key) or {}).get("identifier")
@@ -824,6 +866,23 @@ def journal_entries(plan_dir):
                 continue
             try:
                 entry = json.loads(line)
+                kind = entry.get("kind")
+                if kind == "hosted-generation":
+                    hosts = entry.get("hosts")
+                    if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
+                        raise ValueError("invalid hosted generation")
+                    entries.append(entry)
+                    continue
+                if kind in ("hosted", "hosted-baseline"):
+                    if not isinstance(entry.get("host"), str):
+                        raise ValueError("invalid hosted journal entry")
+                    if kind == "hosted" and (not isinstance(entry.get("key"), str) or "row" not in entry
+                                             or not isinstance(entry["row"], (dict, type(None)))):
+                        raise ValueError("invalid hosted row")
+                    if kind == "hosted-baseline" and not all(isinstance(entry.get(f), dict) for f in ("nodes", "effort")):
+                        raise ValueError("invalid hosted baseline")
+                    entries.append(entry)
+                    continue
                 parse_utc(entry["time"])
                 changes = entry.get("changes")
                 if (entry.get("kind", "run") not in JOURNAL_KINDS or not isinstance(changes, dict)
@@ -868,6 +927,8 @@ def short_value(value, width=24):
 def log_line(entry):
     if entry.get("kind") == "baseline":
         return f"{entry['time']} {entry.get('command', 'wg')} baseline: the run rows of {len(entry['run'].get('nodes') or {})} node(s)"
+    if entry.get("kind") in ("hosted", "hosted-baseline"):
+        return f"{entry['time']} {entry.get('command', 'wg')} {entry['host']}: {entry.get('key', '')}"
     changes = ", ".join(f"{field} {short_value(old)} -> {short_value(new)}"
                         for field, (old, new) in entry["changes"].items())
     return short_value(flat_line(f"{entry['time']} {entry.get('command', 'wg')} {entry.get('key', '-')} {changes}"), 200)
@@ -899,7 +960,7 @@ def task_times(plan, entries):
             if entry.get("kind") == "baseline":
                 job = ((entry["run"].get("nodes") or {}).get(key) or {}).get("job")
                 continue
-            if entry.get("key") != key:
+            if entry.get("key") != key or entry.get("kind") == "hosted":
                 continue
             seen = True
             at = parse_utc(entry["time"]).timestamp()
@@ -935,7 +996,7 @@ def log_command(plan_dir, plan, key, since, count, times):
         get_node(plan, key)
     if count < 1:
         die("-n needs a positive number")
-    entries = journal_entries(plan_dir)
+    entries = [e for e in journal_entries(plan_dir) if e.get("kind") != "hosted-generation"]
     if key:
         entries = [e for e in entries if e.get("key") == key]
     if since:
@@ -1344,16 +1405,53 @@ def usage_command(plan_dir, as_json, since, everything):
     return 0
 
 
+def complete_generation(entries):
+    end = len(entries)
+    for i in range(end - 1, -1, -1):
+        kind = entries[i].get("kind")
+        if kind == "hosted-generation":
+            end = i
+        if kind != "baseline":
+            continue
+        header = entries[i - 1] if i else {}
+        if header.get("kind") != "hosted-generation":
+            return i, end
+        hosts = []
+        for entry in entries[i + 1:end]:
+            if entry.get("kind") != "hosted-baseline":
+                break
+            hosts.append(entry["host"])
+        if hosts == header["hosts"]:
+            return i, end
+    return None
+
+
 def rebuilt_rows(plan, entries):
     """The run rows that the journal gives: the last baseline, then each run row change after it.
     None when the journal has no baseline: without it, the rows are not complete."""
-    start = next((i for i in range(len(entries) - 1, -1, -1) if entries[i].get("kind") == "baseline"), None)
-    if start is None:
+    generation = complete_generation(entries)
+    if generation is None:
         return None
+    start, end = generation
     base = entries[start]["run"]
     run = {"effort": dict(base.get("effort") or {}), "nodes": {k: dict(r) for k, r in (base.get("nodes") or {}).items()}}
     keys = {n["key"] for n in plan["nodes"]}
-    for entry in entries[start + 1:]:
+    if start and entries[start - 1].get("kind") == "hosted-generation":
+        run["hosted"] = {}
+    for entry in entries[start + 1:end]:
+        kind = entry.get("kind")
+        if kind == "hosted-baseline":
+            run.setdefault("hosted", {})[entry["host"]] = {"nodes": entry["nodes"], "effort": entry["effort"]}
+            continue
+        if kind == "hosted":
+            store = run.setdefault("hosted", {}).setdefault(entry["host"], {})
+            key, row = entry["key"], entry["row"]
+            fields, key = (store, "effort") if key == "@effort" else (store.setdefault("nodes", {}), key)
+            if row is None:
+                fields.pop(key, None)
+            else:
+                fields[key] = row
+            continue
         if entry.get("kind", "run") != "run":
             continue
         key = entry.get("key")
@@ -1367,6 +1465,12 @@ def rebuilt_rows(plan, entries):
             else:
                 row[field] = new
     run["nodes"] = {k: row for k, row in run["nodes"].items() if row and k in keys}  # the plan's nodes only
+    if "hosted" in run:
+        for store in run["hosted"].values():
+            if "nodes" in store:
+                store["nodes"] = {key: row for key, row in store["nodes"].items()
+                                  if key in keys and isinstance(row, dict) and row}
+        prune_empty_hosted(run)
     return run
 
 
@@ -1379,12 +1483,18 @@ def run_rebuild(plan_dir, plan, apply):
         die("the journal has no baseline line, so it cannot give complete run rows; nothing is changed "
             "(recovery.md)", 1)
     kept = [n["key"] for n in plan["nodes"] if n["key"] in run["nodes"]]
-    first = next(e for e in reversed(entries) if e.get("kind") == "baseline")
+    first = entries[complete_generation(entries)[0]]
     print(f"from the baseline of {first['time']} and the changes after it")
     if run["effort"]:
         print(f"@effort\t{' '.join(pairs(run['effort']))}")
     for key in kept:
         print(f"{key}\t{' '.join(pairs(run['nodes'][key]))}")
+    for host, store in run.get("hosted", {}).items():
+        for key, row in store.get("nodes", {}).items():
+            print(f"{host}/{key}\t{' '.join(pairs(row))}")
+    for host, store in run.get("hosted", {}).items():
+        if store.get("effort"):
+            print(f"{host}/@effort\t{' '.join(pairs(store['effort']))}")
     if not apply:
         print("dry run: add --apply to write these run rows to keymap.json")
         return 0
@@ -3715,6 +3825,99 @@ def run_rows(km):
     return run
 
 
+def host_stores(km):
+    run = km.get("run") or {}
+    yield "orca", run
+    hosted = run.get("hosted")
+    if isinstance(hosted, dict):
+        yield from ((host, store) for host, store in hosted.items()
+                    if host != "orca" and isinstance(store, dict))
+
+
+def prefer_row(row, selected):
+    return isinstance(row, dict) and (not isinstance(selected, dict)
+                                      or (selected.get("state") not in LIVE and row.get("state") in LIVE))
+
+
+def selected_row(km, key):
+    host, row = "orca", (km.get("run") or {}).get("nodes", {}).get(key)
+    for candidate, store in host_stores(km):
+        if candidate != "orca":
+            candidate_row = store.get("nodes", {}).get(key)
+            if prefer_row(candidate_row, row):
+                host, row = candidate, candidate_row
+    return host, row if row is not None else {}
+
+
+def view(km):
+    if not isinstance((km.get("run") or {}).get("hosted"), dict):
+        return km
+    merged = copy.deepcopy(km)
+    nodes = run_rows(merged)["nodes"]
+    for host, store in host_stores(km):
+        if host == "orca":
+            continue
+        for key, row in store.get("nodes", {}).items():
+            selected = nodes.get(key)
+            if prefer_row(row, selected):
+                nodes[key] = {**copy.deepcopy(row), "host": host}
+    return merged
+
+
+def prune_empty_hosted(run):
+    hosted = run.get("hosted")
+    if not isinstance(hosted, dict):
+        return
+    for host, store in list(hosted.items()):
+        if store is None or (isinstance(store, dict) and all(
+                key in ("nodes", "effort") and value == {} for key, value in store.items())):
+            del hosted[host]
+    if not hosted:
+        del run["hosted"]
+
+
+def write_row(km, host, key, row):
+    run = km.get("run") or {}
+    if row is None:
+        store = run if host == "orca" else run.get("hosted", {}).get(host, {})
+        store.get("nodes", {}).pop(key, None)
+        if host != "orca":
+            prune_empty_hosted(run)
+        return
+    run = km.setdefault("run", {})
+    store = run if host == "orca" else run.setdefault("hosted", {}).setdefault(host, {})
+    store.setdefault("nodes", {})[key] = row
+
+
+def open_hosts(km):
+    result = {}
+    for host, store in host_stores(km):
+        opened = [f"row {key}" for key, row in store.get("nodes", {}).items()
+                  if isinstance(row, dict) and row.get("state") in LIVE]
+        effort = store.get("effort", {})
+        opened.extend(f"schedule {key}" for key in ("autostart", "health_automation")
+                      if isinstance(effort.get(key), dict) or isinstance(effort.get(key), str) and effort[key])
+        if opened:
+            result[host] = opened
+    return dict(sorted(result.items()))
+
+
+HOST_SUPPORT_SINCE = "0.6.0"
+
+
+def rollback_refusal(blockers):
+    return (f"cannot roll back below {HOST_SUPPORT_SINCE}: {'; '.join(blockers)}. "
+            "Finish or stop the non-Orca jobs, stop the non-Orca coordinators, remove the non-Orca sender "
+            "and schedules, and remove Orca autostart for those efforts.")
+
+
+def caller_refusal(km, caller):
+    conflicts = [f"{host} ({', '.join(items)})" for host, items in open_hosts(km).items() if host != caller]
+    if conflicts:
+        return (f"cannot act from {caller}: open work on {'; '.join(conflicts)}. "
+                "Finish or stop the jobs and remove the schedules from their host.")
+
+
 def run_row(km, key):
     run = run_rows(km)
     return run["effort"] if key == "@effort" else run["nodes"].get(key, {})
@@ -3730,8 +3933,13 @@ def run_set(plan_dir, plan, key, assignments):
         get_node(plan, key)
     km = load_keymap(plan_dir)
     run = run_rows(km)
-    row = run["effort"] if key == "@effort" else run["nodes"].setdefault(key, {})
+    host, row = ("orca", run["effort"]) if key == "@effort" else selected_row(km, key)
+    if key != "@effort":
+        row = copy.deepcopy(row)
     fields = parse_fields(assignments)
+    for field in fields:
+        if host != "orca" and field in ("host", "binding"):
+            die(f"invalid run field: {field}")
     if fields.get("approved"):
         die(f"an approval is recorded with wg approve, with {HUMAN}'s own words", 1)
     if fields.get("soak_until"):
@@ -3780,6 +3988,8 @@ def run_set(plan_dir, plan, key, assignments):
             if field == "review" and review_level(km) != "thorough":
                 # This result is the gate of the merge request at this level: it stays one after a level change.
                 row["gate"] = review_level(km)
+    if key != "@effort":
+        write_row(km, host, key, row)
     save_keymap(plan_dir, km)
     print(" ".join(pairs(row)))
     if key != "@effort":
@@ -3792,10 +4002,11 @@ def run_reset(plan_dir, plan, key):
     """Forget the node's branch, jobs, approval, and reviews: its work starts again from nothing."""
     get_node(plan, key)
     km = load_keymap(plan_dir)
-    row = run_rows(km)["nodes"].get(key, {})
+    run_rows(km)
+    host, row = selected_row(km, key)
     if row.get("state") in LIVE:
         die(f"{key}: a job is live (state={row['state']}): end it with wg done first", 1)
-    run_rows(km)["nodes"].pop(key, None)
+    write_row(km, host, key, None)
     save_keymap(plan_dir, km)
     refresh_card(plan_dir, plan, key)
     print(f"{key}: run row removed")
@@ -3805,7 +4016,7 @@ def run_reset(plan_dir, plan, key):
 def run_show(plan_dir, plan, key, as_json):
     if key and key != "@effort":
         get_node(plan, key)
-    km = load_keymap(plan_dir)
+    km = view(load_keymap(plan_dir))
     run = run_rows(km)
     if as_json:
         print(json.dumps(run_row(km, key) if key else run, indent=2))
@@ -7280,6 +7491,8 @@ def health_worktree_path(plan_dir, plan):
 def journal_changed(plan_dir, since):
     """Is there a journal entry after `since` (epoch seconds) that is a change of the effort?"""
     for entry in journal_entries(plan_dir):
+        if entry.get("kind") == "hosted-generation":
+            continue
         if parse_utc(entry["time"]).timestamp() <= since:
             continue
         if entry.get("key") == "@effort" and all(HEALTH_QUIET.fullmatch(f) for f in entry.get("changes") or {}):

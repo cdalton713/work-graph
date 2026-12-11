@@ -253,8 +253,8 @@ const postMerge = (n: GNode) => n.card?.role === "sync" || n.card?.role === "int
  * A blocker no longer holds `node` back. The same rule as wg.py `satisfied`:
  * - a canceled blocker holds nothing;
  * - a task of the same lane and phase: merged, or code done (wg moves a task to In Review only at code done);
- * - a task before a merge point, a post-merge task before a ship point, or an integration task before any node: merged
- *   (the integration task reaches Done only at the ship point, which waits for the deploy ops nodes and the SYNC task);
+ * - a task before a merge point, or a post-merge task (SYNC, integration) before any node: merged. A post-merge task
+ *   reaches Done only at the ship point, which waits for the nodes after it (deploy ops nodes, the SYNC task);
  * - every other edge needs Done. A ship point in Verifying still holds the next phase.
  */
 export function satisfied(blocker: GNode, node: GNode): boolean {
@@ -263,9 +263,7 @@ export function satisfied(blocker: GNode, node: GNode): boolean {
   if (blocker.kind === "task" && node.kind === "task" && blocker.lane === node.lane && blocker.phaseId === node.phaseId) {
     return MERGED.has(status) || (CODE_DONE.has(status) && blocker.card?.code_done === "yes");
   }
-  if (blocker.kind === "task" && (node.kind === "merge-point" || (node.kind === "ship-point" && postMerge(blocker)) || blocker.card?.role === "integration")) {
-    return MERGED.has(status);
-  }
+  if (blocker.kind === "task" && (node.kind === "merge-point" || postMerge(blocker))) return MERGED.has(status);
   return status === "Done";
 }
 

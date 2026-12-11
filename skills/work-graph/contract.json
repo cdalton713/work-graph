@@ -513,6 +513,29 @@
       ]
     },
     {
+      "name": "a SYNC task before an ops node",
+      "blocker": {
+        "kind": "task",
+        "lane": "sync",
+        "role": "sync",
+        "phase": "1"
+      },
+      "node": {
+        "kind": "ops",
+        "phase": "1"
+      },
+      "clear": [
+        "Merged",
+        "Done",
+        "Canceled"
+      ],
+      "clear_without_code_done": [
+        "Merged",
+        "Done",
+        "Canceled"
+      ]
+    },
+    {
       "name": "an ops node before a ship point",
       "blocker": {
         "kind": "ops",

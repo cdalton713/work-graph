@@ -59,8 +59,7 @@ pub(crate) fn satisfied(blocker: &Value, node: &Value, state: &str, code_done: b
     }
     state == "Merged"
         && (node["kind"] == "merge-point"
-            || text(blocker, "role") == "integration"
-            || node["kind"] == "ship-point" && text(blocker, "role") == "sync")
+            || matches!(text(blocker, "role"), "sync" | "integration"))
 }
 fn edges() -> Vec<Value> {
     let cases = [
@@ -108,6 +107,11 @@ fn edges() -> Vec<Value> {
             "an integration task before the SYNC task",
             json!({"kind": "task", "lane": null, "role": "integration", "phase": "1"}),
             json!({"kind": "task", "lane": "sync", "role": "sync", "phase": "1"}),
+        ),
+        (
+            "a SYNC task before an ops node",
+            json!({"kind": "task", "lane": "sync", "role": "sync", "phase": "1"}),
+            json!({"kind": "ops", "phase": "1"}),
         ),
         (
             "an ops node before a ship point",

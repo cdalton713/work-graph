@@ -26,6 +26,7 @@ import argparse
 import base64
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import difflib
 import hashlib
 import json
@@ -39,6 +40,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from threading import BoundedSemaphore
 import time
 from unittest.mock import patch
 
@@ -420,6 +422,8 @@ def measure_timeout(root, command, env, cwd, index, ceiling):
             while time.monotonic() < deadline:
                 if marker.exists():
                     pid, started = read(marker)
+                    if ready := os.environ.get("WG_TRACE_READY_FILE"):
+                        Path(ready).touch()
                     break
                 assert wg.poll() is None, "wg exited before the selected Orca call"
                 time.sleep(.02)
@@ -838,14 +842,33 @@ def probe_timeouts(runs, expected):
                 else:
                     long.append((name, binary, step, index, call, LONG_PROBE_CEILING))
 
+    # Concurrent fixture setup competes for CPU with the timed prefix commands.
+    # Release the slot once the selected call starts so its stall still overlaps other probes.
+    preparing = BoundedSemaphore(4)
+
     def observe(task):
         name, binary, step, index, call, ceiling = task
         command = [sys.executable, __file__, "--binary", str(binary), "--probe",
                    name, str(step), str(index), str(ceiling)]
-        result = subprocess.run(command, text=True, capture_output=True, timeout=ceiling + 110)
-        if result.returncode:
-            raise RuntimeError(f"{name} step {step + 1}, Orca call {index + 1}: {result.stderr}")
-        call["timeout_class"] = result.stdout.strip()
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as child:
+            ready = Path(tmp) / "ready"
+            with preparing:
+                deadline = time.monotonic() + ceiling + 110
+                process = child.enter_context(subprocess.Popen(
+                    command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=os.environ | {"WG_TRACE_READY_FILE": str(ready)},
+                ))
+                while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(.02)
+            try:
+                stdout, stderr = process.communicate(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+            if process.returncode:
+                raise RuntimeError(f"{name} step {step + 1}, Orca call {index + 1}: {stderr}")
+            call["timeout_class"] = stdout.strip()
 
     print(f"Measuring {len(short)} short and {len(long)} long Orca calls", flush=True)
     if long:

@@ -873,9 +873,10 @@ def probe_timeouts(runs, expected):
             ready = Path(tmp) / "ready"
             with preparing:
                 deadline = time.monotonic() + setup
+                # Its own process group: a timeout ends the probe with every process it started.
                 process = child.enter_context(subprocess.Popen(
                     command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    env=os.environ | {"WG_TRACE_READY_FILE": str(ready)},
+                    env=os.environ | {"WG_TRACE_READY_FILE": str(ready)}, start_new_session=True,
                 ))
                 while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
                     time.sleep(.02)
@@ -885,8 +886,11 @@ def probe_timeouts(runs, expected):
             try:
                 stdout, stderr = process.communicate(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
-                process.kill()
-                _, stderr = process.communicate()
+                os.killpg(process.pid, signal.SIGKILL)
+                try:
+                    _, stderr = process.communicate(timeout=5)
+                except subprocess.TimeoutExpired as error:
+                    stderr = (error.stderr or b"").decode(errors="replace")
                 raise RuntimeError(f"{where}: the probe {phase} did not finish in {limit} s; stderr: {stderr[-2000:]}") from None
             if process.returncode:
                 raise RuntimeError(f"{where}: {stderr}")

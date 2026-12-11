@@ -1,5 +1,6 @@
 use super::lifecycle::{Context, field};
 use super::*;
+use crate::host::{WorkspaceParent, WorkspaceRequest, for_caller};
 use crate::workflow::Snapshot;
 use serde_json::json;
 use std::collections::HashSet;
@@ -141,7 +142,7 @@ pub(super) fn names(
 pub(super) fn orca() -> Command {
     Command::new(std::env::var_os("ORCA_CLI_COMMAND").unwrap_or_else(|| "orca".into()))
 }
-fn request(args: &[&str]) -> Result<Value, String> {
+pub(crate) fn request(args: &[&str]) -> Result<Value, String> {
     let v: Value = serde_json::from_str(&output(orca().args(args).arg("--json"))?)
         .map_err(|e| e.to_string())?;
     v.get("result")
@@ -150,12 +151,17 @@ fn request(args: &[&str]) -> Result<Value, String> {
         .ok_or_else(|| "invalid Orca response".into())
 }
 pub(super) fn path_for_id(id: &str) -> Result<PathBuf, String> {
-    let response = request(&["worktree", "list", "--limit", "10000"])?;
-    if response["truncated"] == true {
+    let response = for_caller()
+        .list_workspaces(Path::new("."))
+        .into_result()
+        .map_err(|err| err.to_string())?;
+    if !response.complete {
         return Err("orca worktree list is truncated".into());
     }
-    let tree = list(&response["worktrees"])?
+    let tree = response
+        .items
         .iter()
+        .map(|tree| &tree.details)
         .find(|tree| tree["id"] == id)
         .ok_or_else(|| format!("no local path for worktree {id}"))?;
     Ok(PathBuf::from(field(tree, "path")?))
@@ -169,7 +175,7 @@ fn repo(tree: &Value) -> Option<&str> {
         .as_str()
         .or_else(|| tree["id"].as_str()?.split("::").next())
 }
-fn create(
+pub(crate) fn create(
     name: &str,
     branch: &str,
     parent: &Value,
@@ -241,11 +247,19 @@ pub(super) fn fetch_shared_parent(dir: &Path, branch: &str) -> Result<(), String
 }
 
 pub(super) fn prepare(ctx: &Context, k: &str, n: &Names) -> Result<(), String> {
-    let found = request(&["worktree", "list", "--limit", "10000"])?;
-    if found["truncated"] == true {
+    let host = for_caller();
+    let found = host
+        .list_workspaces(ctx.dir)
+        .into_result()
+        .map_err(|err| err.to_string())?;
+    if !found.complete {
         return Err("orca worktree list is truncated".into());
     }
-    let trees = list(&found["worktrees"])?;
+    let trees = found
+        .items
+        .into_iter()
+        .map(|tree| tree.details)
+        .collect::<Vec<_>>();
     let dir = ctx.dir.canonicalize().map_err(|e| e.to_string())?;
     let core = trees
         .iter()
@@ -283,7 +297,16 @@ pub(super) fn prepare(ctx: &Context, k: &str, n: &Names) -> Result<(), String> {
             } else {
                 format!("origin/{}", n.target)
             };
-            create(&n.stack, &lane, core, &base, "skip")?
+            host.create_workspace(&WorkspaceRequest {
+                name: &n.stack,
+                branch: &lane,
+                parent: WorkspaceParent::Child(core),
+                base: &base,
+                setup: "skip",
+            })
+            .into_result()
+            .map_err(|err| err.to_string())?
+            .details
         }
     };
     let tree = if let Some(tree) = child {
@@ -292,7 +315,16 @@ pub(super) fn prepare(ctx: &Context, k: &str, n: &Names) -> Result<(), String> {
         }
         tree.clone()
     } else {
-        create(&n.child, &n.branch, &parent, &n.lower, "run")?
+        host.create_workspace(&WorkspaceRequest {
+            name: &n.child,
+            branch: &n.branch,
+            parent: WorkspaceParent::Child(&parent),
+            base: &n.lower,
+            setup: "run",
+        })
+        .into_result()
+        .map_err(|err| err.to_string())?
+        .details
     };
     if branch(&tree) != n.branch {
         return Err("Orca created a worktree on a different branch".into());
@@ -308,14 +340,9 @@ pub(super) fn prepare(ctx: &Context, k: &str, n: &Names) -> Result<(), String> {
         r["step"] = "track".into();
         Ok(())
     })?;
-    request(&[
-        "worktree",
-        "set",
-        "--worktree",
-        &format!("id:{id}"),
-        "--display-name",
-        &n.display,
-    ])?;
+    host.name_workspace(id, &n.display)
+        .into_result()
+        .map_err(|err| err.to_string())?;
     if !tracked(&path, n) {
         output(
             Command::new("st")

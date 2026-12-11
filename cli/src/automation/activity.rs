@@ -155,7 +155,12 @@ pub fn collect(
     mut plan: impl FnMut(&Path) -> Result<Value>,
     mut observe: impl FnMut(&Path, &Value, &[Value]) -> Result<()>,
 ) -> Result<Vec<(String, Vec<Value>)>> {
-    let agents = agents(local)?;
+    let scope = if local {
+        crate::host::Scope::Local
+    } else {
+        crate::host::Scope::All
+    };
+    let agents = crate::host::for_caller().agents(scope).into_result()?.items;
     let mut efforts = vec![];
     for dir in plans(roots)? {
         let plan = match plan(&dir) {

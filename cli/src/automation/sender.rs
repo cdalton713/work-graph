@@ -2,6 +2,7 @@
 use super::{activity, arguments::Agents, machine::*, production::Effort};
 use crate::{
     ConfigProvider,
+    host::{Scope, for_caller},
     linear::Installation,
     page::{link::Link, page_credential},
     providers::PageSettings,
@@ -63,7 +64,7 @@ pub(super) fn link(effort: &Effort) -> Result<(Link, String, String)> {
     ))
 }
 fn idle(effort: &Effort, ident: &str) -> Result<Option<(Value, Value)>> {
-    let mut found = agents(true)?;
+    let mut found = for_caller().agents(Scope::Local).into_result()?.items;
     found.retain(|a| a["orcaSessionId"] == ident);
     let km = crate::state::load_keymap(effort.dir)?;
     let rows = activity::rows(effort.dir, &km, &found, chrono::Utc::now())?;
@@ -75,7 +76,7 @@ fn idle(effort: &Effort, ident: &str) -> Result<Option<(Value, Value)>> {
         },
     )
 }
-fn terminal_ready(agent: &Value) -> Result<bool> {
+pub(crate) fn terminal_ready(agent: &Value) -> Result<bool> {
     let reply = orca(&[
         "terminal",
         "list",
@@ -123,7 +124,7 @@ fn terminal_ready(agent: &Value) -> Result<bool> {
         }))
 }
 
-fn deliver(effort: &Effort, reply: &Value) -> Value {
+pub(crate) fn deliver(effort: &Effort, reply: &Value) -> Value {
     let id = &reply["id"];
     let refused = |s: &str| json!({"id":id,"status":"refused","reason":s});
     let unknown = || json!({"id":id,"status":"unconfirmed","reason":"Orca did not confirm the mail. Check Orca before you reply again"});
@@ -153,7 +154,7 @@ fn deliver(effort: &Effort, reply: &Value) -> Value {
     match agent["kind"].as_str() {
         Some("chat") => (),
         Some("terminal") => {
-            if !terminal_ready(&agent).unwrap_or(false) {
+            if !for_caller().ready_for_input(&agent) {
                 return refused("Answer this agent in Orca");
             }
             if !idle(effort, ident)
@@ -250,7 +251,7 @@ pub(super) fn roots(settings: &Value, override_roots: &[PathBuf]) -> Result<Vec<
         .map(|p| PathBuf::from(text(p)))
         .collect())
 }
-fn plugin_folder() -> Result<PathBuf> {
+pub(crate) fn plugin_folder() -> Result<PathBuf> {
     let home = home()?;
     let exe = env::current_exe()?.canonicalize()?;
     let root = home.join(".local/share/work-graph");
@@ -287,16 +288,19 @@ fn plugin_folder() -> Result<PathBuf> {
     Err("cannot locate the bundled Orca plugin".into())
 }
 pub(super) fn run(args: &Agents) -> Result<u8> {
+    crate::host::gate();
+    if args.install {
+        return Ok(
+            for_caller().install_sender(args.approve.as_deref(), &mut std::io::stdout().lock())?
+        );
+    }
     let install = Installation::load()?;
-    if args.install || args.uninstall {
+    if args.uninstall {
+        let label = text(&install.config.settings()["tick_label"]);
         return activity::plugin(
-            &if args.uninstall {
-                PathBuf::new()
-            } else {
-                plugin_folder()?
-            },
-            text(&install.config.settings()["tick_label"]),
-            args.uninstall,
+            PathBuf::new().as_path(),
+            label,
+            true,
             args.approve.as_deref(),
             &mut std::io::stdout().lock(),
         );
@@ -307,11 +311,16 @@ pub(super) fn run(args: &Agents) -> Result<u8> {
     let state_path = home()?.join(".local/state/work-graph/agents.json");
     let mut previous_settings = Value::Null;
     let mut failures: HashMap<PathBuf, (Instant, bool)> = HashMap::new();
+    let mut first_pass = true;
     activity::monitor(
         args.once,
         args.wait,
         &env::current_exe()?,
         || {
+            if !std::mem::take(&mut first_pass) {
+                crate::host::refresh_sender_marker();
+            }
+            let host = for_caller();
             let install = Installation::load()?;
             let settings = install.config.settings();
             let mut state = read_state(&state_path)?;
@@ -360,7 +369,9 @@ pub(super) fn run(args: &Agents) -> Result<u8> {
                         if enabled {
                             payload["sender"] = json!(session);
                         }
-                        if !link.send_agents(payload, |reply| deliver(&effort, reply))? {
+                        if !link
+                            .send_agents(payload, |reply| host.deliver_page_reply(&effort, reply))?
+                        {
                             unsupported.insert(endpoint);
                         }
                         activity::record_send(dir)?;

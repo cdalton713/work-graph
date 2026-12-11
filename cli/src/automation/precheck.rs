@@ -20,7 +20,7 @@ fn unloaded(km: &Value) -> bool {
     text(&km["project"]["id"]).is_empty()
         || km["nodes"].as_object().is_none_or(|nodes| nodes.is_empty())
 }
-fn live() -> Result<Vec<Value>> {
+pub(crate) fn live() -> Result<Vec<Value>> {
     Ok(agents(false)?
         .into_iter()
         .filter(|a| a["state"] != "done")
@@ -433,8 +433,8 @@ pub fn due(
     let row = &km["run"]["effort"];
     if let Some(path) = row["health_worktree"].as_str() {
         let path = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path))?;
-        match live() {
-            Ok(alive) if alive.iter().any(|a| Path::new(text(&a["path"])) == path) => {
+        match crate::host::for_caller().live_coordinators().into_result() {
+            Ok(alive) if alive.items.iter().any(|agent_path| agent_path == &path) => {
                 return Ok(Decision::Skip("a status check agent runs".into()));
             }
             Err(e) => return Ok(unavailable(e)),

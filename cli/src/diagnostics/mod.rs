@@ -14,7 +14,7 @@ use std::{
 
 mod agent_setup;
 mod hosted;
-mod services;
+pub(crate) mod services;
 
 pub(crate) use agent_setup::agent_setup;
 
@@ -311,6 +311,7 @@ pub(crate) fn collect_ordered(
     before_effort: Lines,
     fetch: impl FnOnce(&Value) -> Result<BTreeMap<String, MappedIssue>>,
 ) -> Lines {
+    crate::host::gate();
     let hosted = hosted::inspect(dir, plan, install).unwrap_or_else(|e| hosted::Hosted {
         page: vec![failure("hosted diagnostics", e)],
         ..Default::default()

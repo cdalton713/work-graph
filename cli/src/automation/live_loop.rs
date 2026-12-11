@@ -15,6 +15,34 @@ use std::{
     time::Duration,
 };
 
+pub(crate) fn send_orca_reply(
+    ask: &str,
+    run: Option<&str>,
+    body: &str,
+) -> std::io::Result<Result<std::process::Output>> {
+    let mut input = tempfile::tempfile()?;
+    std::io::Write::write_all(&mut input, body.as_bytes())?;
+    std::io::Seek::rewind(&mut input)?;
+    let mut cmd = std::process::Command::new(orca_path());
+    cmd.args([
+        "orchestration",
+        "reply",
+        "--id",
+        ask,
+        "--body-file",
+        "-",
+        "--json",
+    ]);
+    if let Some(run) = run {
+        cmd.args(["--run", run]);
+    }
+    Ok(capture_with_input(
+        &mut cmd,
+        Duration::from_secs(30),
+        input.into(),
+    ))
+}
+
 fn note(a: &mut Actions, l: &str, s: String) {
     a.lines.push((l.into(), s))
 }
@@ -305,7 +333,10 @@ impl Run<'_> {
                 format!("answer @effort -: answers not read ({err})"),
             )),
         }
-        let asks = notices::asks(&e);
+        let asks = crate::host::for_caller()
+            .open_asks(&e)
+            .into_result()
+            .unwrap_or_default();
         for m in msgs {
             let payload = &m["payload"];
             let id = text(&m["id"]);
@@ -362,30 +393,16 @@ impl Run<'_> {
                     let run = payload["run"]
                         .as_str()
                         .or_else(|| asks.iter().find(|q| q["id"] == ask)?.get("run")?.as_str());
-                    let mut input = tempfile::tempfile()?;
-                    std::io::Write::write_all(&mut input, body.as_bytes())?;
-                    std::io::Seek::rewind(&mut input)?;
-                    let mut cmd = std::process::Command::new(orca_path());
-                    cmd.args([
-                        "orchestration",
-                        "reply",
-                        "--id",
-                        ask,
-                        "--body-file",
-                        "-",
-                        "--json",
-                    ]);
-                    if let Some(run) = run {
-                        cmd.args(["--run", run]);
+                    let reply =
+                        crate::host::for_caller().reply(&crate::host::Ask { id: ask, run }, body);
+                    if let crate::host::Outcome::Unavailable(error) = reply {
+                        return Err(error);
                     }
-                    match capture_with_input(&mut cmd, Duration::from_secs(30), input.into()) {
-                        Ok(out) if out.status.success() => {
+                    match reply.into_result() {
+                        Ok(_) => {
                             extra.push(("note".into(), format!("replied {key} {issue}: {body}")))
                         }
-                        result => {
-                            let err = result
-                                .map(|out| process_error(&out))
-                                .unwrap_or_else(|err| err.to_string());
+                        Err(err) => {
                             extra.push(("do".into(),format!("relay {key} {issue}: send this reply to {ask} yourself ({err}): {body}")));
                         }
                     }
@@ -728,7 +745,14 @@ impl scheduled::TickServices for Tick<'_> {
                 record["complete"] = json!(complete);
                 if notify
                     && !complete
-                    && let Err(err) = notices::notify(&e, &a.lines, &notices::asks(&e))
+                    && let Err(err) = notices::notify(
+                        &e,
+                        &a.lines,
+                        &crate::host::for_caller()
+                            .open_asks(&e)
+                            .into_result()
+                            .unwrap_or_default(),
+                    )
                 {
                     eprintln!("warn notify: {err}");
                 }

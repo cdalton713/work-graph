@@ -174,6 +174,8 @@ export interface ViewAsChoices {
   viewAs: ViewAsAccount | null;
   viewState: string;
 }
+export const METRICS_NOTE_PREFIX = "metrics @effort -: ";
+
 /** The counts of one link room. No message text. */
 export interface RoomCounts { workspace: string; project: string; coordinators: number; pages: number; queued: number; asks: number }
 /** `GET /api/status`: the state of the server. It holds no key, no issue text, and no message body. */

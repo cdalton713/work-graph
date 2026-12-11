@@ -204,7 +204,8 @@ pub(super) fn generate() -> String {
             "fields":fields,"samples":samples()
         },
         "status_doc":{
-            "title":"work-graph status","fields":["status","wave","lines","at","ran","wait_interval","contract","agents"]
+            "title":"work-graph status","fields":["status","wave","lines","at","ran","wait_interval","contract","agents"],
+            "note_verbs":{"metrics":super::metrics::NOTE_FIELDS}
         },
         "statuses":STATUSES,"satisfied":edges(),
         "link":{

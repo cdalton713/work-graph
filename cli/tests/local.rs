@@ -37,6 +37,98 @@ fn recorded_local_commands() {
             .success()
     )
 }
+
+#[test]
+fn status_metrics_counts_worker_asks_from_both_journals() {
+    let root = fixture();
+    let dir = root.path();
+    let folder = wgd(dir);
+    let plan_path = folder.join("plan.json");
+    let mut plan: Value = serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+    plan["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"key":"sp","kind":"spike","phase":"1","title":"Investigate"}));
+    fs::write(plan_path, plan.to_string()).unwrap();
+    let mut keymap = km(dir);
+    keymap["collab"] = json!({"project":"unreachable"});
+    keymap["run"] = json!({
+        "effort":{"reviewer_tokens":"42"},
+        "nodes":{"a":{"review_blocking":"3"}, "sp":{"review_blocking":2}}
+    });
+    fs::write(folder.join("keymap.json"), keymap.to_string()).unwrap();
+
+    let entry = |kind, key, changes| json!({"time":"2026-01-01T00:00:00Z","kind":kind,"key":key,"changes":changes});
+    let initial = [
+        entry(
+            "run",
+            "a",
+            json!({"dispatch":[null,"first"],"state":[null,"running"]}),
+        ),
+        entry(
+            "status",
+            "a",
+            json!({"status":["In Progress","Needs Human"]}),
+        ),
+        entry(
+            "run",
+            "a",
+            json!({"dispatch":["first",null],"state":["running",null]}),
+        ),
+        entry(
+            "run",
+            "merge",
+            json!({"dispatch":[null,"merge"],"state":[null,"running"]}),
+        ),
+        entry(
+            "status",
+            "merge",
+            json!({"status":["In Progress","Needs Human"]}),
+        ),
+        entry("run", "a", json!({"review_round":[null,"1"]})),
+    ];
+    let current = [
+        entry("status", "a", json!({"status":["In Review","Needs Human"]})),
+        entry(
+            "run",
+            "a",
+            json!({"dispatch":[null,"second"],"state":[null,"running"]}),
+        ),
+        entry("run", "a", json!({"review_round":["1","2"]})),
+        entry(
+            "run",
+            "sp",
+            json!({"dispatch":[null,"spike"],"state":[null,"running"]}),
+        ),
+    ];
+    for (file, entries) in [
+        ("journal.1.jsonl", initial.as_slice()),
+        ("journal.jsonl", current.as_slice()),
+    ] {
+        let lines = entries
+            .iter()
+            .map(|entry| format!("{entry}\n"))
+            .collect::<String>();
+        fs::write(folder.join(file), lines).unwrap();
+    }
+    let output = Command::new(BIN)
+        .env_clear()
+        .env("HOME", dir)
+        .env("WG_CONFIG", dir.join("config"))
+        .args(["status", "--metrics"])
+        .arg(dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Example\nnodes=2 asks=1 pr_rounds=2 pr_blocking=5 plan_blocking=0 plan_notes=0 reviewer_jobs=0 reviewer_minutes=0 reviewer_tokens=42\nreviewer_retries=0 reviewer_fallbacks=0\n"
+    );
+}
 #[test]
 fn mapped_changes_persist_after_credential_failure() {
     let root = fixture();

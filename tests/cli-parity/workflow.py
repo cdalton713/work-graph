@@ -347,11 +347,22 @@ else:
             issue["labels"] = page([])
             keymap_path.write_text(json.dumps(km))
             run("plan-review", "on")
+            # The page changes labels before the coordinator reads them with wg next.
+            standard_label = next(uid for uid, label in groups.items() if label["name"] == "standard")
+            supervised_label = next(uid for uid, label in groups.items() if label["name"] == "supervised")
+            active_labels.remove(standard_label)
+            active_labels.add(supervised_label)
+            km = json.loads(keymap_path.read_bytes())
+            km["run"]["effort"].update(plan_review_seen="off", autonomy_seen="standard")
+            keymap_path.write_text(json.dumps(km))
             before_starts = list(mutations)
             run("plan-review", "start", "graph", "--run", code=1)
             pending = json.loads(keymap_path.read_bytes())["run"]["effort"]
             assert pending["graph_review_retry_request"] == "replay-graph"
             assert "reviewer_jobs" not in pending
+            assert pending["plan_review_seen"] == "off" and pending["autonomy_seen"] == "standard"
+            run("plan-review", "reset-start", "graph", "graph", code=2)
+            assert "no unconfirmed reviewer start to reset" in outcomes[-1][2]
             run("plan-review", "start", "graph", "--run")
             assert before_starts == mutations, mutations
             graph = json.loads(keymap_path.read_bytes())["run"]["effort"]
@@ -387,7 +398,12 @@ else:
             assert "worktree or plan changed" in outcomes[-1][2]
             run("load", "--apply")
             run("plan-review", *args)
-            assert json.loads(keymap_path.read_bytes())["run"]["effort"]["graph_review_state"] == "clean"
+            effort = json.loads(keymap_path.read_bytes())["run"]["effort"]
+            assert effort["graph_review_state"] == "clean"
+            assert effort["plan_review_seen"] == "off" and effort["autonomy_seen"] == "standard"
+            active_labels.remove(supervised_label)
+            active_labels.add(standard_label)
+            run("plan-review")
             denied = run("dispatch", "a", code=1)
             assert "readiness-review @effort" in denied, denied
             before_starts = list(mutations)
@@ -427,15 +443,20 @@ else:
             assert "the description changed after the readiness review" in run("dispatch", "a", code=1)
             assert "readiness_seen" not in json.loads(keymap_path.read_bytes())["run"]["nodes"]["a"]
 
-            def graph_report(findings):
+            def graph_report(findings, code=0):
                 effort = json.loads(keymap_path.read_bytes())["run"]["effort"]
                 round_num = effort["graph_review_round"]
                 scope = effort["graph_review_scope"]
                 path = report.with_name(f"graph-{round_num}.json")
                 path.write_text(json.dumps({"kind": "graph", "part": "graph", "round": round_num,
                                             "scope": scope, "covered": scope, "findings": findings}))
-                run("plan-review", "result", "graph", "--dispatch", effort["graph_review_dispatch"], "--report", str(path))
+                run("plan-review", "result", "graph", "--dispatch", effort["graph_review_dispatch"], "--report", str(path), code=code)
                 return json.loads(keymap_path.read_bytes())["run"]["effort"]
+
+            def expire_graph():
+                km = json.loads(keymap_path.read_bytes())
+                km["run"]["effort"]["graph_review_started_at"] = "2000-01-01T00:00:00Z"
+                keymap_path.write_text(json.dumps(km))
 
             def finding(name, round1=None, verdict=None):
                 return {"id": name, "nodes": ["a"], "severity": "blocking", "type": "edge",
@@ -446,8 +467,42 @@ else:
             next_plan["phases"][0]["soak"] = "1h"
             plan_path.write_text(json.dumps(next_plan))
             run("load", "--apply")
+            run("plan-review", "start", "graph")
+            km = json.loads(keymap_path.read_bytes())
+            snapshot = km["run"]["effort"]["graph_review_snapshot"]
+            km["run"]["effort"]["graph_review_step"] = "start"
+            keymap_path.write_text(json.dumps(km))
+            run("plan-review", "start", "graph", "--run", code=2)
+            assert "no known outcome" in outcomes[-1][2]
+            (work / "reset-note").touch()
+            run("plan-review", "reset-start", "graph", "graph")
+            reset = json.loads(keymap_path.read_bytes())["run"]["effort"]
+            assert (reset["graph_review_step"], reset["graph_review_attempt"]) == ("spec", "first")
+            assert reset["graph_review_snapshot"]["status"] != snapshot["status"]
             run("plan-review", "start", "graph", "--run")
+            (work / "retry-note").touch()
+            first = graph_report([], code=2)
+            assert "worktree or plan changed" in outcomes[-1][2]
+            expire_graph()
+            run("plan-review", "start", "graph", "--run", "--retry")
+            retry = json.loads(keymap_path.read_bytes())["run"]["effort"]
+            assert retry["graph_review_snapshot"]["status"] != first["graph_review_snapshot"]["status"]
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                            "commit", "--no-verify", "--allow-empty", "-qm", "Changed head"], cwd=work, check=True)
+            graph_report([], code=2)
+            assert "worktree or plan changed" in outcomes[-1][2]
+            expire_graph()
+            active_labels.remove(standard_label)
+            active_labels.add(supervised_label)
+            run("plan-review", "start", "graph", "--run", "--fallback", code=2)
+            assert "no reviewer is eligible" in outcomes[-1][2]
+            assert json.loads(keymap_path.read_bytes())["run"]["effort"]["autonomy_seen"] == "standard"
+            active_labels.remove(supervised_label)
+            active_labels.add(standard_label)
+            run("plan-review", "start", "graph", "--run", "--fallback")
             effort = graph_report([finding(name) for name in ("fix", "contest", "escalate")])
+            assert effort["graph_review_snapshot"]["head"] != retry["graph_review_snapshot"]["head"]
+            assert effort["graph_review_degraded"] is True
             cycle = effort["graph_review_cycle"]
             ids = {name: f"graph-{cycle}-graph-{name}" for name in ("fix", "contest", "escalate")}
             run("plan-review", "settle", ids["escalate"], "escalate", "--note", "Get a decision", code=2)
@@ -466,7 +521,10 @@ else:
             run("plan-review", "settle", ids["fix"], "contest", "--note", "Contest again", code=2)
             assert "round 2 findings must be fixed or escalated" in outcomes[-1][2]
             run("plan-review", "settle", ids["fix"], "fix", "--note", "Verified the correction")
-            assert json.loads(keymap_path.read_bytes())["run"]["effort"]["graph_review_state"] == "capped"
+            capped = json.loads(keymap_path.read_bytes())["run"]
+            assert capped["effort"]["graph_review_state"] == "capped"
+            assert capped["effort"]["graph_review_degraded"] is True
+            assert capped["nodes"]["a"]["graph_review_state"] == "capped (degraded)"
             run("plan-review", "start", "graph", "--run")
             effort = graph_report([finding("decision")])
             run("plan-review", "settle", f"graph-{effort['graph_review_cycle']}-graph-decision", "escalate",

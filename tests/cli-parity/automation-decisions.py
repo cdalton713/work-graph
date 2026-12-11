@@ -714,6 +714,15 @@ def plan_review_decisions(f):
     actual, _ = f.compare(expected=["wait plan-reviewer @effort: graph review round 1, dispatch graph-worker"])
     assert "do dispatch b" not in actual.stdout
     assert "do readiness-review" not in actual.stdout
+    effort = f.km["run"]["effort"]
+    started = effort.pop("graph_review_started_at")
+    effort.update(graph_review_state="prepared", graph_review_step="start")
+    actual, _ = f.compare(expected=["wait plan-reviewer @effort: graph review round 1, graph worker start has no receipt"])
+    assert "do dispatch b" not in actual.stdout
+    effort["graph_review_retry_request"] = "replay-graph"
+    f.compare(expected=["do graph-review @effort: resume graph review round 1"])
+    effort.pop("graph_review_retry_request")
+    effort["graph_review_started_at"] = started
     f.km["run"]["effort"].update(graph_review_cycle_state="reported", graph_review_state="reported",
                                plan_finding_example={"kind": "graph", "severity": "blocking", "state": "fix", "nodes": ["a"]})
     actual, _ = f.compare(expected=[

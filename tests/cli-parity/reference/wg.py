@@ -2947,6 +2947,9 @@ def plan_review_gate(plan, km, rows, key=None):
                     continue
                 started = effort.get(part + "started_at")
                 if not started:
+                    if effort.get(part + "step") == "start" and not isinstance(effort.get(part + "retry_request"), str):
+                        name = "graph" if kind == "graph" else "code" if part == prefix else "text"
+                        return ("wait", f"plan-reviewer @effort: {detail}, {name} worker start has no receipt")
                     return ("do", f"{kind}-review @effort: resume {detail}")
                 age = max(0, int((utc_now() - parse_utc(started)).total_seconds()))
                 if age >= CONFIG.get("plan_review_minutes", 30) * 60:

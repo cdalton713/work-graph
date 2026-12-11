@@ -5,9 +5,17 @@
 For a lost worker or an interrupted mail command in herdr, see [host-herdr.md](host-herdr.md).
 
 For a missing plan reviewer, use the plan-review timeout action from
-`wg next`. If Orca started the job but `wg` did not record its dispatch,
-find it in Orca and record it with
-`wg started <plan-dir> @effort part=<graph|code|text> dispatch=<id>`.
+`wg next`. If the host started the job and its dispatch is missing, record
+it with `wg started <plan-dir> @effort part=<graph|code|text> dispatch=<id>`.
+If the job has `step=start` and no `retry_request`, and the host confirms
+no worker started, run `wg plan-review <plan-dir> reset-start <kind> <part>`
+then `wg plan-review <plan-dir> start <kind> --run`. With a `retry_request`,
+use `start <kind> --run` to replay the same request.
+
+If `wg plan-review result` refuses a report because the worktree or plan
+changed, check the change and load deliberate plan edits. Follow the next
+eligible retry or fallback action if the report is still refused. The new
+attempt takes a fresh worktree snapshot. See [Plan review](plan-review.md).
 
 **CI red on a worker PR.** `gh pr checks <n> --json name,bucket,link`. If the failed check's `link` is an Actions run URL (`…/actions/runs/<run-id>…`), run `gh run view <run-id> --log-failed`. Otherwise open the link and record it with the first error, or record that no log is available. Send that as a CI job: `wg claim <plan-dir> <key> ci`. The worker fixes the cause and pushes. A red target branch fails every worker: check the baseline first (SKILL.md step 4).
 

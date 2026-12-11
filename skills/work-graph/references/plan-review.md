@@ -30,6 +30,13 @@ wg plan-review <plan-dir> result <kind> --dispatch <id> --report <path>
 
 Both readiness reports must arrive before the readiness gate can open.
 After each report run `wg next` again.
+
+If `result` refuses a report because the coordinator worktree or plan
+changed, check the change. Accept a deliberate plan change with
+`wg load <plan-dir> --apply`. If the report is still refused, follow the
+retry or fallback action when the attempt reaches its time limit. Each
+new attempt checks subsequent changes from its own worktree snapshot.
+Keep the original review scope and use the new dispatch's report.
 <!-- /explain -->
 
 <!-- explain: plan-finding -->
@@ -52,6 +59,16 @@ or escalate a finding that stays open. It gets no third round.
 On `wait plan-reviewer`, wait for the review dispatch in the line. The
 default limit is 30 minutes per job. The config field
 `plan_review_minutes` sets the limit.
+
+If the line says a worker start has no receipt, check the host for the
+worker. When you find it, record its dispatch with
+`wg started <plan-dir> @effort part=<graph|code|text> dispatch=<id>`.
+When the host confirms no worker started and the row has `step=start`
+with no `retry_request`, run
+`wg plan-review <plan-dir> reset-start <kind> <graph|code|text>` for that
+part, then run `wg plan-review <plan-dir> start <kind> --run`. This starts
+the same attempt with a fresh snapshot. With a `retry_request`, run
+`start <kind> --run` to replay the recorded request.
 
 On `do plan-review-retry`, run
 `wg plan-review <plan-dir> start <kind> --run --retry`.

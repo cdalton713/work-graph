@@ -52,9 +52,9 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, ValueEnum)]
 #[serde(rename_all = "lowercase")]
-enum Part {
+pub(super) enum Part {
     Graph,
     Code,
     Text,
@@ -90,6 +90,8 @@ pub(super) enum Action {
         #[arg(long)]
         fallback: bool,
     },
+    /// Prepare an unconfirmed start again after checking that no worker started.
+    ResetStart { kind: Kind, part: Part },
     Result {
         kind: Kind,
         #[arg(long)]
@@ -484,6 +486,17 @@ fn running_line(row: &Value, kind: Kind, config: &Value) -> (&'static str, Strin
             continue;
         }
         let Some(age) = age(row, prefix) else {
+            if row[field(prefix, "step")] == "start"
+                && !row[field(prefix, "retry_request")].is_string()
+            {
+                return (
+                    "wait",
+                    format!(
+                        "plan-reviewer @effort: {detail}, {} worker start has no receipt",
+                        part.name()
+                    ),
+                );
+            }
             return (
                 "do",
                 format!("{}-review @effort: resume {detail}", kind.name()),
@@ -1023,7 +1036,8 @@ fn prepare_cycle(ctx: &Context, km: &Value, kind: Kind) -> Result<(), String> {
     });
     let (agent, degraded) = reviewer(ctx.install, ctx.plan, false)?;
     cycle["cycle_state"] = "running".into();
-    cycle["degraded"] = degraded.into();
+    cycle["degraded"] =
+        (degraded || (round == 2 && effort[field(prefix, "degraded")] == true)).into();
     let dir = ctx.dir.canonicalize().map_err(|e| e.to_string())?;
     let evidence = crate::state::files(&dir).join("evidence/plan-review");
     fs::create_dir_all(&evidence).map_err(|e| e.to_string())?;
@@ -1043,12 +1057,15 @@ fn prepare_cycle(ctx: &Context, km: &Value, kind: Kind) -> Result<(), String> {
         ));
     }
     ctx.save(COMMAND, |km| {
-        if km["run"]["effort"]["plan_review_seen"] != "on" {
+        let row = &mut km["run"]["effort"];
+        // The live label can be on before the coordinator records that change.
+        if row["plan_review_seen"] == "off" && effort["plan_review_seen"] != "off" {
             return Err("plan review was turned off".into());
         }
-        let effort = km["run"]["effort"]
-            .as_object_mut()
-            .ok_or("invalid effort row")?;
+        if row.is_null() {
+            *row = json!({});
+        }
+        let effort = row.as_object_mut().ok_or("invalid effort row")?;
         effort.retain(|key, _| {
             !kind
                 .parts()
@@ -1069,7 +1086,38 @@ fn prepare_cycle(ctx: &Context, km: &Value, kind: Kind) -> Result<(), String> {
     })
 }
 
-fn start(ctx: &Context, km: &Value, kind: Kind, run: bool, requested: &str) -> Result<u8, String> {
+fn reset_start(ctx: &Context, kind: Kind, part: Part) -> Result<(), String> {
+    if !kind.parts().contains(&part) {
+        return Err(format!("{} has no {} reviewer", kind.name(), part.name()));
+    }
+    let prefix = part.prefix(kind);
+    ctx.save(COMMAND, |km| {
+        let row = &mut km["run"]["effort"];
+        if row[field(kind.prefix(), "cycle_state")] != "running"
+            || row[field(prefix, "state")] != "prepared"
+            || row[field(prefix, "step")] != "start"
+            || row[field(prefix, "retry_request")].is_string()
+            || row[field(prefix, "dispatch")].is_string()
+            || row[field(prefix, "started_at")].is_string()
+        {
+            return Err("no unconfirmed reviewer start to reset".into());
+        }
+        row[field(prefix, "snapshot")] = fingerprint(ctx.dir)?;
+        row[field(prefix, "step")] = "spec".into();
+        Ok(())
+    })?;
+    println!("{} {} reviewer start reset", kind.name(), part.name());
+    Ok(())
+}
+
+fn start(
+    ctx: &Context,
+    km: &Value,
+    kind: Kind,
+    run: bool,
+    requested: &str,
+    autonomy: &str,
+) -> Result<u8, String> {
     let row = &km["run"]["effort"];
     if row[field(kind.prefix(), "cycle_state")] != "running" {
         if requested != "first" {
@@ -1097,7 +1145,7 @@ fn start(ctx: &Context, km: &Value, kind: Kind, run: bool, requested: &str) -> R
                 age(row, prefix).is_some_and(|age| age >= timeout(ctx.install.config.settings()));
             let expected = match attempt.as_str() {
                 "first" => "retry",
-                "retry" if row["autonomy_seen"] != "supervised" => "fallback",
+                "retry" if autonomy != "supervised" => "fallback",
                 _ => "",
             };
             if requested != expected || !expired {
@@ -1117,6 +1165,7 @@ fn start(ctx: &Context, km: &Value, kind: Kind, run: bool, requested: &str) -> R
             job["attempt"] = requested.into();
             job["state"] = "prepared".into();
             job["step"] = "spec".into();
+            job["snapshot"] = fingerprint(&dir)?;
             job.as_object_mut().unwrap().remove("dispatch");
             job.as_object_mut().unwrap().remove("started_at");
             if requested == "fallback" {
@@ -1126,7 +1175,13 @@ fn start(ctx: &Context, km: &Value, kind: Kind, run: bool, requested: &str) -> R
                 job["effort"] = Value::Null;
             }
             ctx.save(COMMAND, |km| {
-                let row = &mut km["run"]["effort"];
+                let effort = &mut km["run"]["effort"];
+                let dispatch = field(prefix, "dispatch");
+                if effort[field(kind.prefix(), "cycle_state")] != "running"
+                    || effort[&dispatch] != row[&dispatch]
+                {
+                    return Err("review dispatch changed before preparing the new start".into());
+                }
                 for key in [
                     "attempt",
                     "state",
@@ -1136,11 +1191,12 @@ fn start(ctx: &Context, km: &Value, kind: Kind, run: bool, requested: &str) -> R
                     "model",
                     "effort",
                     "started_at",
+                    "snapshot",
                 ] {
-                    row[field(prefix, key)] = job[key].clone();
+                    effort[field(prefix, key)] = job[key].clone();
                 }
                 if requested == "fallback" {
-                    row[field(kind.prefix(), "degraded")] = true.into();
+                    effort[field(kind.prefix(), "degraded")] = true.into();
                 }
                 Ok(())
             })?;
@@ -1432,9 +1488,7 @@ fn result(
     let elapsed = age(effort, part).unwrap_or(0) as u64 / 60;
     let tokens = crate::usage::reviewer_tokens(ctx.dir).map_err(|e| e.to_string())?;
     ctx.save(COMMAND, |km| {
-        if km["run"]["effort"][field(part, "dispatch")] != dispatch
-            || km["run"]["effort"]["plan_review_seen"] != "on"
-        {
+        if km["run"]["effort"][field(part, "dispatch")] != dispatch {
             return Err("review dispatch changed before recording the report".into());
         }
         record_report(km, kind, &report, elapsed)?;
@@ -1608,12 +1662,6 @@ pub(super) fn run(
     if Level::PlanReview.read(labels) != "on" {
         return Err("plan review is off".into());
     }
-    ctx.save(COMMAND, |km| {
-        set_mode(km, "on");
-        km["run"]["effort"]["autonomy_seen"] = Level::Autonomy.read(labels).into();
-        Ok(())
-    })?;
-    let km = ctx.km()?;
     match action {
         Action::Start {
             kind,
@@ -1632,7 +1680,12 @@ pub(super) fn run(
             } else {
                 "first"
             },
+            Level::Autonomy.read(labels),
         ),
+        Action::ResetStart { kind, part } => {
+            reset_start(&ctx, kind, part)?;
+            Ok(0)
+        }
         Action::Result {
             kind,
             dispatch,

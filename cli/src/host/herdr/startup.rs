@@ -20,9 +20,9 @@ pub(super) fn start(request: &Value) -> Result<Value> {
     let path = if binding.machine.is_none() {
         path.canonicalize().map_err(Error::unavailable)?
     } else {
-        if !path.is_absolute() || (kind == "claude" && ssh_alias.is_none()) {
+        if !path.is_absolute() || ssh_alias.is_none() {
             return Err(Error::Refused(
-                "remote start requires a canonical path and a Claude SSH alias".into(),
+                "remote start requires a canonical path and an SSH alias".into(),
             ));
         }
         path.to_path_buf()
@@ -48,9 +48,19 @@ pub(super) fn start(request: &Value) -> Result<Value> {
     let lock = machine::state_lock(&record).map_err(Error::unavailable)?;
     lock.lock().map_err(Error::unavailable)?;
 
-    let prepare_trust = || trust::arguments(kind, &path, ssh_alias).map_err(Error::Refused);
+    let config = crate::state::Config::discover().map_err(Error::unavailable)?;
+    let prepare_access = || {
+        let mut args = trust::arguments(kind, &path, ssh_alias).map_err(Error::Refused)?;
+        if kind == "codex"
+            && let Some(git_access) =
+                trust::codex_git_access(&path, ssh_alias).map_err(Error::Refused)?
+        {
+            args.extend(git_access);
+        }
+        Ok(args)
+    };
     let location = find_tab(&target, &workspace, &binding.name)?;
-    let ((tab, pane), trust_args) = match location {
+    let ((tab, pane), access_args) = match location {
         Some(location) => (location, None),
         None => {
             if binding.tab.is_some()
@@ -61,13 +71,13 @@ pub(super) fn start(request: &Value) -> Result<Value> {
                     "the saved herdr tab or agent is in a different location".into(),
                 ));
             }
-            let trust_args = prepare_trust()?;
+            let access_args = prepare_access()?;
             if binding.machine.is_none() && request["setup"] == "run" {
                 setup::run(&path, &binding.name)?;
             }
             (
                 create_tab(&target, &workspace, cwd, &binding.name)?,
-                Some(trust_args),
+                Some(access_args),
             )
         }
     };
@@ -105,10 +115,10 @@ pub(super) fn start(request: &Value) -> Result<Value> {
             Some(args) => serde_json::from_value(args.clone()).map_err(Error::unavailable)?,
         };
         // A running Claude can overwrite its config while the setup script or tab starts.
-        let trust_args = trust_args
+        let access_args = access_args
             .filter(|_| kind != "claude" || binding.machine.is_some())
-            .map_or_else(prepare_trust, Ok)?;
-        let launch = |trust_args: &[String], recovered| {
+            .map_or_else(prepare_access, Ok)?;
+        let launch = |access_args: &[String], recovered| {
             let mut command = vec![
                 "agent",
                 "start",
@@ -122,7 +132,8 @@ pub(super) fn start(request: &Value) -> Result<Value> {
                 "--",
             ];
             command.extend(args.iter().map(String::as_str));
-            command.extend(trust_args.iter().map(String::as_str));
+            command.extend(access_args.iter().map(String::as_str));
+            command.extend(config.agent_args(kind).iter().map(String::as_str));
             if let Some(prompt) = request["prompt"].as_str() {
                 command.push(prompt);
             }
@@ -136,10 +147,10 @@ pub(super) fn start(request: &Value) -> Result<Value> {
             }
             existing(&target, &binding, &reply?["result"]["agent"])
         };
-        let result = match launch(&trust_args, recovered) {
+        let result = match launch(&access_args, recovered) {
             Err(error) if !recovered && error.code("agent_not_ready") => {
                 retry_trust(&target, &binding, kind, &pane, cwd, || {
-                    launch(&prepare_trust()?, false)
+                    launch(&prepare_access()?, false)
                 })
             }
             result => result,
@@ -150,7 +161,7 @@ pub(super) fn start(request: &Value) -> Result<Value> {
             && coordinator.recover()?
         {
             recovered = true;
-            return launch(&prepare_trust()?, true);
+            return launch(&prepare_access()?, true);
         }
         match result {
             Err(Error::Unconfirmed(reason, _)) => {

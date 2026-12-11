@@ -370,6 +370,7 @@ the text in `WG_CONFIG_JSON`). Without a file, there is one Linear workspace wit
 | `coordinator_settings` | The session settings of the coordinator, per agent, in the shape of `worker_settings` and with its merge rules. `wg load --apply` and `wg doctor --fix` merge them into the core worktree's `.claude/settings.local.json` and `.codex/config.toml`, in the same step as `context_limit`, and `wg doctor` reports a core worktree whose files do not have the values. A `context_limit` that is not 0 wins over an `autoCompactWindow` in `coordinator_settings.claude`. A coordinator needs more than a worker (`skills/work-graph/references/setup.md` "Worker sessions"). Default: none, and `wg` writes no file for it. |
 | `tick_label`, `tick_roots` | The launchd label of `wg tick --install`, and the folders where `wg tick` looks for `*-core/.wg/plan.json`. |
 | `agent_replies` | Let project owners reply to idle agents when `wg agents` runs in your Orca terminal. Default is `false`. |
+| `agent_args` | Extra launch arguments for workers, reviewers, coordinators, and health agents on a non-Orca host. Map `codex` or `claude` to an array of strings. Each string is one argument. Default is empty. |
 | `notify` | The channels that tell `human` that a move is theirs (see "Notices" below). Default: none. |
 | `quiet_hours` | `{"from": "HH:MM", "to": "HH:MM", "zone": "<IANA zone>"}`: the hours when `wg` holds reminders and stall alarms (see "Notices"). Without `zone`, the machine's local time. `false` turns them off. Default: 21:00 to 07:00 local time. |
 | `health_interval`, `health_agent` | The status check (`wg health`, `skills/work-graph/references/health.md`): the hours from one check to the next (1 to 168, default 6), and the Orca agent that does the check (default `codex`). |
@@ -380,6 +381,13 @@ the text in `WG_CONFIG_JSON`). Without a file, there is one Linear workspace wit
 | `workspaces[].page_url` | The page for plans in this workspace. It defaults to the top-level `page_url`. `WG_UI_URL` overrides both. |
 | `auth` | Only in the config of a read-only viewer or a full page with owners: `{"domains": ["example.com"]}` names the Google Workspace domains whose accounts may sign in ("Host a read-only viewer"). `wg` does not read it. |
 | `auth.owners` | The emails of owners on a hosted page with sign-in. See "Give owners and viewers access on one hosted page". |
+
+For herdr, `wg doctor` shows the configured launch arguments. With empty
+`agent_args.codex`, a herdr Codex worker uses the Codex default approval
+policy and stops at the first network or out-of-sandbox prompt. To choose the
+permission mode, set the arguments in your config. For example, to run Codex
+with approvals and sandboxing disabled, use
+`"agent_args": {"codex": ["--dangerously-bypass-approvals-and-sandbox"]}`.
 
 A workspace's key comes from `LINEAR_<ID>_API_KEY`, then the `key_env` names, then the private file
 `~/.config/work-graph/<id>-linear-api-key` (mode 600). Keys never go in the config.

@@ -496,8 +496,13 @@ passes `-c projects={"<path>"={trust_level=...}}` on the command line.
     For a remote worker, the same code runs on that machine as `ssh <alias> wg host trust --agent claude
     --path <path>`.
 *   **Codex:** pass `-c projects={"<path>"={trust_level="trusted"}}` as agent arguments for this start only.
+    Pass `--add-dir <git common dir>` next, using the absolute Git common directory of the job worktree.
+    Starts outside a Git repository omit `--add-dir`.
 *   **Other kinds:** refuse the start with "no trust rule for agent <kind>" until a rule exists.
 *   **No global bypass.** `wg` never passes a flag that skips trust or permission checks for all folders.
+    This rule applies to the flags `wg` selects on its own. The human's `agent_args` may contain such a flag.
+    For every non-Orca start, append the configured arguments for the agent kind after the trust and Git access
+    arguments, before the first prompt.
 
 *   **The lock covers `wg` only.** Running Claude processes rewrite their config without the lock, and can write
     an older copy over the new entry. Orca has the same race. `wg` reads the file again just before

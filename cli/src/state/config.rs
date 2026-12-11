@@ -1,7 +1,7 @@
 use super::{invalid, load_keymap, read_object};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     env, fs, io,
     path::{Path, PathBuf},
 };
@@ -10,6 +10,7 @@ pub struct Config {
     pub path: PathBuf,
     values: Value,
     skills: SkillSettings,
+    agent_args: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -208,6 +209,21 @@ fn parse_skill_settings(skills: &Value) -> io::Result<SkillSettings> {
         .map_err(|error| invalid(format!("skills: {error}")))
 }
 
+fn parse_agent_args(args: &Value) -> io::Result<BTreeMap<String, Vec<String>>> {
+    args.as_object()
+        .ok_or_else(|| invalid("agent_args must be an object"))?
+        .iter()
+        .map(|(kind, args)| {
+            if !crate::host::AGENT_KINDS.contains(&kind.as_str()) {
+                return Err(invalid(format!("agent_args.{kind}: unknown agent kind")));
+            }
+            let args = serde_json::from_value(args.clone())
+                .map_err(|_| invalid(format!("agent_args.{kind} must be an array of strings")))?;
+            Ok((kind.clone(), args))
+        })
+        .collect()
+}
+
 fn validate(config: &Value) -> io::Result<()> {
     if config.get("plan_review_minutes").is_some_and(|v| {
         !v.as_u64()
@@ -371,6 +387,13 @@ fn validate(config: &Value) -> io::Result<()> {
 }
 
 impl Config {
+    pub(crate) fn agent_args(&self, kind: &str) -> &[String] {
+        self.agent_args
+            .get(kind)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn skill_settings(&self) -> &SkillSettings {
         &self.skills
     }
@@ -440,6 +463,12 @@ impl Config {
         if let Some(settings) = data.get("agents") {
             validate_agents(settings).map_err(|e| problem(&e.to_string()))?;
         }
+        let agent_args = data
+            .get("agent_args")
+            .map(parse_agent_args)
+            .transpose()
+            .map_err(|error| problem(&error.to_string()))?
+            .unwrap_or_default();
         if data.get("agent_replies").is_some_and(|v| !v.is_boolean()) {
             return Err(problem("agent_replies must be true or false"));
         }
@@ -475,6 +504,7 @@ impl Config {
             path,
             values: config,
             skills,
+            agent_args,
         })
     }
 

@@ -6,6 +6,17 @@ Load the `stax` skill for branches and PRs. Skip the Orca skills. Open the plan 
 
 When a worker is lost, run `wg host workers <plan-dir>` for the saved bindings. To stop a worker, use `wg host stop <plan-dir> <key>`. Wait for a confirmed stop before you reuse its worktree.
 
+## Agent launch arguments
+
+`wg` gives Codex write access to the job worktree's Git common directory so
+that Codex can stage and commit changes from a linked worktree in
+workspace-write mode. Use `agent_args` in the [configuration](../../../README.md#config)
+to add arguments for `codex` or `claude`. These arguments apply to worker,
+reviewer, coordinator, and health starts. `wg doctor` shows the arguments in use.
+
+With empty `agent_args.codex`, a herdr Codex worker uses the Codex default
+approval policy and stops at the first network or out-of-sandbox prompt.
+
 ## Dispatch and follow-up jobs
 
 `wg dispatch <plan-dir> <key> --run` creates the lane and child worktrees when needed. It saves the job and opens the worker in its own tab. Before you change branches use the same stax steps as in [ordering.md](ordering.md).

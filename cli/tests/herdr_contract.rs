@@ -91,6 +91,7 @@ impl Fixture {
             .env("HERDR_CLI_COMMAND", dir.join("herdr"))
             .env("ORCA_CLI_COMMAND", dir.join("orca"))
             .env("CLAUDE_CONFIG_DIR", dir)
+            .env("WG_CONFIG", dir.join("config.json"))
             .env("FIXTURE_WORKTREE", worktree)
             .env_remove("HERDR_ENV")
             .env("HERDR_SESSION", "wg-fixture");
@@ -244,6 +245,28 @@ fn herdr_workspace_fixture() {
 }
 
 #[test]
+fn herdr_starts_codex_without_git_access_args_in_a_plain_folder() {
+    let fixture = Fixture::new();
+    let worktree = fixture.home.path().canonicalize().unwrap();
+    fixture.run("codex-folder", "herdr_start_fixture", &worktree);
+
+    let calls = fixture.calls();
+    let call = calls
+        .iter()
+        .find(|args| args[2..4] == ["agent", "start"])
+        .unwrap();
+    let separator = call.iter().position(|arg| arg == "--").unwrap();
+    let trust = format!(
+        r#"projects={{{}={{trust_level="trusted"}}}}"#,
+        json!(worktree)
+    );
+    assert_eq!(
+        call[separator + 1..],
+        ["-c", trust.as_str(), "first prompt"]
+    );
+}
+
+#[test]
 fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
     for (scenario, launches, cancel) in [
         ("lost", 1, 0),
@@ -269,7 +292,21 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
         let fixture = Fixture::new();
         let dir = fixture.home.path().canonicalize().unwrap();
         let worktree = dir.join("worktree with spaces");
-        fs::create_dir(&worktree).unwrap();
+        let common = if scenario.starts_with("codex") {
+            let source = dir.join("source with spaces");
+            fs::create_dir(&source).unwrap();
+            Some(linked_core(&source, &worktree).join(".git"))
+        } else {
+            fs::create_dir(&worktree).unwrap();
+            None
+        };
+        if scenario == "codex" {
+            fs::write(
+                dir.join("config.json"),
+                r#"{"agent_args":{"codex":["--sandbox","workspace-write"],"claude":["--verbose"]}}"#,
+            )
+            .unwrap();
+        }
         let config = dir.join(".claude.json");
         match scenario {
             "trusted" => fs::write(
@@ -324,6 +361,21 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
                 .count()
         };
         assert_eq!(calls_to("agent", "start"), launches, "{scenario}");
+        if let Some(common) = common {
+            let trust = format!(
+                r#"projects={{{}={{trust_level="trusted"}}}}"#,
+                json!(worktree)
+            );
+            let mut expected = vec!["-c", trust.as_str(), "--add-dir", common.to_str().unwrap()];
+            if scenario == "codex" {
+                expected.extend(["--sandbox", "workspace-write"]);
+            }
+            expected.push("first prompt");
+            for call in calls.iter().filter(|args| args[2..4] == ["agent", "start"]) {
+                let separator = call.iter().position(|arg| arg == "--").unwrap();
+                assert_eq!(call[separator + 1..], expected, "{scenario}");
+            }
+        }
         assert_eq!(calls_to("agent", "send-keys"), cancel, "{scenario}");
         assert_eq!(calls_to("agent", "rename"), 0, "{scenario}");
         assert!(calls_to("tab", "create") <= 1, "{scenario}");
@@ -607,6 +659,64 @@ fn marked_home(fixture: &Fixture) -> PathBuf {
     )
     .unwrap();
     state
+}
+
+#[test]
+fn doctor_reports_herdr_agent_args() {
+    let fixture = Fixture::new();
+    let home = fixture.home.path();
+    let dir = plan(home, "example-core");
+    let marker = marked_home(&fixture).join("hosts.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    state["hosts"]["herdr"]["plans"] = json!([dir]);
+    fs::write(marker, state.to_string()).unwrap();
+
+    let config = home.join("config.json");
+    let doctor = || {
+        let output = fixture
+            .command_for(Path::new(env!("CARGO_BIN_EXE_wg")), "doctor", &dir)
+            .arg("doctor")
+            .env("WG_UI_URL", "http://127.0.0.1:1")
+            .env_remove("LINEAR_API_KEY")
+            .env_remove("LINEAR_DEFAULT_API_KEY")
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    fs::write(
+        &config,
+        r#"{"tick_roots":[],"agent_args":{"codex":[],"claude":["--verbose"]}}"#,
+    )
+    .unwrap();
+    let output = doctor();
+    let warning = "warn herdr codex workers start with the Codex default approval policy; they stop at network and out-of-sandbox prompts. Set agent_args.codex (README Config).";
+    assert!(output.lines().any(|line| line == warning), "{output}");
+    assert!(
+        output
+            .lines()
+            .any(|line| line == r#"ok herdr agent_args.claude: ["--verbose"]"#),
+        "{output}"
+    );
+
+    fs::write(
+        &config,
+        r#"{"tick_roots":[],"agent_args":{"codex":["--sandbox","workspace-write"]}}"#,
+    )
+    .unwrap();
+    let output = doctor();
+    assert!(
+        output
+            .lines()
+            .any(|line| line == r#"ok herdr agent_args.codex: ["--sandbox","workspace-write"]"#),
+        "{output}"
+    );
+    assert!(!output.contains(warning), "{output}");
+    assert!(
+        output
+            .lines()
+            .any(|line| line == "ok herdr agent_args.claude: []"),
+        "{output}"
+    );
 }
 
 #[test]

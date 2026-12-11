@@ -120,7 +120,6 @@ export interface AppOptions {
   linkBus?: LinkBus;
   redisUrl?: string;
   redisPrefix?: string;
-  /** How long the link waits for Redis (tests). */
   redisTiming?: RedisTiming;
   /**
    * The directory where the link keeps its queue and the open asks over a restart. Default: `WG_STATE_DIR`.
@@ -529,7 +528,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       });
       void requestSite.run(installationSite, flushLogouts);
     } else if (hub.hasSockets) hub.restartSockets();
-  }, readOnly, undefined, () => hub.hasSockets, redisTiming) : null;
+  }, readOnly, () => hub.hasSockets, redisTiming) : null;
   const eventLimit = attemptLimit({ redis: redis ?? undefined, prefix: linkPrefix ?? LINK_PREFIX, now: clock }, "usage-events:", 60_000, 60);
   const projectDays = new Set<string>();
   let lastProjectDay = -1;

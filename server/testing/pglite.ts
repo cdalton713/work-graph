@@ -4,8 +4,8 @@ import { safeQuery, type Database, type Query } from "../db/sql.ts";
 let template: Promise<PGlite> | undefined;
 
 /**
- * Boot the one empty PGlite of this test file. A boot takes about 0.4 s, and much longer on a busy machine,
- * so a hook calls this before the tests: a test then only clones it (about 0.08 s).
+ * Boot the one empty PGlite of this module (one per test file). A boot takes about 0.4 s, and much longer on a busy
+ * machine, so a test hook calls this first: each database is then a clone (about 0.08 s).
  */
 export function pgliteTemplate(): Promise<PGlite> {
   template ??= PGlite.create();

@@ -1516,8 +1516,7 @@ describe("/api/link over a real socket", () => {
     fakeLinear("WG");
     const redis = await startLocalRedis();
     closers.push(redis.close);
-    // While Redis is down, a request waits for it (3 s by default) and the reconnect backoff grows to 3 s. Short waits
-    // keep this test inside its time limit on a busy machine; each step below still waits for its own result.
+    // Short Redis waits (3 s each by default) keep the outage steps inside the test time limit on a busy machine.
     const { app, port } = await start(undefined, undefined, { redisUrl: redis.url, redisTiming: { retryMaxMs: 100, readyWaitMs: 200 } });
     const host = `127.0.0.1:${port}`;
     const headers = { host, origin: `http://${host}`, "x-workspace": "work" };

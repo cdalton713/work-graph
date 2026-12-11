@@ -3287,7 +3287,7 @@ describe("sign-in of the viewer", () => {
     let shared = true;
     let now = Date.now();
     const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const list = vi.fn(async (_url: string, _init?: RequestInit) => ({ ok: true, json: async () => ({ data: { teams: { nodes: [{ projects: {
+    const list = vi.fn(async (_url: string, _init?: { headers?: Record<string, string> }) => ({ ok: true, json: async () => ({ data: { teams: { nodes: [{ projects: {
       nodes: [{ id: "p1", name: "Shared", url: "u", status: null, labels: { nodes: shared ? [{ name: "shared", parent: null }] : [] } },
         { id: "p2", name: "Private", url: "u", status: null }],
       pageInfo: { hasNextPage: false, endCursor: null },
@@ -3296,7 +3296,7 @@ describe("sign-in of the viewer", () => {
     const key = `viewer-sockets-${endSession}`;
     vi.stubEnv("LINEAR_API_KEY", key);
     vi.stubGlobal("fetch", list);
-    const reads = () => list.mock.calls.filter(([, init]) => (init?.headers as Record<string, string>)?.Authorization === key).length;
+    const reads = () => list.mock.calls.filter(([, init]) => init?.headers?.Authorization === key).length;
     const page = rolesPage(() => now);
     const http = serve({ fetch: page.fetch, port: 0, hostname: "127.0.0.1" });
     page.injectWebSocket(http as never);

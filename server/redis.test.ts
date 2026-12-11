@@ -30,7 +30,7 @@ it.skipIf(!localRedis).each([false, true])("reconnects a silent subscriber (proc
   await once(proxy, "listening");
   const transitions: boolean[] = [];
   const redis = connectRedis(`redis://127.0.0.1:${(proxy.address() as AddressInfo).port}`, undefined,
-    (ready) => transitions.push(ready), false, 25);
+    (ready) => transitions.push(ready), false, undefined, { probeMs: 25 });
   const now = performance.now.bind(performance);
   const clock = vi.spyOn(performance, "now");
   try {

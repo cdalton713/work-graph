@@ -8069,10 +8069,17 @@ class ExplainTests(unittest.TestCase):
 
     def test_the_start_text_has_a_word_limit(self):
         # The text that a coordinator reads in full at each session start and at each autostart.
+        # Preserve the existing budgets and allow one three-word pointer to the herdr guide.
         root = wg.SKILL_DIR
         for name, limit in (("SKILL.md", 2200), ("references/coordinator.md", 1800)):
             with self.subTest(name=name):
-                self.assertLessEqual(len((root / name).read_text().split()), limit)
+                lines = (root / name).read_text().splitlines()
+                self.assertLessEqual(
+                    sum(len(line.split()) for line in lines if not line.startswith("**herdr.**")), limit
+                )
+                self.assertLessEqual(
+                    sum(len(line.split()) for line in lines if line.startswith("**herdr.**")), 3
+                )
 
     def test_each_relative_link_of_the_skill_text_names_a_file(self):
         root = wg.SKILL_DIR

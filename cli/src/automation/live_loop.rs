@@ -270,6 +270,7 @@ struct Run<'a> {
     actions: Option<Actions>,
     page_url: String,
     claims_error: Option<String>,
+    mail_shown: Vec<crate::host::mailbox::Message>,
 }
 impl Run<'_> {
     fn unavailable(&mut self, error: String) -> Refresh {
@@ -340,10 +341,16 @@ impl Run<'_> {
                 format!("answer @effort -: answers not read ({err})"),
             )),
         }
-        let asks = crate::host::for_caller()
-            .open_asks(&e)
-            .into_result()
-            .unwrap_or_default();
+        let host = crate::host::for_caller();
+        let mut mail_lines = Vec::new();
+        let asks = if host.name() == "orca" {
+            host.open_asks(&e).into_result().unwrap_or_default()
+        } else {
+            let mail = notices::hosted_mail(&e, host)?;
+            self.mail_shown = mail.shown;
+            mail_lines = mail.lines;
+            mail.asks
+        };
         for m in msgs {
             let payload = &m["payload"];
             let id = text(&m["id"]);
@@ -438,6 +445,9 @@ impl Run<'_> {
         extra.append(&mut a.lines);
         a.lines = extra;
         levels(&mut e, &mut a, &labels, self.invocation != Invocation::Join)?;
+        if !mail_lines.is_empty() {
+            a.lines.splice(0..0, mail_lines);
+        }
         let actionable = a.lines.iter().any(|(l, _)| l == "do");
         let complete = a.head == COMPLETE;
         if let Some(link) = &mut self.link {
@@ -542,6 +552,14 @@ impl Coordinator for Run<'_> {
             if !result.complete {
                 writeln!(self.output, "note page {}", self.page_url).map_err(|e| e.to_string())?;
             }
+            if !self.mail_shown.is_empty() {
+                std::io::Write::flush(&mut std::io::stdout().lock()).map_err(|e| e.to_string())?;
+                let mailbox = crate::host::mailbox::Mailbox::at(&self.args.dir);
+                let _lock = mailbox.lock()?;
+                for message in self.mail_shown.drain(..) {
+                    mailbox.receipt(&message)?;
+                }
+            }
         }
         Ok(())
     }
@@ -607,6 +625,7 @@ pub(super) fn next_with_output(
         page_url: publish::url(&e)?,
         actions: None,
         claims_error: None,
+        mail_shown: Vec::new(),
     };
     super::next(
         &mut run,

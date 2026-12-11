@@ -45,6 +45,8 @@ enum Job {
         takeover: bool,
         #[arg(long)]
         work_file: Option<PathBuf>,
+        #[arg(long)]
+        mail: Option<String>,
     },
     Started {
         dir: PathBuf,
@@ -61,6 +63,8 @@ enum Job {
         failed: Option<String>,
         #[arg(long)]
         worktree: Option<PathBuf>,
+        #[arg(long, conflicts_with = "dispatch")]
+        mail: Option<String>,
     },
     Verify {
         dir: PathBuf,
@@ -101,7 +105,10 @@ pub(crate) fn run_test_command(args: &[&str]) -> Result<u8, String> {
 fn execute(job: Job) -> Result<u8, String> {
     let admit = matches!(
         job,
-        Job::Dispatch { .. } | Job::Claim { .. } | Job::Cleanup { .. }
+        Job::Dispatch { .. }
+            | Job::Claim { .. }
+            | Job::Cleanup { .. }
+            | Job::Done { mail: Some(_), .. }
     );
     if admit {
         crate::host::gate();
@@ -143,6 +150,7 @@ fn execute(job: Job) -> Result<u8, String> {
             send,
             takeover,
             work_file,
+            mail,
             ..
         } => launch::claim(
             &ctx,
@@ -151,7 +159,10 @@ fn execute(job: Job) -> Result<u8, String> {
             agent,
             *send,
             *takeover,
-            work_file.as_deref(),
+            launch::ClaimInput {
+                work: work_file.as_deref(),
+                mail: mail.as_deref(),
+            },
         ),
         Job::Started { key, fields, .. } => lifecycle::started(&ctx, key, fields),
         Job::Done {
@@ -159,6 +170,7 @@ fn execute(job: Job) -> Result<u8, String> {
             dispatch,
             failed,
             worktree,
+            mail,
             ..
         } => lifecycle::done(
             &ctx,
@@ -166,6 +178,7 @@ fn execute(job: Job) -> Result<u8, String> {
             dispatch.as_deref(),
             failed.as_deref(),
             worktree.as_deref(),
+            mail.as_deref(),
         ),
         Job::Verify { key, .. } => verify::run(&ctx, key, Path::new(".")),
         Job::Base { phase, .. } => base::run(dir, &install, &plan, phase.as_deref()),

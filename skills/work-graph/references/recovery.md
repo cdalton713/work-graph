@@ -2,6 +2,8 @@
 
 ## Failure
 
+For a lost worker or an interrupted mail command in herdr, see [host-herdr.md](host-herdr.md).
+
 **CI red on a worker PR.** `gh pr checks <n> --json name,bucket,link`. If the failed check's `link` is an Actions run URL (`…/actions/runs/<run-id>…`), run `gh run view <run-id> --log-failed`. Otherwise open the link and record it with the first error, or record that no log is available. Send that as a CI job: `wg claim <plan-dir> <key> ci`. The worker fixes the cause and pushes. A red target branch fails every worker: check the baseline first (SKILL.md step 4).
 
 **Worker fails before a PR exists** (`--outcome failed`, no PR). `wg done <plan-dir> <key> --failed "<first error>"`. Read its failing command and first error. Then send the fix direction to the same dispatch with `wg claim <plan-dir> <key> dispatch`, or ask the human. If the cause is in the design, Replan first.

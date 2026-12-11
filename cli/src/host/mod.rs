@@ -1,6 +1,12 @@
 //! Agent host selection and capabilities.
 
 mod fill;
+pub(crate) use fill::mailbox;
+pub(crate) use fill::workers::{
+    finish_receipt, send_follow_up, wake_coordinator_for_mail, watch_mail,
+};
+mod commands;
+pub(crate) use commands::Commands;
 mod herdr;
 mod orca;
 mod presence;
@@ -188,19 +194,19 @@ pub trait Host {
 
     fn start_worker(
         &self,
-        _ctx: &Context<'_>,
-        _key: &str,
-        _request: &StartRequest<'_>,
+        ctx: &Context<'_>,
+        key: &str,
+        request: &StartRequest<'_>,
     ) -> Result<u8, String> {
-        not_used_error(self)
+        fill::workers::start(self, ctx, key, request)
     }
     fn follow_up(
         &self,
-        _ctx: &Context<'_>,
-        _key: &str,
-        _request: &FollowUp<'_>,
+        ctx: &Context<'_>,
+        key: &str,
+        request: &FollowUp<'_>,
     ) -> Result<u8, String> {
-        not_used_error(self)
+        fill::workers::follow_up(self, ctx, key, request)
     }
     fn stop_worker(&self, _row: &Value) -> Outcome<()> {
         not_used(self)
@@ -236,6 +242,18 @@ pub trait Host {
     }
     fn ready_for_input(&self, _agent: &Value) -> bool {
         false
+    }
+    fn mail_binding(&self, row: &Value, name: &str) -> Result<Value, String> {
+        Ok(serde_json::json!({"agent_name":name, "workspace":row["worktree"]}))
+    }
+    fn mail_coordinator(&self, _dir: &Path) -> Outcome<Option<Value>> {
+        Outcome::Done(None)
+    }
+    fn trust_worker(&self, _kind: &str, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn setup_worker(&self, _path: &Path, _name: &str) -> Result<(), String> {
+        Ok(())
     }
     fn open_asks(&self, _effort: &Effort<'_>) -> Outcome<Vec<Value>> {
         not_used(self)

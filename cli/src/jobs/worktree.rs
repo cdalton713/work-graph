@@ -356,3 +356,96 @@ pub(super) fn prepare(ctx: &Context, k: &str, n: &Names) -> Result<(), String> {
     }
     Ok(())
 }
+
+pub(super) fn prepare_hosted(ctx: &Context, key: &str, names: &Names) -> Result<(), String> {
+    let host = for_caller();
+    let inventory = host
+        .list_workspaces(ctx.dir)
+        .into_result()
+        .map_err(|e| e.to_string())?;
+    if !inventory.complete {
+        return Err(format!("{} worktree inventory is incomplete", host.name()));
+    }
+    let dir = ctx.dir.canonicalize().map_err(|e| e.to_string())?;
+    let core = inventory
+        .items
+        .iter()
+        .find(|tree| {
+            tree.local_path
+                .as_ref()
+                .is_some_and(|path| path.canonicalize().is_ok_and(|path| path == dir))
+        })
+        .ok_or_else(|| format!("coordinator is not in a {} worktree", host.name()))?;
+    let find = |name: &str| {
+        inventory
+            .items
+            .iter()
+            .find(|tree| {
+                repo(&tree.details) == repo(&core.details) && branch(&tree.details) == name
+            })
+            .map(|tree| tree.details.clone())
+    };
+    let tree = if let Some(child) = find(&names.branch) {
+        child
+    } else {
+        let parent = if names.stack == format!("{}-core", field(&ctx.plan["effort"], "slug")?) {
+            core.details.clone()
+        } else {
+            let lane = format!(
+                "{}{}",
+                field(ctx.install.config.settings(), "branch_prefix")?,
+                names.stack
+            );
+            if let Some(tree) = find(&lane) {
+                tree
+            } else {
+                let upstream = format!("origin/{}", names.target);
+                let base = if names.lower.starts_with("origin/") {
+                    &names.lower
+                } else {
+                    &upstream
+                };
+                host.create_workspace(&WorkspaceRequest {
+                    name: &names.stack,
+                    branch: &lane,
+                    parent: WorkspaceParent::Child(&core.details),
+                    base,
+                    setup: "skip",
+                })
+                .into_result()
+                .map_err(|e| e.to_string())?
+                .details
+            }
+        };
+        host.create_workspace(&WorkspaceRequest {
+            name: &names.child,
+            branch: &names.branch,
+            parent: WorkspaceParent::Child(&parent),
+            base: &names.lower,
+            setup: "skip",
+        })
+        .into_result()
+        .map_err(|e| e.to_string())?
+        .details
+    };
+    let path = Path::new(field(&tree, "path")?)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    check(ctx, &path, names)?;
+    if !tracked(&path, names) {
+        output(Command::new("st").current_dir(&path).args([
+            "branch",
+            "track",
+            "--parent",
+            &names.parent,
+        ]))?;
+    }
+    if !tracked(&path, names) {
+        return Err("stax did not track the branch on its parent".into());
+    }
+    ctx.change(key, "dispatch", |row| {
+        row["worktree"] = tree["id"].clone();
+        row["path"] = json!(path);
+        Ok(())
+    })
+}

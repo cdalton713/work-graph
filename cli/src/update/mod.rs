@@ -15,6 +15,7 @@ use std::{
 };
 use tempfile::{Builder, NamedTempFile};
 
+pub(crate) mod check;
 mod install;
 pub use install::command as install_command;
 
@@ -300,11 +301,7 @@ fn check(root: &Path, version: &str, repo: &str) -> Result<&'static str> {
         }
         None => (api, assets),
     };
-    let client = reqwest::blocking::Client::builder()
-        .https_only(api.starts_with("https://"))
-        .user_agent("wg-updater")
-        .timeout(Duration::from_secs(12))
-        .build()?;
+    let client = check::client(api.starts_with("https://"))?;
     let pin = env::var("WG_UPDATE_PIN").ok();
     let endpoint = match &pin {
         Some(v) => {
@@ -381,6 +378,7 @@ fn check(root: &Path, version: &str, repo: &str) -> Result<&'static str> {
         },
         Some(&active),
     )?;
+    start_skills_update(root);
     Ok("Installed verified release.")
 }
 
@@ -520,13 +518,108 @@ fn rollback(root: &Path, version: &str) -> Result<()> {
     switch(root, work.path(), "current", &previous)
 }
 
-fn due(root: &Path) -> Result<bool> {
-    if env::var_os("WG_UPDATE").is_some_and(|v| v == "off")
-        || root.join("update-hold").try_exists()?
+/// Launch the newly active binary so it uses its own bundled skills.
+fn start_skills_update(root: &Path) {
+    if let Err(error) = Command::new(root.join("current/wg"))
+        // Keep the argument compatible with a retained binary from before the daily job.
+        .arg(SKILLS_JOB.flag)
+        .env("WG_SKILLS_REFRESH_BUNDLED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
     {
+        eprintln!("wg skills: {error}; run wg skills --install");
+    }
+}
+
+fn claim_skills_bootstrap(root: &Path) -> Result<bool> {
+    // Keep the marker outside the store so an explicit uninstall survives a restart.
+    match File::create_new(root.join("skills-bootstrap")) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn bootstrap_skills(root: &Path) -> Result<()> {
+    if root
+        .join("current/skills/work-graph/requires.json")
+        .is_file()
+        && !root.join("skills").try_exists()?
+        && claim_skills_bootstrap(root)?
+    {
+        start_skills_update(root);
+    }
+    Ok(())
+}
+
+pub(crate) struct SkillRelease {
+    pub previous: Option<String>,
+    pub commit: String,
+    pub folder: PathBuf,
+}
+
+pub(crate) fn skills_release(root: &Path, version: &str, verify: bool) -> Result<SkillRelease> {
+    let current = fs::read_link(root.join("current"))?;
+    if generation_version(&current)? != version {
+        return Err(
+            "the active release changed; run wg skills --install from the active wg".into(),
+        );
+    }
+    let manifest = if verify {
+        inspect_generation(root, &current)?
+    } else {
+        serde_json::from_slice(&read(&root.join(&current), "manifest.json", METADATA)?)?
+    };
+    let previous = match fs::read_link(root.join("previous")) {
+        Ok(path) => Some(generation_version(&path)?.to_owned()).filter(|v| v != version),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(SkillRelease {
+        previous,
+        commit: manifest.commit,
+        folder: root.join(current).join("skills/work-graph"),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum JobLock {
+    ReleaseRoot,
+    SkillsStore,
+}
+
+struct DailyJob {
+    flag: &'static str,
+    stamp: &'static str,
+    lock: JobLock,
+    limit: Duration,
+}
+
+const RELEASE_JOB: DailyJob = DailyJob {
+    flag: "--wg-background-update",
+    stamp: "update-check",
+    lock: JobLock::ReleaseRoot,
+    limit: Duration::from_secs(60),
+};
+
+const SKILLS_JOB: DailyJob = DailyJob {
+    flag: "--wg-skills-update",
+    stamp: "skills-check",
+    lock: JobLock::SkillsStore, // Store::locked holds skills/.lock.
+    limit: Duration::from_secs(5 * 60),
+};
+
+pub(crate) fn checks_disabled() -> bool {
+    env::var_os("WG_UPDATE").is_some_and(|v| v == "off")
+}
+
+fn due(root: &Path, job: &DailyJob) -> Result<bool> {
+    if checks_disabled() || root.join("update-hold").try_exists()? {
         return Ok(false);
     }
-    let stamp = root.join("update-check");
+    let stamp = root.join(job.stamp);
     match stamp.symlink_metadata() {
         Ok(meta)
             if !meta.is_file()
@@ -541,28 +634,45 @@ fn due(root: &Path) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    Ok(true)
+    match job.lock {
+        JobLock::ReleaseRoot => Ok(true),
+        JobLock::SkillsStore => crate::skills::auto_update(),
+    }
 }
 
-fn claim(root: &Path, version: &str) -> Result<bool> {
-    let lock = File::open(root)?;
-    lock.try_lock()?;
-    managed(version)?;
-    if !due(root)? {
+// Call the skills claim while Store::locked holds the store lock. Release
+// downloads leave their root lock free until verification and activation.
+fn claim(root: &Path, version: Option<&str>, job: &DailyJob) -> Result<bool> {
+    let _lock = if let JobLock::ReleaseRoot = job.lock {
+        let lock = File::open(root)?;
+        lock.try_lock()?;
+        managed(version.ok_or("release job needs a managed version")?)?;
+        Some(lock)
+    } else {
+        None
+    };
+    if !due(root, job)? {
         return Ok(false);
     }
-    cleanup(root)?;
-    atomic(root, "update-check", b"")?;
-    atomic(
-        root,
-        "update-result",
-        b"Check started. If interrupted, the current version remains usable.",
-    )?;
+    if let JobLock::ReleaseRoot = job.lock {
+        cleanup(root)?;
+        atomic(
+            root,
+            "update-result",
+            b"Check started. If interrupted, the current version remains usable.",
+        )?;
+    }
+    atomic(root, job.stamp, b"")?;
     Ok(true)
 }
 
-fn schedule(root: &Path, version: &str) -> Result<()> {
-    if !due(root)? {
+fn schedule(root: &Path, version: &str, job: &DailyJob) -> Result<()> {
+    // Bootstrap handles new installations. A daily check must not recreate an
+    // explicitly uninstalled store.
+    if matches!(job.lock, JobLock::SkillsStore) && !root.join("skills").is_dir() {
+        return Ok(());
+    }
+    if !due(root, job)? {
         return Ok(());
     }
     if root.metadata()?.permissions().readonly() {
@@ -571,7 +681,7 @@ fn schedule(root: &Path, version: &str) -> Result<()> {
     // Check effective write access (including read-only mounts) before spawning.
     drop(NamedTempFile::new_in(root)?);
     Command::new(root.join(generation(version)).join("wg"))
-        .arg("--wg-background-update")
+        .arg(job.flag)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -579,18 +689,73 @@ fn schedule(root: &Path, version: &str) -> Result<()> {
     Ok(())
 }
 
+fn watchdog(job: &DailyJob) {
+    let limit = job.limit;
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        std::process::exit(1)
+    });
+}
+
+fn skills_job(root: &Path, refresh_bundled: bool) -> ExitCode {
+    watchdog(&SKILLS_JOB);
+    let result = (|| {
+        if refresh_bundled || due(root, &SKILLS_JOB)? {
+            return crate::skills::background(refresh_bundled, || claim(root, None, &SKILLS_JOB));
+        }
+        Ok(vec![])
+    })();
+    match result {
+        Ok(notices) => crate::skills::print_status(notices),
+        Err(error) => {
+            eprintln!("wg skills: {error}; run wg skills --install");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_egm_status() {
+    match crate::skills::egm_status() {
+        Ok(Some(line)) => println!("{line}"),
+        Ok(None) => println!("egm: no recorded check."),
+        Err(error) => println!("egm: {error}"),
+    }
+}
+
 pub fn on_start() -> Option<ExitCode> {
+    let mut args = env::args_os().skip(1);
+    let first = args.next();
+    let second = args.next();
+    let third = args.next();
+    #[cfg(debug_assertions)]
+    if first.as_deref().is_some_and(|arg| arg == SKILLS_JOB.flag)
+        && second.is_none()
+        && third.is_none()
+        && crate::skills::has_fetch_fixture()
+    {
+        let root = PathBuf::from(env::var_os("HOME")?).join(".local/share/work-graph");
+        fs::create_dir_all(&root).ok()?;
+        return Some(skills_job(&root, false));
+    }
+    if option_env!("WG_RELEASE_VERSION").is_none()
+        && matches!((first.as_deref(), second.as_deref(), third.as_deref()),
+            (Some(cmd), Some(arg), None) if cmd == "update" && arg == "status")
+    {
+        print_egm_status();
+        return Some(ExitCode::SUCCESS);
+    }
     let version = option_env!("WG_RELEASE_VERSION")?;
     let repo = option_env!("WG_RELEASE_REPOSITORY")?;
     let root = managed(version).ok()?;
-    let mut args = env::args_os().skip(1);
-    match (args.next().as_deref(), args.next().as_deref(), args.next()) {
-        (Some(flag), None, None) if flag == "--wg-background-update" => {
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_secs(60));
-                std::process::exit(1)
-            });
-            if claim(&root, version).unwrap_or(false) {
+    match (first.as_deref(), second.as_deref(), third) {
+        (Some(flag), None, None) if flag == SKILLS_JOB.flag => {
+            let refresh_bundled =
+                env::var_os("WG_SKILLS_REFRESH_BUNDLED").is_some_and(|v| v == "1");
+            Some(skills_job(&root, refresh_bundled))
+        }
+        (Some(flag), None, None) if flag == RELEASE_JOB.flag => {
+            watchdog(&RELEASE_JOB);
+            if claim(&root, Some(version), &RELEASE_JOB).unwrap_or(false) {
                 let result = check(&root, version, repo);
                 let message = match result {
                     Ok(message) => message,
@@ -614,6 +779,7 @@ pub fn on_start() -> Option<ExitCode> {
             Some(ExitCode::SUCCESS)
         }
         (Some(cmd), Some(arg), None) if cmd == "update" && arg == "status" => {
+            let _ = bootstrap_skills(&root);
             println!("Active version {version}");
             if root.metadata().is_ok_and(|m| m.permissions().readonly()) {
                 println!("Installation is read-only.");
@@ -633,6 +799,7 @@ pub fn on_start() -> Option<ExitCode> {
                     "Plugin files changed. Run wg agents --install to review the registered plugin and any requested access."
                 );
             }
+            print_egm_status();
             Some(ExitCode::SUCCESS)
         }
         (Some(cmd), Some(arg), None) if cmd == "update" && arg == "rollback" => {
@@ -643,9 +810,25 @@ pub fn on_start() -> Option<ExitCode> {
                     ExitCode::FAILURE
                 }
             })
+            .inspect(|status| {
+                if *status == ExitCode::SUCCESS {
+                    start_skills_update(&root);
+                }
+            })
+        }
+        (Some(cmd), Some(arg), None)
+            if cmd == "skills" && (arg == "--install" || arg == "--uninstall") =>
+        {
+            if arg == "--uninstall" {
+                let _ = claim_skills_bootstrap(&root);
+            }
+            let _ = schedule(&root, version, &RELEASE_JOB);
+            None
         }
         _ => {
-            let _ = schedule(&root, version);
+            let _ = bootstrap_skills(&root);
+            let _ = schedule(&root, version, &RELEASE_JOB);
+            let _ = schedule(&root, version, &SKILLS_JOB);
             None
         }
     }
@@ -655,6 +838,43 @@ pub fn on_start() -> Option<ExitCode> {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn first_start_of_an_upgraded_release_schedules_skills_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let active = root.join("current");
+        let skill = active.join("skills/work-graph");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("requires.json"), "[]").unwrap();
+        let binary = active.join("wg");
+        fs::write(
+            &binary,
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"${0%/*}/../starts\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::create_dir(root.join("skills")).unwrap();
+        bootstrap_skills(root).unwrap();
+        assert!(!root.join("skills-bootstrap").exists());
+        fs::remove_dir(root.join("skills")).unwrap();
+
+        bootstrap_skills(root).unwrap();
+        assert!(!claim_skills_bootstrap(root).unwrap());
+        bootstrap_skills(root).unwrap();
+
+        let log = root.join("starts");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !fs::metadata(&log).is_ok_and(|info| info.len() > 0) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "skill refresh did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fs::read_to_string(log).unwrap(), "--wg-skills-update\n");
+    }
 
     fn archive(names: &[&str]) -> Vec<u8> {
         let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(

@@ -52,6 +52,8 @@ jobs:
           python-version: "3.12"
       - run: python3 -m unittest test_wg
         working-directory: tests/cli-parity/reference
+      - run: python3 -m unittest test_pr_threads
+        working-directory: skills/work-graph/bundled/gh-close-review-loop/scripts
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -123,14 +123,24 @@ pub(super) fn publish(
             crate::page::save_run_keymap(e.dir, &guard, &e.plan, &mut km)?;
         }
     }
+    let human = text(&e.install.config.settings()["human"]);
+    let metrics = crate::local::metrics::Metrics::read(e.dir, &e.plan, &km["run"], human)
+        .unwrap_or_else(|error| {
+            eprintln!("warn metrics: {error}");
+            Default::default()
+        })
+        .note();
     let body = std::iter::once(a.head.clone())
         .chain(std::iter::once(String::new()))
         .chain(a.lines.iter().map(|(l, t)| format!("- `{l}` {t}")))
+        .chain(std::iter::once(format!("- `note` {metrics}")))
         .collect::<Vec<_>>()
         .join("\n")
         .trim_end()
         .to_string();
-    let mut data = json!({"wg":1,"status":a.head,"wave":wave,"lines":messages(a)});
+    let mut lines = messages(a);
+    lines.push(json!({"level":"note","text":metrics}));
+    let mut data = json!({"wg":1,"status":a.head,"wave":wave,"lines":lines});
     let stable = format!("{body}\n\n```json\n{}\n```", document_json(&data)?);
     let sha = format!("{:x}", Sha256::digest(stable));
     let ran = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();

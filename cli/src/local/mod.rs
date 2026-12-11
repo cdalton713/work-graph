@@ -2,6 +2,7 @@ mod card;
 mod contract;
 mod graph;
 mod journal;
+pub(crate) mod metrics;
 mod rows;
 pub mod time;
 

@@ -1,9 +1,13 @@
 usage: wg doctor [-h] [--fix] [dir]
 
+Check required skills and the Linear MCP server for each agent CLI on PATH.
+
 positional arguments:
   dir
 
 options:
   -h, --help  show this help message and exit
   --fix       also write the coordinator settings and context limit of each
-              loaded effort
+              loaded effort, install the skills managed by wg and add the
+              Linear MCP server for Claude Code if needed. For Codex,
+              follow the setup steps in the output.

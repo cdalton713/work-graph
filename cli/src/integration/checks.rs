@@ -416,6 +416,7 @@ pub(super) fn doctor(
     }
     let plan = dir.map(|p| install.config.load_plan(p));
     let mut lines = vec![];
+    lines.extend(diagnostics::agent_setup(fix));
     let mut dirs = machine::plans(&roots).map_err(|e| e.to_string())?;
     if let Some(dir) = dir {
         dirs.insert(dir.canonicalize().unwrap_or_else(|_| dir.into()));

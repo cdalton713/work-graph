@@ -9,6 +9,39 @@ use std::{
 pub struct Config {
     pub path: PathBuf,
     values: Value,
+    skills: SkillSettings,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct SkillSettings {
+    pub auto_update: bool,
+    pub pin: SkillPins,
+}
+
+impl Default for SkillSettings {
+    fn default() -> Self {
+        Self {
+            auto_update: true,
+            pin: SkillPins::default(),
+        }
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct SkillPins {
+    #[serde(deserialize_with = "egm_pin")]
+    pub egm: Option<String>,
+}
+
+fn egm_pin<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let tag: String = serde::Deserialize::deserialize(input)?;
+    if crate::skills::valid_egm_tag(&tag) {
+        Ok(Some(tag))
+    } else {
+        Err(serde::de::Error::custom("invalid EGM release tag"))
+    }
 }
 
 fn expand(path: &Path) -> io::Result<PathBuf> {
@@ -148,6 +181,17 @@ fn id_ok(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn parse_skill_settings(skills: &Value) -> io::Result<SkillSettings> {
+    if !skills.is_object() {
+        return Err(invalid("skills must be an object"));
+    }
+    if skills.get("pin").is_some_and(|pin| !pin.is_object()) {
+        return Err(invalid("skills.pin must be an object"));
+    }
+    serde_json::from_value::<SkillSettings>(skills.clone())
+        .map_err(|error| invalid(format!("skills: {error}")))
+}
+
 fn validate(config: &Value) -> io::Result<()> {
     for (field, source) in std::iter::once(("page_url".to_owned(), config)).chain(
         config["workspaces"]
@@ -269,6 +313,44 @@ fn validate(config: &Value) -> io::Result<()> {
 }
 
 impl Config {
+    pub(crate) fn skill_settings(&self) -> &SkillSettings {
+        &self.skills
+    }
+
+    pub(crate) fn pin_egm(&self, tag: &str) -> io::Result<()> {
+        // Read the unmerged settings so writing one pin does not expand defaults.
+        let (path, mut data, permissions) = match self.path.symlink_metadata() {
+            Ok(_) => {
+                let path = self.path.canonicalize()?;
+                let data = read_object(&path)?;
+                let permissions = path.metadata()?.permissions();
+                (path, data, Some(permissions))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (self.path.clone(), json!({}), None)
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(skills) = data.get("skills") {
+            parse_skill_settings(skills)?;
+        }
+        data["skills"]["pin"]["egm"] = json!(tag);
+        parse_skill_settings(&data["skills"])?;
+        let parent = path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        super::write_pretty_json(&mut temp, &data)?;
+        if let Some(permissions) = permissions {
+            temp.as_file().set_permissions(permissions)?;
+        }
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
+        Ok(())
+    }
+
     pub fn settings(&self) -> &Value {
         &self.values
     }
@@ -299,6 +381,14 @@ impl Config {
         if data.get("agent_replies").is_some_and(|v| !v.is_boolean()) {
             return Err(problem("agent_replies must be true or false"));
         }
+        // Apply native skill defaults without adding implicit fields to the
+        // config report shared with the development oracle.
+        let defaults = config
+            .as_object_mut()
+            .and_then(|values| values.remove("skills"))
+            .ok_or_else(|| problem("missing skill defaults"))?;
+        let skills = parse_skill_settings(data.get("skills").unwrap_or(&defaults))
+            .map_err(|error| problem(&error.to_string()))?;
         overlay(&mut config, &data)?;
         let list = config["workspaces"]
             .as_array_mut()
@@ -322,6 +412,7 @@ impl Config {
         Ok(Self {
             path,
             values: config,
+            skills,
         })
     }
 

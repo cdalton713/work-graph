@@ -83,7 +83,7 @@ pub(super) fn print(rows: &[Value], roles: &Value, total: &Value, all: bool) {
         );
     }
     println!();
-    for role in ["coordinator", "worker", "other", "total"] {
+    for role in super::ROLES.into_iter().chain(["total"]) {
         let part = if role == "total" { total } else { &roles[role] };
         if part["sessions"] == 0 {
             continue;

@@ -32,7 +32,10 @@ def resources(commit):
         mode, kind, oid = entry.decode().split()
         if kind != "blob" or mode not in ("100644", "100755"):
             raise ValueError(f"unsupported resource {row!r}")
-        files[name.decode()] = (int(mode[-3:], 8), git("cat-file", "blob", oid))
+        path = Path(name.decode())
+        if path.parts[:3] == ("skills", "work-graph", "bundled") and path.name == "SKILL.md":
+            raise ValueError(f"bundled skill entry must be named SKILL.bundled.md: {path}")
+        files[path.as_posix()] = (int(mode[-3:], 8), git("cat-file", "blob", oid))
     for name in ("skills/work-graph/SKILL.md", "orca-plugin/orca-plugin.json"):
         if name not in files:
             raise ValueError(f"missing resource {name}")

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Close PR Review Loop"
+  short_description: "Fix and independently validate PR feedback"
+  default_prompt: "Use $gh-close-review-loop to address this PR review thoroughly and stop before pushing."

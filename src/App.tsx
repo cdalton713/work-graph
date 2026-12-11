@@ -29,6 +29,7 @@ import { ownerWords } from "./lib/words";
 import { configureSite, site, statusOrder } from "./lib/site";
 import type { Layout } from "./lib/layout";
 import type { Account, AccountConnection, ViewAccount, GraphData, Issue, IssuePatch, Project, ProjectList, ServerStatus } from "./lib/types";
+import { statusViewLines } from "./lib/types";
 import { isStandalone, syncAge, useHover, useNarrow } from "./lib/screen";
 import { useLink } from "./useLink";
 import { canReleaseClaim, claimMarks, matchesClaim, parseClaimFilter, type ClaimFilter, type ProjectClaims } from "./lib/claims";
@@ -785,6 +786,7 @@ export function App({ createProjects, openSettings, overviewWorkspace = site.def
     return next;
   }), []);
   const effort = useMemo(() => parseStatus(data?.status?.content), [data?.status?.content]);
+  const { metrics: metricsNote, lines: statusLines } = statusViewLines(effort?.lines);
   const hasCards = useMemo(() => full?.nodes.some((n) => n.card && !n.issue.external) ?? false, [full]);
   const timing = statusTiming(effort, hasCards, data?.status?.updatedAt ?? null, now);
   const ageLabel = timing?.state === "unknown" ? "changed" : timing?.state === "stale" ? "last ran" : "ran";
@@ -1114,10 +1116,11 @@ export function App({ createProjects, openSettings, overviewWorkspace = site.def
           onClick={() => setEffortOpen(true)}>{stale.text}</button>
       </div>}
       {(showEffort || stale) && <EffortSheet open={effortOpen} onClose={() => setEffortOpen(false)}
-        summary={effortSummary} lines={effort?.lines} age={timing?.age}
+        summary={effortSummary} lines={statusLines} age={timing?.age}
         changed={timing?.state === "unknown"}
         coordinator={coordinator?.text ?? (timing?.state === "listening" ? "coordinator listening" : undefined)}
         coordinatorDetail={coordinator?.title} coordinatorNotice={coordinatorNotice} staleDetail={stale?.title}>
+        {metricsNote && <p aria-label="Effort metrics">{metricsNote.level} {metricsNote.text}</p>}
         {commands(true)}
       </EffortSheet>}
       {(closeError || error || directoryError) && <div className="error" role="alert"><span>{closeError || error || directoryError}</span><button type="button" className="ghost" onClick={() => { setError(null); setCloseError(null); setDirectoryError(null); }}>Dismiss</button></div>}

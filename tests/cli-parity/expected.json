@@ -218,6 +218,7 @@
   ],
   "status --help": [
     "--help",
+    "--metrics",
     "--phase",
     "-h"
   ],
@@ -438,7 +439,7 @@
   },
   "usage effort --json --all": {
     "exit": 0,
-    "stdout": "{\n  \"plan_dir\": \"effort\",\n  \"since\": null,\n  \"sessions\": [],\n  \"roles\": {\n    \"coordinator\": {\n      \"sessions\": 0,\n      \"calls\": 0,\n      \"fresh\": 0,\n      \"cache_write\": 0,\n      \"cache_read\": 0,\n      \"input\": 0,\n      \"output\": 0\n    },\n    \"worker\": {\n      \"sessions\": 0,\n      \"calls\": 0,\n      \"fresh\": 0,\n      \"cache_write\": 0,\n      \"cache_read\": 0,\n      \"input\": 0,\n      \"output\": 0\n    },\n    \"other\": {\n      \"sessions\": 0,\n      \"calls\": 0,\n      \"fresh\": 0,\n      \"cache_write\": 0,\n      \"cache_read\": 0,\n      \"input\": 0,\n      \"output\": 0\n    }\n  },\n  \"total\": {\n    \"sessions\": 0,\n    \"calls\": 0,\n    \"fresh\": 0,\n    \"cache_write\": 0,\n    \"cache_read\": 0,\n    \"input\": 0,\n    \"output\": 0\n  }\n}\n",
+    "stdout": "{\n  \"plan_dir\": \"effort\",\n  \"since\": null,\n  \"sessions\": [],\n  \"roles\": {\n    \"coordinator\": {\n      \"sessions\": 0,\n      \"calls\": 0,\n      \"fresh\": 0,\n      \"cache_write\": 0,\n      \"cache_read\": 0,\n      \"input\": 0,\n      \"output\": 0\n    },\n    \"worker\": {\n      \"sessions\": 0,\n      \"calls\": 0,\n      \"fresh\": 0,\n      \"cache_write\": 0,\n      \"cache_read\": 0,\n      \"input\": 0,\n      \"output\": 0\n    },\n    \"reviewer\": {\n      \"sessions\": 0,\n      \"calls\": 0,\n      \"fresh\": 0,\n      \"cache_write\": 0,\n      \"cache_read\": 0,\n      \"input\": 0,\n      \"output\": 0\n    },\n    \"other\": {\n      \"sessions\": 0,\n      \"calls\": 0,\n      \"fresh\": 0,\n      \"cache_write\": 0,\n      \"cache_read\": 0,\n      \"input\": 0,\n      \"output\": 0\n    }\n  },\n  \"total\": {\n    \"sessions\": 0,\n    \"calls\": 0,\n    \"fresh\": 0,\n    \"cache_write\": 0,\n    \"cache_read\": 0,\n    \"input\": 0,\n    \"output\": 0\n  }\n}\n",
     "stderr": "warn: 1 damaged journal line(s) skipped\n",
     "files": {}
   },

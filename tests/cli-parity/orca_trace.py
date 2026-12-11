@@ -421,6 +421,9 @@ def measure_timeout(root, command, env, cwd, index, ceiling):
     with subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                           start_new_session=True) as wg:
+        if group := os.environ.get("WG_TRACE_GROUP_FILE"):
+            # wg has its own session: the watchdog in probe_timeouts ends it too if it must kill the probe.
+            Path(group).write_text(str(wg.pid))
         deadline = time.monotonic() + 50
         marker = root / "probe"
         try:
@@ -428,8 +431,7 @@ def measure_timeout(root, command, env, cwd, index, ceiling):
                 if marker.exists():
                     pid, started = read(marker)
                     if ready := os.environ.get("WG_TRACE_READY_FILE"):
-                        # The watchdog in probe_timeouts ends this process group if it must kill the probe.
-                        Path(ready).write_text(str(wg.pid))
+                        Path(ready).touch()
                     break
                 assert wg.poll() is None, "wg exited before the selected Orca call"
                 time.sleep(.02)
@@ -871,13 +873,14 @@ def probe_timeouts(runs, expected):
         # so a slow setup cannot cut off a valid measurement.
         setup = 60 + step * case_limits[name] * PROBE_REPLAY_FACTOR
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as child:
-            ready = Path(tmp) / "ready"
+            ready, group = Path(tmp) / "ready", Path(tmp) / "group"
             with preparing:
                 deadline = time.monotonic() + setup
                 # Its own process group: a timeout ends the probe with every process it started.
                 process = child.enter_context(subprocess.Popen(
                     command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    env=os.environ | {"WG_TRACE_READY_FILE": str(ready)}, start_new_session=True,
+                    env=os.environ | {"WG_TRACE_READY_FILE": str(ready), "WG_TRACE_GROUP_FILE": str(group)},
+                    start_new_session=True,
                 ))
                 while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
                     time.sleep(.02)
@@ -889,7 +892,7 @@ def probe_timeouts(runs, expected):
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
                 # The measured wg runs in its own session (measure_timeout).
-                if measured := ready.exists() and ready.read_text().strip():
+                if measured := group.exists() and group.read_text().strip():
                     with suppress(ProcessLookupError):
                         os.killpg(int(measured), signal.SIGKILL)
                 try:

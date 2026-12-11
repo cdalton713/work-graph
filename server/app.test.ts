@@ -4,7 +4,7 @@ import { configureSite, site } from "../src/lib/site.ts";
 import { connectRedis } from "./redis.ts";
 import { localRedis, startLocalRedis } from "./testing/redis.ts";
 import { testTenants } from "./testing/tenants.ts";
-import { pgliteSql } from "./testing/pglite.ts";
+import { pgliteSql, pgliteTemplate } from "./testing/pglite.ts";
 import { host as projectHost, projectFixture } from "./testing/projects.ts";
 import { credentialCrypto } from "./db/crypto.ts";
 import { migrate } from "./db/migrations.ts";
@@ -51,6 +51,7 @@ it.each([
 });
 
 beforeAll(async () => {
+  await pgliteTemplate();
   dist = (await mkdtemp(join(tmpdir(), "wg-ui-"))) + sep;
   await mkdir(join(dist, "assets"));
   await writeFile(join(dist, "index.html"), "<html>wg</html>");
@@ -3286,13 +3287,16 @@ describe("sign-in of the viewer", () => {
     let shared = true;
     let now = Date.now();
     const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const list = vi.fn(async () => ({ ok: true, json: async () => ({ data: { teams: { nodes: [{ projects: {
+    const list = vi.fn(async (_url: string, _init?: RequestInit) => ({ ok: true, json: async () => ({ data: { teams: { nodes: [{ projects: {
       nodes: [{ id: "p1", name: "Shared", url: "u", status: null, labels: { nodes: shared ? [{ name: "shared", parent: null }] : [] } },
         { id: "p2", name: "Private", url: "u", status: null }],
       pageInfo: { hasNextPage: false, endCursor: null },
     } }] } } }) }));
-    vi.stubEnv("LINEAR_API_KEY", "test-key");
+    // fetch is global: count only the Linear reads of this page, which carry its own key.
+    const key = `viewer-sockets-${endSession}`;
+    vi.stubEnv("LINEAR_API_KEY", key);
     vi.stubGlobal("fetch", list);
+    const reads = () => list.mock.calls.filter(([, init]) => (init?.headers as Record<string, string>)?.Authorization === key).length;
     const page = rolesPage(() => now);
     const http = serve({ fetch: page.fetch, port: 0, hostname: "127.0.0.1" });
     page.injectWebSocket(http as never);
@@ -3333,7 +3337,8 @@ describe("sign-in of the viewer", () => {
       expect(presence).toMatchObject({ queued: 0, waiting: 0, coordinators: [{ host: "", plan: "" }, { host: "", plan: "" }] });
       expect(new Set(presence.coordinators.map((row: { session: string }) => row.session)).size).toBe(2);
 
-      const calls = list.mock.calls.length;
+      const calls = reads();
+      expect(calls).toBeGreaterThan(0);
       now += 6_000;
       await page.link.hub.publish({ ...ref, id: "p2" }, "changed", { by: "page", what: "issue", issues: ["WG-2"] });
       await send("wrote", { issues: ["WG-1"] });
@@ -3341,14 +3346,14 @@ describe("sign-in of the viewer", () => {
       expect(view.messages.map((m) => m.type)).toEqual(["presence", "changed"]);
       expect(view.messages[1]).toMatchObject({ project: { id: "p1" }, payload: { issues: [] } });
       expect(JSON.stringify(view.messages)).not.toContain("private-");
-      expect(list).toHaveBeenCalledTimes(calls);
+      expect(reads()).toBe(calls);
 
       now += 60_000;
       await send("wrote", { issues: ["WG-1"] });
       await vi.waitFor(() => expect(own.messages.filter((m) => m.type === "changed")).toHaveLength(2));
       expect(view.messages).toHaveLength(2);
       expect(overview.messages).toHaveLength(2);
-      expect(list).toHaveBeenCalledTimes(calls);
+      expect(reads()).toBe(calls);
 
       await page.request("/api/projects", { headers: viewer });
       shared = false;

@@ -22,7 +22,8 @@ test("the coordinator checks the selected owner's device count", async () => {
         auth: { clientId: "client", clientSecret: "secret", secret: linkToken, owners, domains: [] },
         pushEnv: enabled ? { WG_VAPID_PUBLIC_KEY: keys.getPublicKey().toString("base64url"),
           WG_VAPID_SUBJECT: "mailto:push@example.com",
-          WG_VAPID_PRIVATE_KEY: keys.getPrivateKey().toString("base64url") } : {},
+          // getPrivateKey drops leading zero bytes (about 1 key in 250); a VAPID private key has 32.
+          WG_VAPID_PRIVATE_KEY: Buffer.from(keys.getPrivateKey("hex").padStart(64, "0"), "hex").toString("base64url") } : {},
       });
       const status = (recipient = "", token = linkToken) => app.request("/api/push/status" +
         (recipient ? "?" + new URLSearchParams({ recipient }) : ""), { headers: { host, authorization: "Bearer " + token } });

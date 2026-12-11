@@ -16,7 +16,16 @@ export class RedisCommandFailed extends Error {
   constructor() { super("Redis command failed"); }
 }
 
-export function connectRedis(url: string, prefix = LINK_PREFIX, changed: (ready: boolean) => void = () => {}, sessionsOnly = false, probeMs = 20_000, hasSockets = () => false) {
+/** How long the link waits for Redis (tests shorten it). */
+export interface RedisTiming {
+  /** The longest wait between two reconnect attempts. Default: 3 s. */
+  retryMaxMs?: number;
+  /** How long a request waits for Redis to be ready before it fails. Default: `READY_WAIT_MS`. */
+  readyWaitMs?: number;
+}
+
+export function connectRedis(url: string, prefix = LINK_PREFIX, changed: (ready: boolean) => void = () => {}, sessionsOnly = false, probeMs = 20_000, hasSockets = () => false,
+  { retryMaxMs = 3_000, readyWaitMs = READY_WAIT_MS }: RedisTiming = {}) {
   try {
     const parsed = new URL(url);
     if (!["redis:", "rediss:"].includes(parsed.protocol) || !parsed.hostname) throw new Error();
@@ -31,7 +40,7 @@ export function connectRedis(url: string, prefix = LINK_PREFIX, changed: (ready:
     connectTimeout: 2_000,
     commandTimeout: 2_000,
     maxRetriesPerRequest: 0,
-    retryStrategy: (attempt: number) => Math.min(100 * 2 ** (attempt - 1), 3_000),
+    retryStrategy: (attempt: number) => Math.min(100 * 2 ** (attempt - 1), retryMaxMs),
   };
   const channel = prefix + "events";
   let commands: Redis | undefined, subscriber: Redis | undefined;
@@ -56,7 +65,7 @@ export function connectRedis(url: string, prefix = LINK_PREFIX, changed: (ready:
       lossLog = setTimeout(() => {
         loggedLoss = true;
         console.warn("Redis link lost");
-      }, READY_WAIT_MS);
+      }, readyWaitMs);
       lossLog.unref();
     } else if (next === "ready" && loggedLoss) {
       loggedLoss = false;
@@ -174,7 +183,7 @@ export function connectRedis(url: string, prefix = LINK_PREFIX, changed: (ready:
   timer?.unref();
 
   if (!sessionsOnly) void start();
-  async function waitFor(predicate: () => boolean, ms = READY_WAIT_MS) {
+  async function waitFor(predicate: () => boolean, ms = readyWaitMs) {
     start();
     if (!predicate() && !stopped && ms > 0) {
       await new Promise<void>((resolve) => {
@@ -195,7 +204,7 @@ export function connectRedis(url: string, prefix = LINK_PREFIX, changed: (ready:
     call: (connection: Redis) => Promise<T>,
     { requireBus = true, write = false, retry = false, recover = false } = {},
   ): Promise<T> {
-    let remaining = READY_WAIT_MS;
+    let remaining = readyWaitMs;
     const wait = async () => {
       const before = performance.now();
       await waitFor(() => available(requireBus, write, recover), remaining);

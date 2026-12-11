@@ -202,12 +202,16 @@ pub(crate) fn install() -> Result<Lines> {
     let store = Store::open()?;
     store.locked(|| {
         let mut notices = install_bundled(&store)?;
-        if !store.path.join("egm/current").is_dir() && !crate::update::checks_disabled() {
-            match update(&store) {
-                Err(error) if error.is::<fetch::Offline>() => {
-                    notices.push(("warn".into(), format!("egm: {error}")));
+        if !crate::update::checks_disabled() {
+            let config = crate::state::Config::discover()?;
+            let pin = config.skill_settings().pin.egm.as_deref();
+            if pin.is_some() || !store.path.join("egm/current").is_dir() {
+                match update(&store, pin) {
+                    Err(error) if error.is::<fetch::Offline>() => {
+                        notices.push(("warn".into(), format!("egm: {error}")));
+                    }
+                    result => notices.extend(result?),
                 }
-                result => notices.extend(result?),
             }
         }
         Ok(notices)
@@ -256,11 +260,13 @@ fn with_reconcile(
     run(&|| reconcile(store, &release, &requirements))
 }
 
-fn update(store: &Store) -> Result<Lines> {
+fn update(store: &Store, pin: Option<&str>) -> Result<Lines> {
+    with_reconcile(store, |reconcile| fetch::update(store, pin, reconcile))
+}
+
+fn check_egm(store: &Store) -> Result<Lines> {
     let config = crate::state::Config::discover()?;
-    with_reconcile(store, |reconcile| {
-        fetch::update(store, config.skill_settings().pin.egm.as_deref(), reconcile)
-    })
+    update(store, config.skill_settings().pin.egm.as_deref())
 }
 
 pub(crate) fn auto_update() -> Result<bool> {
@@ -281,7 +287,7 @@ pub(crate) fn background(
             vec![]
         };
         if claim()? {
-            notices.extend(update(&store)?);
+            notices.extend(check_egm(&store)?);
         }
         Ok(notices)
     })
@@ -446,12 +452,15 @@ pub fn command(mut args: impl Iterator<Item = OsString>) -> Option<ExitCode> {
         (Some("--install"), None, None) => install(),
         (Some("--uninstall"), None, None) => uninstall().map(|()| vec![]),
         (Some("--update"), None, None) => {
-            Store::open().and_then(|store| store.locked(|| update(&store)))
+            Store::open().and_then(|store| store.locked(|| check_egm(&store)))
         }
         (Some("--rollback"), Some(source), None) if source == "egm" => {
             Store::open().and_then(|store| {
                 store.locked(|| {
-                    with_reconcile(&store, |reconcile| fetch::rollback(&store, reconcile))
+                    let config = crate::state::Config::discover()?;
+                    with_reconcile(&store, |reconcile| {
+                        fetch::rollback(&store, &config, reconcile)
+                    })
                 })
             })
         }

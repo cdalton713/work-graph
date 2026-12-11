@@ -6,3 +6,6 @@ Show the required skills and their providers for Claude Code and Codex.
   --uninstall        Remove the links managed by wg and the skill store.
   --update           Check for a new EGM release now.
   --rollback SOURCE  Use and pin the previous EGM release. SOURCE must be egm.
+
+Remove skills.pin.egm from the wg config to clear the pin.
+With WG_UPDATE=off, --install skips the EGM download.

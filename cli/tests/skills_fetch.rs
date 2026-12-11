@@ -41,6 +41,18 @@ impl Home {
         self.0.path().join(".local/share/work-graph/skills")
     }
 
+    fn config(&self) -> PathBuf {
+        self.0.path().join("config.json")
+    }
+
+    fn pin(&self, tag: &str) {
+        fs::write(
+            self.config(),
+            json!({"skills": {"pin": {"egm": tag}}}).to_string(),
+        )
+        .unwrap();
+    }
+
     fn source(&self) -> serde_json::Value {
         serde_json::from_slice::<serde_json::Value>(
             &fs::read(self.store().join("sources.json")).unwrap(),
@@ -153,6 +165,13 @@ fn tar_routes(tag: &str, archive: Vec<u8>) -> BTreeMap<String, Vec<u8>> {
             archive,
         ),
     ])
+}
+
+fn pinned_routes(tag: &str) -> BTreeMap<String, Vec<u8>> {
+    let mut routes = tar_routes(tag, tarball(FILES));
+    let release = routes.remove(LATEST).unwrap();
+    routes.insert(format!("/repos{UPSTREAM}/releases/tags/{tag}"), release);
+    routes
 }
 
 impl Drop for Home {
@@ -368,15 +387,43 @@ fn offline_first_install_still_copies_the_bundled_skills() {
 fn configured_pin_stops_the_update() {
     let home = Home::new();
     home.install_tag("v1");
-    fs::write(
-        home.0.path().join("config.json"),
-        r#"{"skills":{"pin":{"egm":"v1"}}}"#,
-    )
-    .unwrap();
+    home.pin("v1");
     let output = home.serve(BTreeMap::new(), &["skills", "--update"]);
     assert!(output.status.success(), "{output:?}");
     home.assert_current("v1");
-    assert_eq!(home.source()["result"], "pinned to v1");
+    assert_eq!(home.source()["result"], "up to date");
+}
+
+#[test]
+fn first_install_downloads_the_pinned_release() {
+    let home = Home::new();
+    home.pin("v1");
+    let output = home.serve(pinned_routes("v1"), &["skills", "--install"]);
+    assert!(output.status.success(), "{output:?}");
+    home.assert_current("v1");
+}
+
+#[test]
+fn a_different_pin_switches_to_the_selected_tag() {
+    let home = Home::new();
+    home.install_tag("v1");
+    home.pin("v2");
+    let output = home.serve(pinned_routes("v2"), &["skills", "--update"]);
+    assert!(output.status.success(), "{output:?}");
+    home.assert_current("v2");
+    assert_eq!(
+        fs::read_link(home.store().join("egm/previous")).unwrap(),
+        Path::new("v1")
+    );
+
+    home.pin("v1");
+    let output = home.serve(BTreeMap::new(), &["skills", "--update"]);
+    assert!(output.status.success(), "{output:?}");
+    home.assert_current("v1");
+    assert_eq!(
+        fs::read_link(home.store().join("egm/previous")).unwrap(),
+        Path::new("v2")
+    );
 }
 
 #[test]
@@ -405,13 +452,43 @@ fn rollback_restores_the_previous_tag_and_pins_it() {
     let home = Home::new();
     home.install_tag("v1");
     home.install_tag("v2");
+    let mut config = json!({"human": "Operator", "skills": {"auto_update": false}});
+    fs::write(home.config(), config.to_string()).unwrap();
     let output = home.serve(BTreeMap::new(), &["skills", "--rollback", "egm"]);
     assert!(output.status.success(), "{output:?}");
+    assert!(stdout(&output).contains("Remove skills.pin.egm"));
     home.assert_current("v1");
-    assert_eq!(home.source()["pin"], "v1");
+    let written: serde_json::Value =
+        serde_json::from_slice(&fs::read(home.config()).unwrap()).unwrap();
+    config["skills"]["pin"]["egm"] = json!("v1");
+    assert_eq!(written, config);
+    assert!(home.source().get("pin").is_none());
     let output = home.serve(BTreeMap::new(), &["skills", "--update"]);
     assert!(output.status.success(), "{output:?}");
     home.assert_current("v1");
+
+    config["skills"]["pin"]
+        .as_object_mut()
+        .unwrap()
+        .remove("egm");
+    fs::write(home.config(), config.to_string()).unwrap();
+    home.install_tag("v3");
+    home.assert_current("v3");
+}
+
+#[test]
+fn rollback_keeps_current_when_it_cannot_write_the_pin() {
+    let home = Home::new();
+    home.install_tag("v1");
+    home.install_tag("v2");
+    let former = home.source();
+    let missing = home.0.path().join("missing/settings.json");
+    std::os::unix::fs::symlink(&missing, home.config()).unwrap();
+    let output = home.serve(BTreeMap::new(), &["skills", "--rollback", "egm"]);
+    assert!(!output.status.success(), "{output:?}");
+    home.assert_current("v2");
+    assert_eq!(home.source(), former);
+    assert_eq!(fs::read_link(home.config()).unwrap(), missing);
 }
 
 #[test]

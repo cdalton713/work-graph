@@ -1,6 +1,6 @@
 use super::{Provider, REQUIREMENTS, Result, Store, extract};
 use crate::diagnostics::Lines;
-use crate::{release::verify_digest, update::check};
+use crate::{release::verify_digest, state::Config, update::check};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -55,7 +55,6 @@ struct Record {
     previous: Option<String>,
     last_check: Option<String>,
     result: Option<String>,
-    pin: Option<String>,
 }
 
 type Sources = BTreeMap<String, Value>;
@@ -87,10 +86,7 @@ pub(super) fn status(store: &Store) -> Result<Option<(&'static str, String)>> {
         "ok"
     };
     let version = record.version.unwrap_or_else(|| "not installed".into());
-    let pin = record
-        .pin
-        .map_or_else(String::new, |tag| format!(" (pin {tag})"));
-    Ok(Some((level, format!("egm {version}{pin}: {result}"))))
+    Ok(Some((level, format!("egm {version}: {result}"))))
 }
 
 pub(super) fn valid_tag(tag: &str) -> bool {
@@ -469,67 +465,38 @@ pub(super) fn update(
     record.version.clone_from(&former.current);
     record.previous.clone_from(&former.previous);
     let outcome: Result<Lines> = (|| {
-        if let Some(tag) = pin.or(record.pin.as_deref()) {
-            record.write(store, &mut sources, format!("pinned to {tag}"))?;
-            return Ok(vec![]);
-        }
-        let requirement = serde_json::from_str::<Vec<Requirement>>(REQUIREMENTS)?
-            .into_iter()
-            .find(|r| r.provider == Provider::Egm)
-            .ok_or("missing EGM requirements")?;
-        let repository = requirement
-            .repository
-            .as_deref()
-            .ok_or("missing EGM repository")?;
-        let pattern = requirement
-            .asset_pattern
-            .as_deref()
-            .ok_or("missing EGM asset pattern")?;
-        let (api, upstream) = origins()?;
-        let client = check::client(api.starts_with("https://"))?;
-        let mut latest = Vec::new();
-        response(&client, format!("{api}/repos/{repository}/releases/latest"))?
-            .take(RESPONSE_LIMIT + 1)
-            .read_to_end(&mut latest)
-            .map_err(|error| Offline(error.to_string()))?;
-        if latest.len() as u64 > RESPONSE_LIMIT {
-            return Err("EGM release metadata size limit exceeded".into());
-        }
-        let release: Latest = serde_json::from_slice(&latest)?;
-        let tag = &release.tag_name;
-        if !valid_tag(tag) {
-            return Err("invalid EGM release tag".into());
-        }
-        if former.current.as_ref() == Some(tag) {
+        if pin.is_some() && pin == former.current.as_deref() {
             record.write(store, &mut sources, "up to date".into())?;
             return Ok(vec![]);
         }
         let scratch = scratch(&root)?;
-        // Rename within one parent so the read-only package does not need
-        // write access to change its parent directory.
-        let stage = tempfile::Builder::new()
-            .prefix(SCRATCH_PREFIX)
-            .tempdir_in(&root)?;
-        unpack(
-            &client,
-            &format!("{upstream}/{repository}"),
-            &release,
-            pattern,
-            scratch.path(),
-            stage.path(),
-        )?;
-        validate(stage.path(), &requirement)?;
-        let result = install_candidate(&root, &scratch, stage.path(), &former, tag, || {
+        let (tag, stage) =
+            if let Some(tag) = pin.filter(|tag| Some(*tag) == former.previous.as_deref()) {
+                (tag.to_owned(), None)
+            } else if let Some((tag, stage)) =
+                stage_release(&root, scratch.path(), former.current.as_deref(), pin)?
+            {
+                (tag, Some(stage))
+            } else {
+                record.write(store, &mut sources, "up to date".into())?;
+                return Ok(vec![]);
+            };
+        let finish = || {
             let notices = reconcile()?;
             record.version = Some(tag.clone());
             record.previous.clone_from(&former.current);
             record.write(store, &mut sources, "installed".into())?;
             Ok(notices)
-        });
+        };
+        let result = if let Some(stage) = stage {
+            install_candidate(&root, &scratch, stage.path(), &former, &tag, finish)
+        } else {
+            former.switch(&root, scratch.path(), &tag, finish)
+        };
         let mut notices = result.inspect_err(|_| {
             let _ = reconcile();
         })?;
-        if let Err(error) = prune(&root, tag, former.current.as_deref()) {
+        if let Err(error) = prune(&root, &tag, former.current.as_deref()) {
             notices.push((
                 "warn".into(),
                 format!("could not remove older EGM versions: {error}"),
@@ -553,7 +520,68 @@ pub(super) fn update(
     }
 }
 
-pub(super) fn rollback(store: &Store, reconcile: impl Fn() -> Result<Lines>) -> Result<Lines> {
+fn stage_release(
+    root: &Path,
+    scratch: &Path,
+    current: Option<&str>,
+    pin: Option<&str>,
+) -> Result<Option<(String, TempDir)>> {
+    let requirement = serde_json::from_str::<Vec<Requirement>>(REQUIREMENTS)?
+        .into_iter()
+        .find(|r| r.provider == Provider::Egm)
+        .ok_or("missing EGM requirements")?;
+    let repository = requirement
+        .repository
+        .as_deref()
+        .ok_or("missing EGM repository")?;
+    let pattern = requirement
+        .asset_pattern
+        .as_deref()
+        .ok_or("missing EGM asset pattern")?;
+    let (api, upstream) = origins()?;
+    let client = check::client(api.starts_with("https://"))?;
+    let endpoint = pin.map_or_else(|| "latest".to_owned(), |tag| format!("tags/{tag}"));
+    let mut metadata = Vec::new();
+    response(
+        &client,
+        format!("{api}/repos/{repository}/releases/{endpoint}"),
+    )?
+    .take(RESPONSE_LIMIT + 1)
+    .read_to_end(&mut metadata)
+    .map_err(|error| Offline(error.to_string()))?;
+    if metadata.len() as u64 > RESPONSE_LIMIT {
+        return Err("EGM release metadata size limit exceeded".into());
+    }
+    let release: Latest = serde_json::from_slice(&metadata)?;
+    let tag = release.tag_name.as_str();
+    if !valid_tag(tag) || pin.is_some_and(|pin| pin != tag) {
+        return Err("unexpected EGM release tag".into());
+    }
+    if current == Some(tag) {
+        return Ok(None);
+    }
+    // Rename within one parent so the read-only package does not need
+    // write access to change its parent directory.
+    let stage = tempfile::Builder::new()
+        .prefix(SCRATCH_PREFIX)
+        .tempdir_in(root)?;
+    unpack(
+        &client,
+        &format!("{upstream}/{repository}"),
+        &release,
+        pattern,
+        scratch,
+        stage.path(),
+    )?;
+    validate(stage.path(), &requirement)?;
+    Ok(Some((release.tag_name, stage)))
+}
+
+pub(super) fn rollback(
+    store: &Store,
+    config: &Config,
+    reconcile: impl Fn() -> Result<Lines>,
+) -> Result<Lines> {
     let root = egm_root(store)?;
     let former = Selection::read(&root)?;
     let tag = former
@@ -561,14 +589,25 @@ pub(super) fn rollback(store: &Store, reconcile: impl Fn() -> Result<Lines>) -> 
         .as_deref()
         .ok_or("no previous EGM release")?;
     let scratch = scratch(&root)?;
-    let mut sources = store.read("sources.json")?;
+    let original: Sources = store.read("sources.json")?;
+    let mut sources = original.clone();
     let mut record = Record::read(&sources)?;
     let result = former.switch(&root, scratch.path(), tag, || {
-        let notices = reconcile()?;
+        let mut notices = reconcile()?;
         record.version = Some(tag.into());
         record.previous.clone_from(&former.current);
-        record.pin = Some(tag.into());
         record.write(store, &mut sources, "rolled back".into())?;
+        if let Err(error) = config.pin_egm(tag) {
+            store.write("sources.json", &original)?;
+            return Err(error.into());
+        }
+        notices.push((
+            "ok".into(),
+            format!(
+                "egm pinned to {tag}. Remove skills.pin.egm from {} to resume updates.",
+                config.path.display()
+            ),
+        ));
         Ok(notices)
     });
     if result.is_err() {

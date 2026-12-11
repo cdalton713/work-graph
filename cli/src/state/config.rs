@@ -317,6 +317,40 @@ impl Config {
         &self.skills
     }
 
+    pub(crate) fn pin_egm(&self, tag: &str) -> io::Result<()> {
+        // Read the unmerged settings so writing one pin does not expand defaults.
+        let (path, mut data, permissions) = match self.path.symlink_metadata() {
+            Ok(_) => {
+                let path = self.path.canonicalize()?;
+                let data = read_object(&path)?;
+                let permissions = path.metadata()?.permissions();
+                (path, data, Some(permissions))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (self.path.clone(), json!({}), None)
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(skills) = data.get("skills") {
+            parse_skill_settings(skills)?;
+        }
+        data["skills"]["pin"]["egm"] = json!(tag);
+        parse_skill_settings(&data["skills"])?;
+        let parent = path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        super::write_pretty_json(&mut temp, &data)?;
+        if let Some(permissions) = permissions {
+            temp.as_file().set_permissions(permissions)?;
+        }
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
+        Ok(())
+    }
+
     pub fn settings(&self) -> &Value {
         &self.values
     }

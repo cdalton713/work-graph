@@ -99,10 +99,11 @@ pub(crate) fn run_test_command(args: &[&str]) -> Result<u8, String> {
 }
 
 fn execute(job: Job) -> Result<u8, String> {
-    if matches!(
+    let admit = matches!(
         job,
         Job::Dispatch { .. } | Job::Claim { .. } | Job::Cleanup { .. }
-    ) {
+    );
+    if admit {
         crate::host::gate();
     }
     let install = Installation::load()?;
@@ -116,7 +117,11 @@ fn execute(job: Job) -> Result<u8, String> {
         | Job::Cleanup { dir, .. }
         | Job::Evidence { dir, .. } => dir,
     };
-    crate::page::refresh_workflow(&install, dir, false)?;
+    if admit {
+        crate::page::refresh_admitted(&install, dir)?;
+    } else {
+        crate::page::refresh_workflow(&install, dir, false)?;
+    }
     let plan = install.config.load_plan(dir).map_err(|e| e.to_string())?;
     let ctx = lifecycle::Context {
         dir,
@@ -168,6 +173,7 @@ fn execute(job: Job) -> Result<u8, String> {
         Job::Cleanup { dry_run, .. } => {
             if !dry_run {
                 let km = crate::state::load_keymap(dir).map_err(|e| e.to_string())?;
+                crate::host::check_caller(&km)?;
                 match crate::workflow::current_claims(&install, &plan, &km) {
                     Ok(Some(claims)) => {
                         let scope = plan["effort"]["workspace"]

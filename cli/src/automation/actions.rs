@@ -225,7 +225,8 @@ pub(super) fn maintain_claims(
     claims: Option<Value>,
 ) -> Result<Claims> {
     let mut runners = BTreeMap::new();
-    let rows = &e.km["run"]["nodes"];
+    let km = crate::host::view(&e.km);
+    let rows = &km["run"]["nodes"];
     let status = |key: &str| snap.statuses.get(key).map(String::as_str).unwrap_or("");
     let mut gates = BTreeMap::new();
     if let Some(current) = &claims {
@@ -376,7 +377,8 @@ impl Actions {
         };
         let mut idle = vec![];
         let status = |key: &str| snap.statuses.get(key).map(String::as_str).unwrap_or("");
-        let rows = &e.km["run"]["nodes"];
+        let km = crate::host::view(&e.km);
+        let rows = &km["run"]["nodes"];
         let role = out.current_claims.as_ref().and_then(|c| c["role"].as_str());
         let gates = claims_state.gates;
         let runners = claims_state.runners;
@@ -882,7 +884,8 @@ fn suite_problem(
     {
         return Ok(None);
     }
-    let rows = &e.km["run"]["nodes"];
+    let km = crate::host::view(&e.km);
+    let rows = &km["run"]["nodes"];
     let mut merges = vec![];
     for task in nodes.iter().filter(|n| {
         n["phase"] == node["phase"]

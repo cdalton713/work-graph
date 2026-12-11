@@ -49,6 +49,55 @@ def wgd(directory):
     return folder
 
 
+class HostedRowsTests(unittest.TestCase):
+    def test_collision_and_deletion_keep_each_hosts_row(self):
+        km = {"run": {"nodes": {"a": {"branch": "old"}}, "hosted": {"fixture": {
+            "nodes": {"a": {"state": "running", "branch": "current"}},
+            "effort": {"autostart": "scheduled"},
+        }}}}
+        self.assertEqual(wg.open_hosts(km), {"fixture": ["row a", "schedule autostart"]})
+        self.assertEqual(wg.caller_refusal(km, "orca"),
+                         "cannot act from orca: open work on fixture (row a, schedule autostart). "
+                         "Finish or stop the jobs and remove the schedules from their host.")
+        selected = wg.view(km)["run"]["nodes"]["a"]
+        self.assertEqual(selected, {"state": "running", "branch": "current", "host": "fixture"})
+        host, stored = wg.selected_row(km, "a")
+        wg.write_row(km, host, "a", {**stored, "state": "failed"})
+        self.assertEqual(km["run"]["hosted"]["fixture"]["nodes"]["a"], {"state": "failed", "branch": "current"})
+        wg.write_row(km, "fixture", "a", None)
+        self.assertEqual(wg.view(km)["run"]["nodes"]["a"], {"branch": "old"})
+        self.assertEqual(wg.open_hosts(km), {"fixture": ["schedule autostart"]})
+
+    def test_run_set_preserves_legacy_host_and_binding_as_fields(self):
+        plan = {"nodes": [{"key": "a"}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = wgd(root) / "keymap.json"
+            fields = {"host": "fixture", "binding": "legacy note", "unknown:key": "kept"}
+            path.write_text(json.dumps({"run": {"nodes": {"a": fields}}}))
+            with patch.object(wg, "refresh_card"), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(wg.run_set(root, plan, "a", ["host=updated", "binding=new note"]), 0)
+            run = json.loads(path.read_text())["run"]
+        self.assertNotIn("hosted", run)
+        self.assertEqual(run["nodes"]["a"], dict(fields, host="updated", binding="new note"))
+        self.assertIsNone(wg.caller_refusal({"run": run}, "orca"))
+
+    def test_incomplete_generation_discards_its_baseline_and_deltas(self):
+        entries = [
+            {"kind": "hosted-generation", "hosts": ["fixture"]},
+            {"kind": "baseline", "run": {"effort": {"wave": "a"}}},
+            {"kind": "hosted-baseline", "host": "fixture", "effort": {"autostart": "active"},
+             "nodes": {"a": {"state": "running"}}},
+            {"kind": "hosted-generation", "hosts": ["fixture"]},
+            {"kind": "baseline", "run": {"effort": {"wave": "b"}}},
+            {"kind": "hosted", "host": "fixture", "key": "a", "row": None},
+        ]
+        restored = wg.rebuilt_rows({"nodes": [{"key": "a"}]}, entries)
+        self.assertEqual(restored, {"effort": {"wave": "a"}, "nodes": {}, "hosted": {
+            "fixture": {"effort": {"autostart": "active"}, "nodes": {"a": {"state": "running"}}}
+        }})
+
+
 class SetupTests(unittest.TestCase):
     def setUp(self):
         self.team = None

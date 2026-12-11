@@ -105,8 +105,10 @@ fn cleanup(
     let core = dir.canonicalize().map_err(|e| e.to_string())?;
     let lock = PlanLock::acquire(dir, None).map_err(|e| e.to_string())?;
     let mut km = load_keymap(dir).map_err(|e| e.to_string())?;
+    crate::host::check_caller(&km)?;
+    let caller = crate::host::for_caller().name();
     if let Some((k, _)) = target {
-        let row = &km["run"]["nodes"][k];
+        let (_, row) = crate::host::selected_row(&km, k);
         if row["worktree_removed"].is_string()
             || (!row["worktree"].is_string() && !row["path"].is_string())
         {
@@ -162,10 +164,11 @@ fn cleanup(
     let before = km.clone();
     let mut changed = false;
     for k in keys {
-        let row = &km["run"]["nodes"][k];
+        let (host, row) = crate::host::selected_row(&km, k);
         if target.is_some_and(|(key, _)| key != k)
             || !matches!(statuses.get(k).map(String::as_str), Some("Merged" | "Done"))
             || row["worktree_removed"].is_string()
+            || host != caller
         {
             continue;
         }
@@ -205,12 +208,17 @@ fn cleanup(
             "gone".into()
         };
         if !dry {
-            km["run"]["nodes"][k]["worktree_removed"] = stamp.into();
+            let mut row = row.clone();
+            row["worktree_removed"] = stamp.into();
+            crate::host::write_row(&mut km, caller, k, row)?;
             changed = true;
         }
     }
     for (lane, members) in lanes {
         if target.is_some_and(|(k, _)| !members.contains(&k))
+            || (km["run"].get("hosted").is_some()
+                && crate::host::rows(&km)
+                    .any(|(host, key, _)| host != caller && members.contains(&key)))
             || !members.iter().all(|k| {
                 matches!(
                     statuses.get(*k).map(String::as_str),

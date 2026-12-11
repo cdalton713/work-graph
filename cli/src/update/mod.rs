@@ -509,6 +509,9 @@ fn rollback(root: &Path, version: &str) -> Result<()> {
     lock.try_lock()?;
     managed(version)?;
     let (previous, manifest) = inspect(root, "previous")?;
+    crate::host::rollback_guard(
+        stable(&manifest.version) < stable(crate::host::HOST_SUPPORT_SINCE),
+    )?;
     let work = scratch(root)?;
     if let Ok((_, active)) = inspect(root, "current") {
         plugin_notice(root, &active, &manifest)?;

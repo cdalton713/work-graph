@@ -169,7 +169,8 @@ fn progress_evidence(dir: &Path, key: &str) -> Option<String> {
 }
 fn progress(e: &Effort) -> Vec<Value> {
     let mut nodes = Vec::new();
-    for (key, row) in e.km["run"]["nodes"].as_object().into_iter().flatten() {
+    let km = crate::host::view(&e.km);
+    for (key, row) in km["run"]["nodes"].as_object().into_iter().flatten() {
         if row["state"].is_string() || row["job"].is_string() {
             nodes.push(json!({
                 "key": key, "issue": e.km["nodes"][key]["identifier"], "job": row["job"],
@@ -287,6 +288,12 @@ impl Run<'_> {
             plan: self.plan.clone(),
             km: crate::state::load_keymap(&self.args.dir)?,
         };
+        if matches!(
+            self.invocation,
+            Invocation::Next | Invocation::Watch | Invocation::Join
+        ) {
+            crate::host::check_caller(&e.km)?;
+        }
         self.collaborative = !e.km["collab"].is_null();
         let current = match workflow::current_claims(e.install, &e.plan, &e.km) {
             Ok(claims) => claims,
@@ -558,7 +565,9 @@ pub(super) fn next_with_output(
     let interval = Duration::try_from_secs_f64(args.interval)
         .map_err(|_| "--interval must be a positive number of seconds")?;
     let install = Installation::load()?;
-    let e = Effort::read(&install, &args.dir)?;
+    crate::page::refresh_admitted(&install, &args.dir)?;
+    let e = Effort::read_local(&install, &args.dir)?;
+    crate::host::check_caller(&e.km)?;
     if invocation == Invocation::Watch {
         eprintln!(
             "wg watch is now wg next: load the work-graph skill again and read coordinator.md \"Loop\""

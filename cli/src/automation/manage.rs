@@ -84,7 +84,9 @@ fn create(
 pub fn autostart(args: &Autostart, config: &Config, program: &Path) -> Result<String> {
     let dir = &args.dir;
     let here = dir.canonicalize()?.display().to_string();
-    let row = &load_keymap(dir)?["run"]["effort"];
+    let km = load_keymap(dir)?;
+    crate::host::check_caller(&km)?;
+    let row = &km["run"]["effort"];
     let current = row["autostart"].as_str();
     if args.uninstall {
         if let Some(id) = current {
@@ -254,6 +256,7 @@ pub fn health_schedule(args: &Health, config: &Config, program: &Path) -> Result
     let dir = &args.dir;
     let here = dir.canonicalize()?;
     let km = load_keymap(dir)?;
+    crate::host::check_caller(&km)?;
     let row = &km["run"]["effort"];
     let current = row["health_automation"].as_str();
     let report = config.report(Some(dir))?;

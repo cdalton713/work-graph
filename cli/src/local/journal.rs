@@ -31,6 +31,9 @@ fn short(s: String, width: usize) -> String {
 fn line(e: &Value) -> String {
     let t = text(e, "time");
     let cmd = e["command"].as_str().unwrap_or("wg");
+    if matches!(e["kind"].as_str(), Some("hosted" | "hosted-baseline")) {
+        return format!("{t} {cmd} {}: {}", text(e, "host"), text(e, "key"));
+    }
     if e["kind"] == "baseline" {
         return format!(
             "{t} {cmd} baseline: the run rows of {} node(s)",
@@ -182,7 +185,8 @@ pub(super) fn log(dir: &Path, p: &Value, args: &[String], cfg: &Value) -> Result
     let entries = entries
         .into_iter()
         .filter(|e| {
-            key.is_none_or(|k| e["key"] == k)
+            e["kind"] != "hosted-generation"
+                && key.is_none_or(|k| e["key"] == k)
                 && start.is_none_or(|t| at(text(e, "time")).is_some_and(|v| v >= t))
         })
         .collect::<Vec<_>>();
@@ -196,6 +200,34 @@ pub(super) fn log(dir: &Path, p: &Value, args: &[String], cfg: &Value) -> Result
         }
     }
     Ok(0)
+}
+
+/// Select the newest complete baseline. Stop replay at the start of any
+/// later, incomplete frame, so its deltas cannot leak into the older state.
+pub(super) fn generation(entries: &[Value]) -> Option<(usize, usize)> {
+    let mut end = entries.len();
+    for (index, entry) in entries.iter().enumerate().rev() {
+        if entry["kind"] == "hosted-generation" {
+            end = index;
+        }
+        if entry["kind"] != "baseline" {
+            continue;
+        }
+        let Some(header) = index.checked_sub(1).and_then(|prev| {
+            (entries[prev]["kind"] == "hosted-generation").then_some(&entries[prev])
+        }) else {
+            return Some((index, end));
+        };
+        let hosts = header["hosts"].as_array()?;
+        let found = entries[index + 1..end]
+            .iter()
+            .take_while(|entry| entry["kind"] == "hosted-baseline")
+            .map(|entry| &entry["host"]);
+        if found.eq(hosts) {
+            return Some((index, end));
+        }
+    }
+    None
 }
 fn secret(f: &str) -> bool {
     let f = f.to_ascii_lowercase();
@@ -216,6 +248,19 @@ fn safe(f: &str, v: &Value) -> Value {
 }
 fn fields(v: &Value) -> impl Iterator<Item = &String> {
     v.as_object().into_iter().flat_map(|o| o.keys())
+}
+fn redacted(mut row: Value) -> Value {
+    if let Some(fields) = row.as_object_mut() {
+        fields.retain(|key, value| {
+            *value = if value.is_object() {
+                redacted(value.clone())
+            } else {
+                safe(key, value)
+            };
+            !secret(key)
+        });
+    }
+    row
 }
 fn sorted_line(mut v: Value) -> String {
     v.sort_all_objects();
@@ -254,6 +299,36 @@ pub(super) fn record(dir: &Path, cmd: &str, before: &Value, after: &Value) -> io
             &t,
             json!({"time":t,"command":cmd,"kind":"run","key":k,"changes":changes}),
         )?;
+    }
+    let hosts: BTreeSet<_> = fields(&before["hosted"])
+        .chain(fields(&after["hosted"]))
+        .collect();
+    for host in hosts {
+        let old = &before["hosted"][host];
+        let new = &after["hosted"][host];
+        let keys: BTreeSet<_> = fields(&old["nodes"])
+            .chain(fields(&new["nodes"]))
+            .map(String::as_str)
+            .collect();
+        for key in std::iter::once("@effort").chain(keys) {
+            let row = |run: &Value| {
+                redacted(if key == "@effort" {
+                    run["effort"].clone()
+                } else {
+                    run["nodes"][key].clone()
+                })
+            };
+            let next = row(new);
+            if row(old) != next {
+                append(
+                    dir,
+                    cmd,
+                    after,
+                    &t,
+                    json!({"time":t,"command":cmd,"kind":"hosted","host":host,"key":key,"row":next}),
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -302,10 +377,13 @@ fn append(dir: &Path, cmd: &str, after: &Value, t: &str, entry: Value) -> io::Re
     let mut line = sorted_line(entry);
     let folder = crate::state::files_for_write(dir)?;
     let path = folder.join("journal.jsonl");
-    if fs::metadata(&path).is_ok_and(|m| m.len() + line.len() as u64 > 5 * 1024 * 1024) {
-        fs::rename(&path, folder.join("journal.1.jsonl"))?
+    let rotate = fs::metadata(&path).is_ok_and(|m| m.len() + line.len() as u64 > 5 * 1024 * 1024);
+    let hosted = after["hosted"].as_object();
+    if hosted.is_none() && rotate {
+        fs::rename(&path, folder.join("journal.1.jsonl"))?;
     }
-    if !path.exists() {
+    // Keep the legacy append path, including its filesystem operations.
+    if rotate && hosted.is_some() || !path.exists() {
         let mut run = json!({"effort":after["effort"].as_object().cloned().unwrap_or_default(),"nodes":after["nodes"].as_object().cloned().unwrap_or_default()});
         fn redact(row: &mut Value) {
             if let Some(o) = row.as_object_mut() {
@@ -321,9 +399,41 @@ fn append(dir: &Path, cmd: &str, after: &Value, t: &str, entry: Value) -> io::Re
                 redact(row)
             }
         }
-        line = sorted_line(
+        let baseline = sorted_line(
             json!({"time":t,"command":cmd,"kind":"baseline","key":"@baseline","changes":{},"run":run}),
-        ) + &line
+        );
+        if let Some(hosted) = hosted {
+            // The frame names the full set before the legacy baseline. A reader
+            // can reject a torn set even when no hosted baseline survived.
+            let hosts: BTreeSet<_> = hosted.keys().collect();
+            let mut temp = tempfile::NamedTempFile::new_in(&folder)?;
+            temp.write_all(
+                sorted_line(json!({"kind":"hosted-generation","hosts":hosts})).as_bytes(),
+            )?;
+            temp.write_all(baseline.as_bytes())?;
+            for host in hosts {
+                let run = &hosted[host];
+                let nodes = run["nodes"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, row)| (key.clone(), redacted(row.clone())))
+                    .collect::<serde_json::Map<_, _>>();
+                let effort = redacted(Value::Object(
+                    run["effort"].as_object().cloned().unwrap_or_default(),
+                ));
+                temp.write_all(sorted_line(json!({"time":t,"command":cmd,"kind":"hosted-baseline","host":host,"key":"@baseline","nodes":nodes,"effort":effort})).as_bytes())?;
+            }
+            temp.write_all(line.as_bytes())?;
+            temp.as_file().sync_all()?;
+            if rotate {
+                fs::rename(&path, folder.join("journal.1.jsonl"))?;
+            }
+            temp.persist(&path)?;
+            fs::File::open(folder)?.sync_all()?;
+            return Ok(());
+        }
+        line = baseline + &line;
     }
     let mut file = fs::OpenOptions::new()
         .create(true)

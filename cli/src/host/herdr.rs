@@ -339,19 +339,35 @@ pub(super) fn session_inventory() -> Result<Vec<(String, bool)>> {
 }
 
 pub(super) fn coordinator_paths_for_session(session: String) -> Result<Vec<PathBuf>> {
-    // Only the herdr caller in this session can recover its own launch.
-    let can_recover = (ENTRY.detect)() && self::session() == session;
-    let target = Target::Session(session);
-    target.agent_list().map(|agents| {
+    Target::Session(session).agent_list().map(|agents| {
         agents
             .into_iter()
-            .filter(|agent| {
-                !can_recover
-                    || !startup::coordinator::recoverable_agent(&target, agent).unwrap_or(false)
-            })
             .map(|agent| PathBuf::from(machine::text(&agent["cwd"])))
             .collect()
     })
+}
+
+pub(crate) fn herdr_can_recover_coordinator(path: &Path) -> bool {
+    let target = Target::caller();
+    target.agent_list().is_ok_and(|agents| {
+        let mut here = agents
+            .iter()
+            .filter(|agent| Path::new(machine::text(&agent["cwd"])) == path);
+        here.next().is_some_and(|agent| {
+            here.next().is_none()
+                && startup::coordinator::recoverable_agent(&target, agent).unwrap_or(false)
+        })
+    })
+}
+
+pub(crate) fn herdr_live_health_paths() -> Outcome<Vec<PathBuf>> {
+    Error::outcome(Target::caller().agent_list().map(|agents| {
+        agents
+            .iter()
+            .filter(|agent| !finished_health(agent))
+            .map(|agent| PathBuf::from(machine::text(&agent["cwd"])))
+            .collect()
+    }))
 }
 
 struct Herdr;
@@ -741,16 +757,12 @@ impl Host for Herdr {
     }
 
     fn live_coordinators(&self) -> Outcome<Inventory<PathBuf>> {
-        Error::outcome(Target::caller().agent_list().map(|agents| {
-            Inventory {
+        Error::outcome(
+            coordinator_paths_for_session(session()).map(|items| Inventory {
                 complete: true,
-                items: agents
-                    .iter()
-                    .filter(|agent| !finished_health(agent))
-                    .map(|agent| PathBuf::from(machine::text(&agent["cwd"])))
-                    .collect(),
-            }
-        }))
+                items,
+            }),
+        )
     }
 
     fn resolve_machine(&self, label: &str) -> Outcome<Value> {

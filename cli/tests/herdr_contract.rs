@@ -413,7 +413,6 @@ fn coordinator_recovery_requires_the_original_launch_across_invocations() {
         ("tab_id", json!("w5:t9")),
         ("agent", json!("codex")),
         ("group", json!(16000)),
-        ("at", json!(0)),
         ("unrecorded", Value::Null),
     ] {
         let fixture = Fixture::new();
@@ -427,20 +426,13 @@ fn coordinator_recovery_requires_the_original_launch_across_invocations() {
         agent.insert("agent_status".into(), json!("idle"));
         match change {
             "group" => state["group"] = value,
-            "at" | "unrecorded" => {
+            "unrecorded" => {
                 let file = fs::read_dir(worktree.join(".local/state/work-graph/herdr-start"))
                     .unwrap()
                     .map(|entry| entry.unwrap().path())
                     .find(|path| path.extension().is_some_and(|ext| ext == "json"))
                     .unwrap();
-                if change == "unrecorded" {
-                    fs::remove_file(file).unwrap();
-                } else {
-                    let mut record: Value =
-                        serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-                    record["launch"]["at"] = value;
-                    fs::write(file, record.to_string()).unwrap();
-                }
+                fs::remove_file(file).unwrap();
             }
             "" => {}
             _ => state["agent"][change] = value,
@@ -478,12 +470,34 @@ fn coordinator_recovery_requires_the_original_launch_across_invocations() {
 
 #[test]
 fn herdr_wake_recovers_only_the_recorded_inactive_coordinator() {
-    for case in ["done", "idle", "working", "different-terminal", "recovered"] {
+    for case in [
+        "done",
+        "idle",
+        "old-record",
+        "working",
+        "different-terminal",
+        "different-pane",
+        "unrecorded",
+        "other-session",
+        "other-agent-here",
+        "recovered",
+        "fresh-reservation",
+        "machine-limit",
+    ] {
         let fixture = Fixture::new();
+        marked_home(&fixture);
         let dir = plan(fixture.home.path(), "core");
         let output = fixture
             .command("coordinator-timeout", "herdr_wake_recovery_fixture", &dir)
             .env("HERDR_ENV", "1")
+            .env(
+                "HERDR_SESSION",
+                if case == "other-session" {
+                    "wg-other"
+                } else {
+                    "wg-fixture"
+                },
+            )
             .env("RECOVERY_CASE", case)
             .output()
             .unwrap();
@@ -506,9 +520,9 @@ fn herdr_wake_recovery_fixture() {
     });
     let km = json!({"project": {"id": "fixture"}, "nodes": {"task": {}}});
     let now = Utc::now().timestamp() as f64;
-    let check = |now| {
+    let check = |dir: &Path, now| {
         wake(
-            &dir,
+            dir,
             &km,
             now,
             || Ok(Decision::Start("fixture would start".into())),
@@ -517,7 +531,12 @@ fn herdr_wake_recovery_fixture() {
         .unwrap()
     };
 
-    assert!(matches!(check(now), Decision::Start(_)));
+    let reserved_at = if case == "fresh-reservation" {
+        now - 300.
+    } else {
+        now - 1260.
+    };
+    assert!(matches!(check(&dir, reserved_at), Decision::Start(_)));
     assert!(matches!(
         host.start_agent(&request),
         Outcome::Unconfirmed(..)
@@ -526,25 +545,63 @@ fn herdr_wake_recovery_fixture() {
     let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     state["agent"]["agent_status"] = json!(match case.as_str() {
         "working" | "idle" => case.as_str(),
+        "old-record" => "idle",
         _ => "done",
     });
-    if case == "different-terminal" {
-        state["agent"]["terminal_id"] = json!("different");
+    match case.as_str() {
+        "different-terminal" => state["agent"]["terminal_id"] = json!("different"),
+        "different-pane" => state["agent"]["pane_id"] = json!("w5:p9"),
+        "machine-limit" | "other-agent-here" => {
+            let mut extra = state["agent"].clone();
+            extra["cwd"] = if case == "machine-limit" {
+                json!(plan(&home, "other"))
+            } else {
+                json!(dir)
+            };
+            extra["pane_id"] = json!("w5:p9");
+            extra["name"] = json!("manual");
+            state["extra_agent"] = extra;
+        }
+        _ => {}
     }
-    if case == "recovered" {
+    if matches!(case.as_str(), "recovered" | "old-record" | "unrecorded") {
         let record_path = fs::read_dir(home.join(".local/state/work-graph/herdr-start"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .find(|path| path.extension().is_some_and(|ext| ext == "json"))
             .unwrap();
-        let mut record: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
-        record["launch"]["recovered"] = json!(true);
-        fs::write(record_path, record.to_string()).unwrap();
+        if case == "unrecorded" {
+            fs::remove_file(record_path).unwrap();
+        } else {
+            let mut record: Value =
+                serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+            if case == "old-record" {
+                record["launch"]["at"] = json!((now - 1260.) as i64);
+            } else {
+                record["launch"]["recovered"] = json!(true);
+            }
+            fs::write(record_path, record.to_string()).unwrap();
+        }
     }
     fs::write(&state_path, state.to_string()).unwrap();
 
-    let decision = check(now + 300.);
-    if matches!(case.as_str(), "done" | "idle") {
+    let wake_dir = if case == "machine-limit" {
+        plan(&home, "third")
+    } else {
+        dir.clone()
+    };
+    let reservation_file = home.join(".local/state/work-graph/wake-reservations.json");
+    let before = fs::read(&reservation_file).unwrap();
+    if case == "fresh-reservation" {
+        let observer = plan(&home, "observer");
+        assert_eq!(
+            check(&observer, now).result().1,
+            "skip: coordinators and pending starts fill the machine limit (2)"
+        );
+        assert_eq!(fs::read(&reservation_file).unwrap(), before);
+    }
+    let decision = check(&wake_dir, now);
+    if matches!(case.as_str(), "done" | "idle" | "old-record") {
         assert!(
             matches!(decision, Decision::Start(_)),
             "{}",
@@ -554,10 +611,21 @@ fn herdr_wake_recovery_fixture() {
         assert!(host.ready_for_input(&binding));
         assert_eq!(binding["agent_name"], name);
     } else {
-        assert_eq!(
-            decision.result().1,
-            "skip: a coordinator agent runs in this worktree"
-        );
+        let message = decision.result().1;
+        if case == "fresh-reservation" {
+            assert!(
+                message.starts_with("skip: start pending since "),
+                "{message}"
+            );
+            assert_eq!(fs::read(&reservation_file).unwrap(), before);
+        } else {
+            let expected = if case == "machine-limit" {
+                "skip: coordinators and pending starts fill the machine limit (2)"
+            } else {
+                "skip: a coordinator agent runs in this worktree"
+            };
+            assert_eq!(message, expected);
+        }
         let after: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
         assert_eq!(after["agent"], state["agent"]);
     }
@@ -565,7 +633,7 @@ fn herdr_wake_recovery_fixture() {
 
 #[test]
 fn herdr_health_replaces_a_finished_status_check_and_keeps_an_active_one() {
-    for state in ["done", "idle", "working", "blocked"] {
+    for state in ["done", "idle", "working", "blocked", "other-name"] {
         let fixture = Fixture::new();
         let dir = plan(fixture.home.path(), "core");
         let output = fixture
@@ -632,9 +700,18 @@ fn herdr_health_repeat_fixture() {
     host.start_agent(&request).into_result().unwrap();
     let state_path = home.join("fixture-state.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    state["agent"]["agent_status"] = json!(status);
+    if status == "other-name" {
+        state["agent"]["name"] = json!("manual");
+        state["agent"]["agent_status"] = json!("idle");
+    } else {
+        state["agent"]["agent_status"] = json!(status);
+    }
     fs::write(&state_path, state.to_string()).unwrap();
 
+    assert_eq!(
+        host.live_coordinators().into_result().unwrap().items,
+        [path]
+    );
     let decision = due(&dir, &keymap, 1., now, &mut Due).unwrap();
     if matches!(status.as_str(), "done" | "idle") {
         assert!(

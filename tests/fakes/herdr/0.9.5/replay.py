@@ -115,6 +115,11 @@ if COMMAND == ["agent", "list"]:
             items = [dict(example, name="manual", cwd=CWD, agent_status="unknown")]
         else:
             items = [agent] if agent else []
+        if os.environ.get("RECOVERY_CASE"):
+            if TARGET == ["--session", "wg-other"]:
+                items = []
+            elif "extra_agent" in state:
+                items.append(state["extra_agent"])
         if state.pop("stale_row", False):
             del state["agent"]
             save()

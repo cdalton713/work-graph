@@ -536,7 +536,7 @@ fn hosted_wake(
     if repaired {
         save_state(&wake, &state)?;
     }
-    let alive: HashSet<_> = match crate::host::coordinator_paths(now) {
+    let paths: Vec<_> = match crate::host::coordinator_paths(now) {
         Ok(paths) => paths.into_iter().filter_map(plan_path).collect(),
         Err(host) => {
             for reservation in reservations.values_mut() {
@@ -552,30 +552,28 @@ fn hosted_wake(
             }));
         }
     };
-    reservations.retain(|dir, entry| !alive.contains(dir) && !entry.expired(now));
-    // A recoverable herdr launch is already present, even though the admission
-    // inventory leaves it out so this caller can recover it.
-    let caller = crate::host::for_caller();
-    if caller.name() == "herdr"
-        && reservations
-            .get(&here)
-            .is_some_and(|entry| entry.host == caller.name())
-        && caller
-            .live_coordinators()
-            .into_result()
-            .is_ok_and(|inventory| {
-                inventory.complete
-                    && inventory
-                        .items
-                        .into_iter()
-                        .filter_map(plan_path)
-                        .any(|path| path == here)
-            })
-    {
-        reservations.remove(&here);
-    }
+    let alive: HashSet<_> = paths.iter().collect();
+    let herdr_caller = crate::host::for_caller().name() == "herdr";
+    let can_recover = |dir: &Path| {
+        herdr_caller
+            && paths.iter().filter(|path| *path == dir).take(2).count() == 1
+            && crate::host::herdr_can_recover_coordinator(dir)
+    };
+    let recover_here = can_recover(&here);
+    // The anonymous agent can still be present between recovery admission
+    // and replacement. Keep a pending herdr start reserved until it settles.
+    reservations.retain(|dir, entry| {
+        !entry.expired(now)
+            && (!alive.contains(dir)
+                || (entry.host == "herdr"
+                    && if dir == &here {
+                        recover_here
+                    } else {
+                        can_recover(dir)
+                    }))
+    });
     save_state(&path, &json!(reservations))?;
-    if alive.contains(&here) {
+    if alive.contains(&here) && !recover_here {
         return Ok(Decision::Skip(
             "a coordinator agent runs in this worktree".into(),
         ));
@@ -664,8 +662,17 @@ pub fn due(
     let row = &km["run"]["effort"];
     if let Some(path) = row["health_worktree"].as_str() {
         let path = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path))?;
-        match crate::host::for_caller().live_coordinators().into_result() {
-            Ok(alive) if alive.items.iter().any(|agent_path| agent_path == &path) => {
+        let caller = crate::host::for_caller();
+        let live = if caller.name() == "herdr" {
+            crate::host::herdr_live_health_paths().into_result()
+        } else {
+            caller
+                .live_coordinators()
+                .into_result()
+                .map(|alive| alive.items)
+        };
+        match live {
+            Ok(paths) if paths.contains(&path) => {
                 return Ok(Decision::Skip("a status check agent runs".into()));
             }
             Err(e) => return Ok(unavailable(e)),

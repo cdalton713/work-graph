@@ -2,7 +2,6 @@ use super::*;
 use chrono::Utc;
 
 const NOT_READY: &str = "coordinator started without herdr readiness; wg cannot prompt it";
-const LAUNCH_MAX_AGE: i64 = 10 * 60;
 
 pub(super) struct Coordinator<'a> {
     target: &'a Target,
@@ -99,13 +98,9 @@ impl<'a> Coordinator<'a> {
     }
 
     fn launch_group(&self, launch: &Value) -> Option<u64> {
-        launch["group"].as_u64().filter(|_| {
-            launch["pane"] == self.pane()
-                && launch["cwd"] == self.cwd
-                && launch["at"].as_i64().is_some_and(|at| {
-                    (0..LAUNCH_MAX_AGE).contains(&Utc::now().timestamp().saturating_sub(at))
-                })
-        })
+        launch["group"]
+            .as_u64()
+            .filter(|_| launch["pane"] == self.pane() && launch["cwd"] == self.cwd)
     }
 
     fn matches_launch(&self, agent: &Value, launch: &Value) -> bool {

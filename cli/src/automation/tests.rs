@@ -580,6 +580,7 @@ esac
     // wg next.
     let released = crate::state::load_keymap(&dir).unwrap();
     assert!(released["run"]["effort"]["coordinator_session"].is_null());
+    assert_eq!(released["run"]["effort"]["coordinator_released"], "coord");
     assert_eq!(
         precheck::wake(&dir, &released, now + 720., start, |_| panic!())
             .unwrap()

@@ -687,11 +687,6 @@ pub(super) fn stall(e: &Effort, lines: &[(String, String)], now: DateTime<Utc>) 
         .flatten()
         .filter(|c| c["type"] != "page")
         .peekable();
-    let some = channels.peek().is_some()
-        || settings["notify"]
-            .as_array()
-            .is_some_and(|c| c.iter().any(|c| c["type"] == "page"));
-    let mut sent = channels.peek().is_some() && broadcast(e, channels, &title, &summary, &key);
     // A page channel gets a notice on the first issue that a `do` line names.
     let issue = lines
         .iter()
@@ -700,6 +695,13 @@ pub(super) fn stall(e: &Effort, lines: &[(String, String)], now: DateTime<Utc>) 
         .map(|w| w.trim_end_matches([':', ',']))
         .find(|w| IDENTIFIER.is_match(w))
         .map(str::to_owned);
+    // Each channel that can take the alarm; one that took it is the one report of this stall.
+    let some = channels.peek().is_some()
+        || issue.is_some()
+            && settings["notify"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| c["type"] == "page"));
+    let mut sent = channels.peek().is_some() && broadcast(e, channels, &title, &summary, &key);
     if let Some(issue) = issue {
         let entries = Entries::from([(key.clone(), (summary.clone(), issue, "wait"))]);
         for c in settings["notify"]

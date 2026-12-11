@@ -75,15 +75,17 @@ pub fn record_coordinator(dir: &Path, now: DateTime<Utc>) -> Result<()> {
         }
     } else if (row["coordinator_session"].is_string()
         && coordinator(&km, &agents(false)?).is_some())
+        || row["coordinator_released"] == session.as_str()
         || effort_worker(&km, &session)
     {
         // The recorded coordinator is still open in Orca (`wg wake` releases the record when it
-        // replaces it), or this session is a worker or a reviewer of the effort.
+        // replaces it), `wg wake` replaced this session, or it is a worker or a reviewer.
         return Ok(());
     }
     save_fields(
         dir,
         &[
+            ("coordinator_released", Value::Null),
             ("coordinator_session", json!(session)),
             (
                 "coordinator_seen",
@@ -287,8 +289,13 @@ pub fn wake(
         }
     };
     // The read takes time: a coordinator that ran wg next or began to work meanwhile is not
-    // started again.
-    let fresh = crate::state::load_keymap(dir)?;
+    // started again. The plan lock holds the record still from this check to the start.
+    let alive = match agents(false) {
+        Ok(alive) => alive,
+        Err(e) => return Ok(unavailable(e)),
+    };
+    let lock = crate::state::PlanLock::acquire(dir, None)?;
+    let mut fresh = crate::state::load_keymap(dir)?;
     if fresh["run"]["effort"]["coordinator_session"] != row["coordinator_session"]
         || seconds(&fresh["run"]["effort"]["coordinator_seen"]) != seen
     {
@@ -296,11 +303,7 @@ pub fn wake(
             "a coordinator ran wg next during this check".into(),
         ));
     }
-    let alive_now = match agents(false) {
-        Ok(alive) => alive,
-        Err(e) => return Ok(unavailable(e)),
-    };
-    if let Some(agent) = coordinator(&fresh, &alive_now).filter(|a| a["state"] != "done") {
+    if let Some(agent) = coordinator(&fresh, &alive).filter(|a| a["state"] != "done") {
         return Ok(Decision::Skip(format!(
             "the coordinator {} is {} now",
             text(&agent["orcaSessionId"]),
@@ -308,20 +311,18 @@ pub fn wake(
         )));
     }
     let decision = start(&here_text, km, &alive, now, &path, &state, reason)?;
-    if current.is_some() && matches!(decision, Decision::Start(_)) {
-        // The fresh coordinator records itself at its first wg next. Release only the record
-        // that this check read.
-        let lock = crate::state::PlanLock::acquire(dir, None)?;
-        let mut km = crate::state::load_keymap(dir)?;
-        let effort = &mut km["run"]["effort"];
-        if effort["coordinator_session"] == row["coordinator_session"]
-            && seconds(&effort["coordinator_seen"]) == seen
-            && let Some(fields) = effort.as_object_mut()
-        {
-            fields.remove("coordinator_session");
-            fields.remove("coordinator_seen");
-            lock.save_keymap(&km)?;
-        }
+    if let (Some(agent), Decision::Start(_)) = (current, &decision)
+        && let Some(effort) = fresh["run"]["effort"].as_object_mut()
+    {
+        // The fresh coordinator records itself at its first wg next; the replaced session may
+        // not take the record back.
+        effort.remove("coordinator_session");
+        effort.remove("coordinator_seen");
+        effort.insert(
+            "coordinator_released".into(),
+            agent["orcaSessionId"].clone(),
+        );
+        lock.save_keymap(&fresh)?;
     }
     Ok(decision)
 }

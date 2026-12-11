@@ -3367,6 +3367,7 @@ def effort_metrics(plan_dir, plan, run):
     workers = {n["key"] for n in plan["nodes"] if n["kind"] in ("task", "spike")}
     dispatched = {key for key in workers if rows.get(key, {}).get("dispatch")}
     live = {}
+    blocking = {}
     for entry in journal_entries(plan_dir):
         kind = entry.get("kind", "run")
         if kind == "baseline":
@@ -3377,12 +3378,24 @@ def effort_metrics(plan_dir, plan, run):
                 if has_dispatch:
                     dispatched.add(key)
                 live[key] = (has_dispatch, row.get("state") == "running")
+            for key, row in baseline.items():
+                if "review_blocking" in row:
+                    blocking.setdefault(key, metrics_value(row["review_blocking"]))
             continue
         key, changes = entry.get("key"), entry["changes"]
         if kind == "run":
             old, new = changes.get("review_round", (None, None))
-            if new is not None and old != new:
+            new_round = new is not None and old != new
+            if new_round:
                 counters["pr_rounds"] += 1
+            change = changes.get("review_blocking")
+            if new_round or entry.get("command") == "run reset":
+                prior = blocking.get(key, 0)
+                if key in blocking:
+                    blocking[key] = 0
+                counters["pr_blocking"] += metrics_value(change[0]) if change else prior
+            if change:
+                blocking[key] = metrics_value(change[1])
             if key in workers:
                 has_dispatch, running = live.get(key, (False, False))
                 if "dispatch" in changes:
@@ -3398,8 +3411,10 @@ def effort_metrics(plan_dir, plan, run):
             if new == WAIT_STATUS and old != new:
                 counters["asks"] += 1
     counters["nodes"] = len(dispatched)
-    counters["pr_blocking"] = min(2**64 - 1, sum(
-        metrics_value(rows.get(n["key"], {}).get("review_blocking")) for n in plan["nodes"]))
+    for n in plan["nodes"]:
+        key = n["key"]
+        blocking.setdefault(key, metrics_value(rows.get(key, {}).get("review_blocking")))
+    counters["pr_blocking"] = min(2**64 - 1, counters["pr_blocking"] + sum(blocking.values()))
     findings = {}
     for field, finding in effort.items():
         if not field.startswith("plan_finding_") or not isinstance(finding, dict):
@@ -3719,6 +3734,8 @@ def run_set(plan_dir, plan, key, assignments):
         die(f"an approval is recorded with wg approve, with {HUMAN}'s own words", 1)
     if fields.get("soak_until"):
         soak_end(key, fields["soak_until"])
+    if fields.get("review_round") and row.get("review_round") != fields["review_round"]:
+        row.pop("review_blocking", None)
     for field, value in fields.items():
         if value:
             row[field] = value
@@ -5115,7 +5132,11 @@ def publish(plan_dir, plan, head, lines, wait_interval=None, *, expected=None):
                     dirty = False
             project = (km.get("project") or {}).get("id")
             if project:
-                counters, _ = effort_metrics(plan_dir, plan, run)
+                try:
+                    counters, _ = effort_metrics(plan_dir, plan, run)
+                except (OSError, UnicodeError) as e:
+                    print(f"warn metrics: {e}", file=sys.stderr)
+                    counters = dict.fromkeys(METRICS_NOTE_FIELDS, 0)
                 metric_line = ("note", "metrics @effort -: " + metrics_text(counters))
                 sha, at, text = status_doc(plan, head, [*lines, metric_line], wave, doc, wait_interval)
                 if doc.get("id"):

@@ -130,6 +130,48 @@ fn status_metrics_counts_worker_asks_from_both_journals() {
     );
 }
 #[test]
+fn status_metrics_sums_the_blocking_count_of_each_review_round() {
+    for (first, second, expected) in [("3", "0", 3), ("2", "2", 4)] {
+        let root = fixture();
+        let dir = root.path();
+        let run = |verb, args: &[&str]| {
+            let output = Command::new(BIN)
+                .env_clear()
+                .env("HOME", dir)
+                .env("WG_CONFIG", dir.join("config"))
+                .args(verb)
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        run(
+            ["run", "set"],
+            &["a", "review_round=1", "review_blocking=1"],
+        );
+        let first_result = format!("review_blocking={first}");
+        run(["run", "set"], &["a", &first_result]);
+        let folder = wgd(dir);
+        fs::rename(folder.join("journal.jsonl"), folder.join("journal.1.jsonl")).unwrap();
+        run(["run", "set"], &["a", "review_round=2"]);
+        let second_result = format!("review_blocking={second}");
+        run(["run", "set"], &["a", &second_result]);
+
+        let status = run(["status", "--metrics"], &[]);
+        assert!(
+            status.contains(&format!("pr_rounds=2 pr_blocking={expected} ")),
+            "{status}"
+        );
+    }
+}
+
+#[test]
 fn mapped_changes_persist_after_credential_failure() {
     let root = fixture();
     let dir = root.path();

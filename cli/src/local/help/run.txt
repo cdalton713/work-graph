@@ -5,5 +5,3 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-
-Use wg status <dir> --metrics to show effort counters from local records.

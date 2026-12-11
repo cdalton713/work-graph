@@ -8067,6 +8067,23 @@ class JournalTests(DirTests):
         self.assertIn("nodes=1 asks=1 pr_rounds=1 pr_blocking=3 plan_blocking=0 plan_notes=0 "
                       "reviewer_jobs=0 reviewer_minutes=0 reviewer_tokens=0\n", out)
 
+    def test_status_metrics_sums_the_blocking_count_of_each_review_round(self):
+        for first, second, expected in (("3", "0", 3), ("2", "2", 4)):
+            with self.subTest(first=first, second=second):
+                self.keymap()
+                folder = wgd(self.d)
+                (folder / "journal.jsonl").unlink(missing_ok=True)
+                (folder / "journal.1.jsonl").unlink(missing_ok=True)
+                with patch.object(wg, "sync_card", return_value=False):
+                    for fields in (["review_round=1", "review_blocking=1"], [f"review_blocking={first}"]):
+                        self.call(wg.main, ["wg", "run", "set", str(self.d), "a", *fields])
+                    (folder / "journal.jsonl").rename(folder / "journal.1.jsonl")
+                    for fields in (["review_round=2"], [f"review_blocking={second}"]):
+                        self.call(wg.main, ["wg", "run", "set", str(self.d), "a", *fields])
+                with patch.object(wg, "effort_usage", return_value=[]):
+                    out, _ = self.call(wg.main, ["wg", "status", str(self.d), "--metrics"])
+                self.assertIn(f"pr_rounds=2 pr_blocking={expected} ", out)
+
     def test_run_set_journals_each_changed_field_but_no_secret_and_no_same_value(self):
         self.keymap(rows={"a": {"pr": "7", "review": "requested"}})
         (wgd(self.d) / "journal.jsonl").unlink()

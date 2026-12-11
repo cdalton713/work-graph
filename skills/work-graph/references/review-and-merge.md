@@ -4,7 +4,7 @@ Agents review, undraft, restack, and push feature branches. The human merges PRs
 
 A review covers a **patch** (terms.md). `wg done` clears `review` and `merge_review` when the patch changes, and keeps them through a restack with no conflict.
 
-At each PR-review round, record the number of blocking findings with `wg run set <plan-dir> <key> review_blocking=<n>`. Record 0 for a clean round.
+Start each PR-review round with `wg run set <plan-dir> <key> review_round=<k>`. After the round, record the number of blocking findings with `wg run set <plan-dir> <key> review_blocking=<n>`. Record 0 for a clean round.
 
 <!-- explain: review -->
 ## Wave review

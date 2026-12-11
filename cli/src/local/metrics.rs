@@ -69,6 +69,7 @@ impl<'a> Metrics<'a> {
         let waiting = format!("Needs {human}");
         let mut dispatched = BTreeSet::new();
         let mut live = BTreeMap::new();
+        let mut blocking = BTreeMap::<&str, u64>::new();
         for entry in &entries {
             if entry["kind"] == "baseline" {
                 for &key in &workers {
@@ -79,17 +80,34 @@ impl<'a> Metrics<'a> {
                     }
                     live.insert(key, (has_dispatch, row["state"] == "running"));
                 }
+                for (key, row) in entry["run"]["nodes"].as_object().into_iter().flatten() {
+                    if let Some(value) = row.get("review_blocking") {
+                        blocking.entry(key).or_insert_with(|| count(value));
+                    }
+                }
                 continue;
             }
             let key = text(entry, "key");
             let changes = &entry["changes"];
             match entry["kind"].as_str() {
                 None | Some("run") => {
-                    if let Some(round) = changes.get("review_round")
-                        && !round[1].is_null()
-                        && round[0] != round[1]
-                    {
+                    let new_round = changes
+                        .get("review_round")
+                        .is_some_and(|round| !round[1].is_null() && round[0] != round[1]);
+                    if new_round {
                         metrics.pr_rounds += 1;
+                    }
+                    let change = changes.get("review_blocking");
+                    if new_round || entry["command"] == "run reset" {
+                        // A baseline can contain the result of the first write in the file.
+                        // When that write changes the count, its old value is the prior result.
+                        let prior = blocking.get_mut(key).map(std::mem::take);
+                        let completed = change.map(|pair| count(&pair[0])).or(prior);
+                        metrics.pr_blocking =
+                            metrics.pr_blocking.saturating_add(completed.unwrap_or(0));
+                    }
+                    if let Some(pair) = change {
+                        blocking.insert(key, count(&pair[1]));
                     }
                     if workers.contains(key) {
                         let (has_dispatch, running) = live.entry(key).or_default();
@@ -122,10 +140,15 @@ impl<'a> Metrics<'a> {
             }
         }
         metrics.nodes = dispatched.len();
-        metrics.pr_blocking = list(&plan["nodes"])
-            .iter()
-            .map(|node| count(&run["nodes"][text(node, "key")]["review_blocking"]))
-            .fold(0, u64::saturating_add);
+        for node in list(&plan["nodes"]) {
+            let key = text(node, "key");
+            blocking
+                .entry(key)
+                .or_insert_with(|| count(&run["nodes"][key]["review_blocking"]));
+        }
+        metrics.pr_blocking = blocking
+            .into_values()
+            .fold(metrics.pr_blocking, u64::saturating_add);
         for (field, finding) in effort.as_object().into_iter().flatten() {
             if !field.starts_with("plan_finding_") || !finding.is_object() {
                 continue;

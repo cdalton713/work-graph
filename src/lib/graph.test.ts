@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { CARD_PREFIX, agentStep, ageText, boardGroups, boardOrder, startNode, buildGraph, cardText, flowEdges, isCanceled, isClaim, isClosed, moveWarnings, parseCard, parseStatus, projectGroups, reach, reduceEdges, reviewMark, reviewOf, runTime, satisfied, shapeKey, soakLeft, statusName, statusTiming, toggleReviewed, trace, yourMove } from "./graph";
 import type { GraphData, Issue, IssueRef, State } from "./types";
+import { METRICS_NOTE_PREFIX, statusViewLines } from "./types";
 import { DEFAULT_HUMAN, configureSite, createSite, site } from "./site";
 
 const state = (name: string, type: State["type"] = "unstarted"): State => ({ id: name, name, type, color: "#000" });
@@ -221,12 +222,21 @@ interface Contract {
   kinds: string[]; status_aliases: Record<string, string>; statuses: string[];
   labels: { needs_human: string; ready_to_merge: string; reviewed: string; claim_prefix: string };
   card: { prefix: string; footers: string[]; fields: string[]; samples: { data: Record<string, unknown>; body: string }[] };
+  status_doc: { note_verbs: Record<string, string[]> };
   satisfied: { name: string; blocker: Record<string, string>; node: Record<string, string>; clear: string[]; clear_without_code_done: string[] }[];
 }
 const contract = JSON.parse(readFileSync(new URL("../../skills/work-graph/contract.json", import.meta.url), "utf8")) as Contract;
 const TYPES: Record<string, State["type"]> = { Todo: "unstarted", Ready: "unstarted", Done: "completed", Canceled: "canceled" };
 
 describe("the contract with wg", () => {
+  it("uses the metrics note verb from the status document contract", () => {
+    const verb = Object.keys(contract.status_doc.note_verbs).find((key) => key === "metrics");
+    expect(`${verb} @effort -: `).toBe(METRICS_NOTE_PREFIX);
+    expect(contract.status_doc.note_verbs.metrics).toEqual([
+      "nodes", "asks", "pr_rounds", "pr_blocking", "plan_blocking", "plan_notes",
+      "reviewer_jobs", "reviewer_minutes", "reviewer_tokens",
+    ]);
+  });
   it("reads each status alias and each marker label as wg does", () => {
     for (const [name, cd] of Object.entries(contract.status_aliases)) expect(statusName(state(name, "started"))).toBe(cd);
     const mark = (name: string) => ({ id: name, name, color: "", group: null });
@@ -259,6 +269,12 @@ describe("the contract with wg", () => {
 });
 
 describe("what wg next published", () => {
+  it("shows the metrics note separately from the general status lines", () => {
+    const metrics = { level: "note", text: "metrics @effort -: nodes=1 asks=0" };
+    const lines = [{ level: "do", text: "dispatch a EX-1" }, { level: "note", text: "ready @effort -" }];
+    expect(statusViewLines([lines[0], metrics, lines[1]])).toEqual({ metrics, lines });
+    expect(statusViewLines(lines)).toEqual({ metrics: undefined, lines });
+  });
   const ids = (g: ReturnType<typeof boardGroups>) => Object.fromEntries(g.map((x) => [x.id, x.nodes.map((n) => n.issue.identifier)]));
   it("reads the status document, and nothing from a text that is not one", () => {
     const text = 'phase 1: 2 tasks\n\n- `do` review a CD-1\n\n```json\n{"wg": 1, "status": "phase 1: 2 tasks", "wave": ["a"], "lines": [{"level": "do", "text": "review a CD-1"}, {"bad": 1}], "at": "2026-11-20T10:00:00Z"}\n```\n\nWritten by `wg next`.';

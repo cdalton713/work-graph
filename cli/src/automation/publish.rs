@@ -124,7 +124,12 @@ pub(super) fn publish(
         }
     }
     let human = text(&e.install.config.settings()["human"]);
-    let metrics = crate::local::metrics::Metrics::read(e.dir, &e.plan, &km["run"], human)?.note();
+    let metrics = crate::local::metrics::Metrics::read(e.dir, &e.plan, &km["run"], human)
+        .unwrap_or_else(|error| {
+            eprintln!("warn metrics: {error}");
+            Default::default()
+        })
+        .note();
     let body = std::iter::once(a.head.clone())
         .chain(std::iter::once(String::new()))
         .chain(a.lines.iter().map(|(l, t)| format!("- `{l}` {t}")))

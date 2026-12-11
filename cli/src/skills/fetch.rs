@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    error::Error,
     fs::{self, File, Permissions},
     io::{self, ErrorKind, Read, Write},
     os::unix::fs::{PermissionsExt, symlink},
@@ -119,7 +120,7 @@ fn origins() -> Result<(String, String)> {
     #[cfg(all(debug_assertions, feature = "update-fixture"))]
     if option_env!("WG_FIXTURE_PORT").is_some() {
         // Managed-release trials run the updater without an EGM server.
-        return Err(Offline("no EGM fixture configured".into()).into());
+        return Err("no EGM fixture configured".into());
     }
     Ok(("https://api.github.com".into(), "https://github.com".into()))
 }
@@ -129,7 +130,28 @@ fn response(client: &Client, url: String) -> Result<reqwest::blocking::Response>
         .get(url)
         .send()
         .and_then(reqwest::blocking::Response::error_for_status)
-        .map_err(|error| Offline(error.to_string()))?)
+        .map_err(|error| -> Box<dyn Error> {
+            if let (Some(status), Some(url)) = (error.status(), error.url()) {
+                format!("HTTP {} {url}", status.as_u16()).into()
+            } else if error.is_connect() || error.is_timeout() {
+                Offline(error.to_string()).into()
+            } else {
+                error.into()
+            }
+        })?)
+}
+
+fn body_error(error: io::Error) -> Box<dyn Error> {
+    if error.kind() == ErrorKind::TimedOut
+        || error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<reqwest::Error>())
+            .is_some_and(|source| source.is_connect() || source.is_timeout())
+    {
+        Offline(error.to_string()).into()
+    } else {
+        error.into()
+    }
 }
 
 fn download(client: &Client, url: String, limit: u64, path: &Path) -> Result<()> {
@@ -137,9 +159,7 @@ fn download(client: &Client, url: String, limit: u64, path: &Path) -> Result<()>
     let mut file = File::create_new(path)?;
     let mut buffer = [0; 16 * 1024];
     while body.limit() != 0 {
-        let count = body
-            .read(&mut buffer)
-            .map_err(|error| Offline(error.to_string()))?;
+        let count = body.read(&mut buffer).map_err(body_error)?;
         if count == 0 {
             return Ok(());
         }
@@ -548,7 +568,7 @@ fn stage_release(
     )?
     .take(RESPONSE_LIMIT + 1)
     .read_to_end(&mut metadata)
-    .map_err(|error| Offline(error.to_string()))?;
+    .map_err(body_error)?;
     if metadata.len() as u64 > RESPONSE_LIMIT {
         return Err("EGM release metadata size limit exceeded".into());
     }

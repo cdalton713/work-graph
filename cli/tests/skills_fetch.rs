@@ -77,7 +77,16 @@ impl Home {
         self.serve(tar_routes(tag, archive), &["skills", "--update"])
     }
 
-    fn serve(&self, mut routes: BTreeMap<String, Vec<u8>>, args: &[&str]) -> Output {
+    fn serve(&self, routes: BTreeMap<String, Vec<u8>>, args: &[&str]) -> Output {
+        self.serve_with_status("200 OK", routes, args)
+    }
+
+    fn serve_with_status(
+        &self,
+        status: &'static str,
+        mut routes: BTreeMap<String, Vec<u8>>,
+        args: &[&str],
+    ) -> Output {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -100,7 +109,7 @@ impl Home {
                     .unwrap_or_else(|| panic!("unexpected {route}"));
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 )
                 .unwrap();
@@ -381,6 +390,26 @@ fn offline_first_install_still_copies_the_bundled_skills() {
     let output = home.command(&offline, &["skills"]).output().unwrap();
     assert!(!output.status.success(), "{output:?}");
     assert!(stdout(&output).contains("FAIL egm: not installed; run wg skills --install"));
+}
+
+#[test]
+fn http_404_records_an_http_error_and_preserves_current() {
+    let home = Home::new();
+    home.install_tag("v1");
+    let output = home.serve_with_status(
+        "404 Not Found",
+        BTreeMap::from([(LATEST.into(), vec![])]),
+        &["skills", "--update"],
+    );
+    assert!(!output.status.success(), "{output:?}");
+    home.assert_current("v1");
+    let source = home.source();
+    let result = source["result"].as_str().unwrap();
+    assert!(
+        result.starts_with("error: HTTP 404 http://127.0.0.1:"),
+        "{result}"
+    );
+    assert!(result.ends_with(LATEST), "{result}");
 }
 
 #[test]

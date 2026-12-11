@@ -80,6 +80,10 @@ pub fn command(args: &[OsString]) -> Option<ExitCode> {
     Some(match run(assets, key.as_deref()) {
         Ok(message) => {
             println!("{message}");
+            match crate::skills::install() {
+                Ok(()) => println!("ok skills: linked the required skills managed by wg"),
+                Err(error) => eprintln!("warn skills: {error}; run wg skills --install"),
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {

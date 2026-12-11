@@ -381,6 +381,7 @@ fn check(root: &Path, version: &str, repo: &str) -> Result<&'static str> {
         },
         Some(&active),
     )?;
+    start_skills_update(root);
     Ok("Installed verified release.")
 }
 
@@ -520,6 +521,49 @@ fn rollback(root: &Path, version: &str) -> Result<()> {
     switch(root, work.path(), "current", &previous)
 }
 
+/// Launch the newly active binary so it uses its own bundled skills.
+fn start_skills_update(root: &Path) {
+    if let Err(error) = Command::new(root.join("current/wg"))
+        .arg("--wg-skills-update")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        eprintln!("wg skills: {error}; run wg skills --install");
+    }
+}
+
+pub(crate) struct SkillRelease {
+    pub previous: Option<String>,
+    pub commit: String,
+    pub folder: PathBuf,
+}
+
+pub(crate) fn skills_release(root: &Path, version: &str, verify: bool) -> Result<SkillRelease> {
+    let current = fs::read_link(root.join("current"))?;
+    if generation_version(&current)? != version {
+        return Err(
+            "the active release changed; run wg skills --install from the active wg".into(),
+        );
+    }
+    let manifest = if verify {
+        inspect_generation(root, &current)?
+    } else {
+        serde_json::from_slice(&read(&root.join(&current), "manifest.json", METADATA)?)?
+    };
+    let previous = match fs::read_link(root.join("previous")) {
+        Ok(path) => Some(generation_version(&path)?.to_owned()).filter(|v| v != version),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(SkillRelease {
+        previous,
+        commit: manifest.commit,
+        folder: root.join(current).join("skills/work-graph"),
+    })
+}
+
 fn due(root: &Path) -> Result<bool> {
     if env::var_os("WG_UPDATE").is_some_and(|v| v == "off")
         || root.join("update-hold").try_exists()?
@@ -585,6 +629,15 @@ pub fn on_start() -> Option<ExitCode> {
     let root = managed(version).ok()?;
     let mut args = env::args_os().skip(1);
     match (args.next().as_deref(), args.next().as_deref(), args.next()) {
+        (Some(flag), None, None) if flag == "--wg-skills-update" => {
+            Some(match crate::skills::install() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("wg skills: {error}; run wg skills --install");
+                    ExitCode::FAILURE
+                }
+            })
+        }
         (Some(flag), None, None) if flag == "--wg-background-update" => {
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_secs(60));
@@ -641,6 +694,11 @@ pub fn on_start() -> Option<ExitCode> {
                 Err(e) => {
                     eprintln!("rollback failed: {e}");
                     ExitCode::FAILURE
+                }
+            })
+            .inspect(|status| {
+                if *status == ExitCode::SUCCESS {
+                    start_skills_update(&root);
                 }
             })
         }

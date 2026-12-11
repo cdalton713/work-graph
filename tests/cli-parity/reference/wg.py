@@ -14,7 +14,7 @@ that Python, and without it `wg next` polls Linear.
   wg share     <dir>
   wg pull      <dir> [--force] [--accept-settings]
   wg ready     <dir> [--apply]
-  wg status    <dir> [--phase P]
+  wg status    <dir> [--phase P | --metrics]
   wg next      <dir> [--wait] [--interval <seconds>] [--no-publish]
   wg approve   <dir> <key>... --quote "<the human's words>"
   wg dispatch  <dir> <key> [--agent codex|claude] [--model <id>] [--effort <level>] [--run | --worktree <path>]
@@ -1000,10 +1000,12 @@ USAGE_COORDINATING = re.compile(r"\bwg(?:\.py)?\s+next\b|work-graph/SKILL\.md")
 
 
 def usage_role(first, coordinating):
-    """coordinator, worker, or other. A worker starts with the worker preamble. A session in the plan directory is
+    """Reviewer, coordinator, worker, or other. A worker starts with the worker preamble. A session in the plan directory is
     the coordinator only when it ran `wg next` or loaded the work-graph skill: a session of the human there, with an
     ordinary request, is other."""
     text = (first or "").lstrip()
+    if any(line.split()[:1] == ["WG-PLAN-REVIEW"] for line in text.splitlines()):
+        return "reviewer"
     if text.startswith(USAGE_WORKER):
         return "worker"
     if USAGE_UTILITY.search(text[:300]):
@@ -1307,7 +1309,7 @@ def usage_command(plan_dir, as_json, since, everything):
         die(f"no plan.json in {plan_dir}")
     start = since_time(since) if since else None
     sessions = effort_usage(plan_dir, start)
-    roles = {r: usage_sum([s for s in sessions if s["role"] == r]) for r in ("coordinator", "worker", "other")}
+    roles = {r: usage_sum([s for s in sessions if s["role"] == r]) for r in ("coordinator", "worker", "reviewer", "other")}
     total = usage_sum(sessions)
     if as_json:
         rows = [{k: v for k, v in s.items()} for s in sessions]
@@ -3217,7 +3219,8 @@ def contract():
                            "paused": PAUSED_LABEL},
         "card": {"prefix": "**work-graph node card**", "footers": [CARD_FOOTER, EMPTY_CARD],
                  "fields": [*CARD_PLAN_FIELDS, *CARD_RUN_FIELDS], "samples": cards},
-        "status_doc": {"title": STATUS_DOC, "fields": ["status", "wave", "lines", "at", "ran", "wait_interval", "contract", "agents"]},
+        "status_doc": {"title": STATUS_DOC, "fields": ["status", "wave", "lines", "at", "ran", "wait_interval", "contract", "agents"],
+                       "note_verbs": {"metrics": list(METRICS_NOTE_FIELDS)}},
         "statuses": list(CONTRACT_STATUSES),
         "satisfied": edges,
         "link": {"version": LINK_VERSION, "path": "/api/link", "to_coordinator": list(LINK_TO_COORDINATOR),
@@ -3342,6 +3345,105 @@ def sync_ready(plan_dir, plan):
         ready(plan_dir, plan, True, quiet=True)
     except ReadError as e:
         print(f"Todo and Ready not synced ({e}); run 'wg ready --apply'", file=sys.stderr)
+
+
+METRICS_NOTE_FIELDS = ("nodes", "asks", "pr_rounds", "pr_blocking", "plan_blocking", "plan_notes",
+                       "reviewer_jobs", "reviewer_minutes", "reviewer_tokens")
+
+
+def metrics_value(value):
+    if type(value) is int and 0 <= value <= 2**64 - 1:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"\+?[0-9]+", value):
+        return metrics_value(int(value))
+    return 0
+
+
+def effort_metrics(plan_dir, plan, run):
+    effort, rows = run.get("effort", {}), run.get("nodes", {})
+    counters = dict.fromkeys(METRICS_NOTE_FIELDS, 0)
+    for field in ("reviewer_jobs", "reviewer_minutes", "reviewer_tokens", "reviewer_retries", "reviewer_fallbacks"):
+        counters[field] = metrics_value(effort.get(field))
+    workers = {n["key"] for n in plan["nodes"] if n["kind"] in ("task", "spike")}
+    dispatched = {key for key in workers if rows.get(key, {}).get("dispatch")}
+    live = {}
+    blocking = {}
+    for entry in journal_entries(plan_dir):
+        kind = entry.get("kind", "run")
+        if kind == "baseline":
+            baseline = entry["run"].get("nodes") or {}
+            for key in workers:
+                row = baseline.get(key, {})
+                has_dispatch = bool(row.get("dispatch"))
+                if has_dispatch:
+                    dispatched.add(key)
+                live[key] = (has_dispatch, row.get("state") == "running")
+            for key, row in baseline.items():
+                if "review_blocking" in row:
+                    blocking.setdefault(key, metrics_value(row["review_blocking"]))
+            continue
+        key, changes = entry.get("key"), entry["changes"]
+        if kind == "run":
+            old, new = changes.get("review_round", (None, None))
+            new_round = new is not None and old != new
+            if new_round:
+                counters["pr_rounds"] += 1
+            change = changes.get("review_blocking")
+            removed = change is not None and change[1] is None
+            if new_round or removed or entry.get("command") == "run reset":
+                prior = blocking.get(key, 0)
+                if key in blocking:
+                    blocking[key] = 0
+                counters["pr_blocking"] += metrics_value(change[0]) if change else prior
+            if change:
+                blocking[key] = metrics_value(change[1])
+            if key in workers:
+                has_dispatch, running = live.get(key, (False, False))
+                if "dispatch" in changes:
+                    old, new = changes["dispatch"]
+                    has_dispatch = bool(new)
+                    if old or new:
+                        dispatched.add(key)
+                if "state" in changes:
+                    running = changes["state"][1] == "running"
+                live[key] = (has_dispatch, running)
+        if kind == "status" and live.get(key) == (True, True) and entry.get("command") in (None, "move"):
+            old, new = changes.get("status", (None, None))
+            if new == WAIT_STATUS and old != new:
+                counters["asks"] += 1
+    counters["nodes"] = len(dispatched)
+    for n in plan["nodes"]:
+        key = n["key"]
+        blocking.setdefault(key, metrics_value(rows.get(key, {}).get("review_blocking")))
+    counters["pr_blocking"] = min(2**64 - 1, counters["pr_blocking"] + sum(blocking.values()))
+    findings = {}
+    for field, finding in effort.items():
+        if not field.startswith("plan_finding_") or not isinstance(finding, dict):
+            continue
+        values = (finding.get(key) for key in ("kind", "severity", "type", "state"))
+        group = tuple(value if isinstance(value, str) and value else "-" for value in values)
+        if group[1] not in ("blocking", "note"):
+            continue
+        counters["plan_blocking" if group[1] == "blocking" else "plan_notes"] += 1
+        findings[group] = findings.get(group, 0) + 1
+    return counters, findings
+
+
+def metrics_text(counters):
+    return " ".join(f"{field}={counters[field]}" for field in METRICS_NOTE_FIELDS)
+
+
+def status_metrics(plan_dir, plan):
+    counters, findings = effort_metrics(plan_dir, plan, load_keymap(plan_dir).get("run") or {})
+    reviewers = [s for s in effort_usage(plan_dir) if s["role"] == "reviewer"]
+    if reviewers:
+        counters["reviewer_tokens"] = min(2**64 - 1, sum(s["input"] + s["output"] for s in reviewers))
+    print(plan["effort"]["name"])
+    print(metrics_text(counters))
+    print(f"reviewer_retries={counters['reviewer_retries']} reviewer_fallbacks={counters['reviewer_fallbacks']}")
+    for fields, count in sorted(findings.items()):
+        print(f"{' '.join(fields)}: {count}")
+    return 0
 
 
 def status(plan_dir, plan, phase):
@@ -3634,6 +3736,8 @@ def run_set(plan_dir, plan, key, assignments):
         die(f"an approval is recorded with wg approve, with {HUMAN}'s own words", 1)
     if fields.get("soak_until"):
         soak_end(key, fields["soak_until"])
+    if fields.get("review_round") and row.get("review_round") != fields["review_round"]:
+        row.pop("review_blocking", None)
     for field, value in fields.items():
         if value:
             row[field] = value
@@ -5030,7 +5134,13 @@ def publish(plan_dir, plan, head, lines, wait_interval=None, *, expected=None):
                     dirty = False
             project = (km.get("project") or {}).get("id")
             if project:
-                sha, at, text = status_doc(plan, head, lines, wave, doc, wait_interval)
+                try:
+                    counters, _ = effort_metrics(plan_dir, plan, run)
+                except (OSError, UnicodeError) as e:
+                    print(f"warn metrics: {e}", file=sys.stderr)
+                    counters = dict.fromkeys(METRICS_NOTE_FIELDS, 0)
+                metric_line = ("note", "metrics @effort -: " + metrics_text(counters))
+                sha, at, text = status_doc(plan, head, [*lines, metric_line], wave, doc, wait_interval)
                 if doc.get("id"):
                     result = gql("""mutation($id:String!,$i:DocumentUpdateInput!){ documentUpdate(id:$id,input:$i){ success } }""",
                                  {"id": doc["id"], "i": {"content": text}})
@@ -10750,8 +10860,11 @@ def cli_parser():
     pull = add(sub, "pull")
     pull.add_argument("--force", action="store_true")
     pull.add_argument("--accept-settings", action="store_true")
-    for name in ("preflight", "base", "status"):
+    for name in ("preflight", "base"):
         add(sub, name).add_argument("--phase")
+    status_view = add(sub, "status").add_mutually_exclusive_group()
+    status_view.add_argument("--phase")
+    status_view.add_argument("--metrics", action="store_true", help="show effort counters from local records")
     load_parser = add(sub, "load")
     load_parser.add_argument("--apply", action="store_true")
     load_parser.add_argument("--prune", action="store_true")
@@ -11016,6 +11129,8 @@ def main_command(argv):
             return 0
         if ns.cmd == "usage":  # reads transcripts only: no plan lock, no Linear, no write to flush
             return usage_command(ns.dir, ns.json, ns.since, ns.all)
+        if ns.cmd == "status" and ns.metrics:
+            return status_metrics(ns.dir, load_plan(ns.dir, strict=True))
         if ns.cmd == "share":
             with plan_lock(ns.dir):
                 return share_plan(ns.dir)

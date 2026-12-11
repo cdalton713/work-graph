@@ -1,0 +1,378 @@
+[
+  {
+    "command": [
+      "autostart",
+      "{plan}",
+      "--install"
+    ],
+    "exit": 0,
+    "orca": [
+      {
+        "argv": [
+          "worktree",
+          "show",
+          "--worktree",
+          "path:<TMP>/sample-core",
+          "--json"
+        ],
+        "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
+        "timeout_class": "30s"
+      },
+      {
+        "argv": [
+          "agent",
+          "installed",
+          "--json"
+        ],
+        "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
+        "timeout_class": "30s"
+      },
+      {
+        "argv": [
+          "automations",
+          "create",
+          "--name",
+          "wg coordinator: Example",
+          "--trigger",
+          "*/5 * * * *",
+          "--prompt",
+          "You are the work-graph coordinator of the effort in <TMP>/sample-core. `wg autostart` started you: `wg next` has work and no coordinator was running. Load the work-graph skill. Run `wg next <TMP>/sample-core` first. For the verb of each `do` and `wait` line, read `wg explain <verb>` before you act on it; do not read references/coordinator.md as a whole. Act on each line, until the effort is complete or a line needs Human. Then wait as references/coordinator.md \"Wait\" says (`wg explain human` prints it): one `wg next <TMP>/sample-core --wait` in the background, then end the turn. Do not ask for the autonomy level or the review effort: this run uses the project's current levels (`wg autonomy <TMP>/sample-core`, `wg review-effort <TMP>/sample-core`), as setup.md \"Autostart\" says.",
+          "--provider",
+          "codex",
+          "--workspace",
+          "id:<ID1>",
+          "--precheck",
+          "env PATH=<TMP>/bin ORCA_CLI_COMMAND=<TMP>/override/orca <TMP>/bin/wg wake <TMP>/sample-core",
+          "--precheck-timeout",
+          "120",
+          "--fresh-session",
+          "--json"
+        ],
+        "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
+        "timeout_class": "30s"
+      }
+    ],
+    "processes": [
+      {
+        "tool": "orca-override",
+        "argv": [
+          "worktree",
+          "show",
+          "--worktree",
+          "path:<TMP>/sample-core",
+          "--json"
+        ]
+      },
+      {
+        "tool": "orca-override",
+        "argv": [
+          "agent",
+          "installed",
+          "--json"
+        ]
+      },
+      {
+        "tool": "orca-override",
+        "argv": [
+          "automations",
+          "create",
+          "--name",
+          "wg coordinator: Example",
+          "--trigger",
+          "*/5 * * * *",
+          "--prompt",
+          "You are the work-graph coordinator of the effort in <TMP>/sample-core. `wg autostart` started you: `wg next` has work and no coordinator was running. Load the work-graph skill. Run `wg next <TMP>/sample-core` first. For the verb of each `do` and `wait` line, read `wg explain <verb>` before you act on it; do not read references/coordinator.md as a whole. Act on each line, until the effort is complete or a line needs Human. Then wait as references/coordinator.md \"Wait\" says (`wg explain human` prints it): one `wg next <TMP>/sample-core --wait` in the background, then end the turn. Do not ask for the autonomy level or the review effort: this run uses the project's current levels (`wg autonomy <TMP>/sample-core`, `wg review-effort <TMP>/sample-core`), as setup.md \"Autostart\" says.",
+          "--provider",
+          "codex",
+          "--workspace",
+          "id:<ID1>",
+          "--precheck",
+          "env PATH=<TMP>/bin ORCA_CLI_COMMAND=<TMP>/override/orca <TMP>/bin/wg wake <TMP>/sample-core",
+          "--precheck-timeout",
+          "120",
+          "--fresh-session",
+          "--json"
+        ]
+      }
+    ],
+    "stdout": "autostart on: automation <ID2>, every 5 minutes, agent codex\n",
+    "stderr": "wg: added .wg/ to <TMP>/sample-core/.gitignore\n",
+    "files": {
+      "<TMP>/sample-core/.gitignore": ".wg/\n",
+      "<TMP>/sample-core/.wg/keymap.json": "{\n  \"project\": {\n    \"id\": \"project\"\n  },\n  \"milestones\": {\n    \"1\": \"milestone\"\n  },\n  \"nodes\": {\n    \"a\": {\n      \"id\": \"issue-a\",\n      \"identifier\": \"EX-1\"\n    },\n    \"merge\": {\n      \"id\": \"issue-merge\",\n      \"identifier\": \"EX-2\"\n    },\n    \"ship\": {\n      \"id\": \"issue-ship\",\n      \"identifier\": \"EX-3\"\n    }\n  },\n  \"extra\": {\n    \"keep\": true\n  },\n  \"run\": {\n    \"effort\": {\n      \"autostart\": \"<ID2>\"\n    },\n    \"nodes\": {}\n  }\n}\n"
+    },
+    "run": {
+      "<TMP>/sample-core": {
+        "effort": {
+          "autostart": "<ID2>"
+        },
+        "nodes": {}
+      }
+    },
+    "strace": [
+      [
+        "execve [\"<TMP>/bin/wg\", \"<TMP>/bin/wg\", \"autostart\", \"<TMP>/sample-core\", \"--install\"] ok",
+        "openat [\"<HOME>/config.json\"] O_RDONLY O_CLOEXEC ok",
+        "readlinkat [\"/proc/self/exe\", \"<TMP>/install/wg\"] ok",
+        "readlinkat [\"/tmp\"] EINVAL",
+        "readlinkat [\"<TMP>\"] EINVAL",
+        "readlinkat [\"<TMP>/bin\"] EINVAL",
+        "readlinkat [\"<TMP>/bin/wg\", \"<TMP>/install/wg\"] ok",
+        "readlinkat [\"/tmp\"] EINVAL",
+        "readlinkat [\"<TMP>\"] EINVAL",
+        "readlinkat [\"<TMP>/install\"] EINVAL",
+        "readlinkat [\"<TMP>/install/wg\"] EINVAL",
+        "readlinkat [\"/tmp\"] EINVAL",
+        "readlinkat [\"<TMP>\"] EINVAL",
+        "readlinkat [\"<TMP>/install\"] EINVAL",
+        "readlinkat [\"<TMP>/install/wg\"] EINVAL",
+        "readlinkat [\"/tmp\"] EINVAL",
+        "readlinkat [\"<TMP>\"] EINVAL",
+        "readlinkat [\"<TMP>/sample-core\"] EINVAL",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core/plan.json\"] ENOENT",
+        "statx [\"<TMP>/sample-core/keymap.json\"] ENOENT",
+        "statx [\"<TMP>/sample-core/.wg\"] ok",
+        "statx [\"<TMP>/sample-core/.git\"] ok",
+        "openat [\"<TMP>/sample-core/.gitignore\"] O_RDONLY O_CLOEXEC ENOENT",
+        "openat [\"<TMP>/sample-core/.gitignore\"] O_WRONLY O_CREAT O_APPEND O_CLOEXEC ok",
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/plan.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"<HOME>/config.json\"] ok",
+        "statx [\"<HOME>/.config/work-graph/rules.md\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/plan.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core/.wg\"] ok",
+        "statx [\"<TMP>/sample-core/.wg/keymap.json\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/<SCRATCH1>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
+        "renameat [\"<TMP>/sample-core/.wg/<SCRATCH1>\", \"<TMP>/sample-core/.wg/keymap.json\"] ok",
+        "openat [\"<TMP>/sample-core/.wg\"] O_RDONLY O_CLOEXEC ok"
+      ],
+      [
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"worktree\", \"show\", \"--worktree\", \"path:<TMP>/sample-core\", \"--json\"] ok"
+      ],
+      [
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"agent\", \"installed\", \"--json\"] ok"
+      ],
+      [
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"automations\", \"create\", \"--name\", \"wg coordinator: Example\", \"--trigger\", \"*/5 * * * *\", \"--prompt\", \"You are the work-graph coordinator of the effort in <TMP>/sample-core. `wg autostart` started you: `wg next` has work and no coordinator was running. Load the work-graph skill. Run `wg next <TMP>/sample-core` first. For the verb of each `do` and `wait` line, read `wg explain <verb>` before you act on it; do not read references/coordinator.md as a whole. Act on each line, until the effort is complete or a line needs Human. Then wait as references/coordinator.md \\\\\\\"Wait\\\\\\\" says (`wg explain human` prints it): one `wg next <TMP>/sample-core --wait` in the background, then end the turn. Do not ask for the autonomy level or the review effort: this run uses the project's current levels (`wg autonomy <TMP>/sample-core`, `wg review-effort <TMP>/sample-core`), as setup.md \\\\\\\"Autostart\\\\\\\" says.\", \"--provider\", \"codex\", \"--workspace\", \"id:<ID1>\", \"--precheck\", \"env PATH=<TMP>/bin ORCA_CLI_COMMAND=<TMP>/override/orca <TMP>/bin/wg wake <TMP>/sample-core\", \"--precheck-timeout\", \"120\", \"--fresh-session\", \"--json\"] ok"
+      ]
+    ]
+  },
+  {
+    "command": [
+      "autostart",
+      "{plan}"
+    ],
+    "exit": 0,
+    "orca": [
+      {
+        "argv": [
+          "automations",
+          "show",
+          "<ID2>",
+          "--json"
+        ],
+        "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
+        "timeout_class": "30s"
+      }
+    ],
+    "processes": [
+      {
+        "tool": "orca-override",
+        "argv": [
+          "automations",
+          "show",
+          "<ID2>",
+          "--json"
+        ]
+      }
+    ],
+    "stdout": "autostart disabled: automation <ID2>, every 5 minutes\n",
+    "stderr": "",
+    "files": {},
+    "run": {
+      "<TMP>/sample-core": {
+        "effort": {
+          "autostart": "<ID2>"
+        },
+        "nodes": {}
+      }
+    },
+    "strace": [
+      [
+        "execve [\"<TMP>/bin/wg\", \"<TMP>/bin/wg\", \"autostart\", \"<TMP>/sample-core\"] ok",
+        "openat [\"<HOME>/config.json\"] O_RDONLY O_CLOEXEC ok",
+        "readlinkat [\"/proc/self/exe\", \"<TMP>/install/wg\"] ok",
+        "readlinkat [\"/tmp\"] EINVAL",
+        "readlinkat [\"<TMP>\"] EINVAL",
+        "readlinkat [\"<TMP>/bin\"] EINVAL",
+        "readlinkat [\"<TMP>/bin/wg\", \"<TMP>/install/wg\"] ok",
+        "readlinkat [\"/tmp\"] EINVAL",
+        "readlinkat [\"<TMP>\"] EINVAL",
+        "readlinkat [\"<TMP>/install\"] EINVAL",
+        "readlinkat [\"<TMP>/install/wg\"] EINVAL",
+        "readlinkat [\"/tmp\"] EINVAL",
+        "readlinkat [\"<TMP>\"] EINVAL",
+        "readlinkat [\"<TMP>/install\"] EINVAL",
+        "readlinkat [\"<TMP>/install/wg\"] EINVAL",
+        "readlinkat [\"/tmp\"] EINVAL",
+        "readlinkat [\"<TMP>\"] EINVAL",
+        "readlinkat [\"<TMP>/sample-core\"] EINVAL",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core/plan.json\"] ENOENT",
+        "statx [\"<TMP>/sample-core/keymap.json\"] ENOENT",
+        "statx [\"<TMP>/sample-core/.wg\"] ok",
+        "statx [\"<TMP>/sample-core/.git\"] ok",
+        "openat [\"<TMP>/sample-core/.gitignore\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/plan.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"<HOME>/config.json\"] ok",
+        "statx [\"<HOME>/.config/work-graph/rules.md\"] ENOENT",
+        "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok"
+      ],
+      [
+        "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"automations\", \"show\", \"<ID2>\", \"--json\"] ok"
+      ]
+    ]
+  }
+]

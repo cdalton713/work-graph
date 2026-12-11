@@ -87,4 +87,5 @@ pub mod jobs;
 pub mod workflow;
 
 pub mod integration;
+pub mod skills;
 pub mod update;

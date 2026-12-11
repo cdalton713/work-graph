@@ -1,0 +1,130 @@
+[
+  {
+    "command": [
+      "wake",
+      "{plan}"
+    ],
+    "exit": 0,
+    "orca": [
+      {
+        "argv": [
+          "agent",
+          "list",
+          "--json"
+        ],
+        "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-path",
+        "timeout_class": "30s"
+      }
+    ],
+    "processes": [
+      {
+        "tool": "orca-path",
+        "argv": [
+          "agent",
+          "list",
+          "--json"
+        ]
+      }
+    ],
+    "stdout": "start: wave: pick the next wave from a\n",
+    "stderr": "wg: added .wg/ to <TMP>/sample-core/.gitignore\n",
+    "files": {
+      "<HOME>/.local/state/work-graph/wake.json": {
+        "<TMP>/sample-core": [
+          "<TIME>"
+        ]
+      },
+      "<TMP>/sample-core/.gitignore": ".wg/\n"
+    },
+    "run": {
+      "<TMP>/sample-core": {
+        "effort": {},
+        "nodes": {}
+      }
+    },
+    "strace": [
+      [
+        "execve [\"<TMP>/bin/wg\", \"<TMP>/bin/wg\", \"wake\", \"<TMP>/sample-core\"] ok",
+        "openat [\"<HOME>/config.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core/plan.json\"] ENOENT",
+        "statx [\"<TMP>/sample-core/keymap.json\"] ENOENT",
+        "statx [\"<TMP>/sample-core/.wg\"] ok",
+        "statx [\"<TMP>/sample-core/.git\"] ok",
+        "openat [\"<TMP>/sample-core/.gitignore\"] O_RDONLY O_CLOEXEC ENOENT",
+        "openat [\"<TMP>/sample-core/.gitignore\"] O_WRONLY O_CREAT O_APPEND O_CLOEXEC ok",
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/plan.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
+        "statx [\"/tmp\"] ok",
+        "statx [\"/.wg\"] ENOENT",
+        "statx [\"/tmp\"] ok",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"/tmp/.wg\"] ENOENT",
+        "statx [\"<TMP>\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/.wg\"] ENOENT",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "statx [\"<TMP>/sample-core\"] ok",
+        "openat [\"<TMP>/sample-core/.wg/keymap.json\"] O_RDONLY O_CLOEXEC ok",
+        "readlinkat [\"/tmp\"] EINVAL",
+        "readlinkat [\"<TMP>\"] EINVAL",
+        "readlinkat [\"<TMP>/sample-core\"] EINVAL",
+        "statx [\"<TMP>/bin/orca\"] ok",
+        "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok",
+        "openat [\"<HOME>/.local/state/work-graph/wake.json\"] O_RDONLY O_CLOEXEC ENOENT",
+        "openat [\"/usr/share/zoneinfo/UTC\"] O_RDONLY O_CLOEXEC ok",
+        "mkdirat [\"<HOME>/.local/state/work-graph\"] ENOENT",
+        "mkdirat [\"<HOME>/.local/state\"] ENOENT",
+        "mkdirat [\"<HOME>/.local\"] ok",
+        "mkdirat [\"<HOME>/.local/state\"] ok",
+        "mkdirat [\"<HOME>/.local/state/work-graph\"] ok",
+        "openat [\"<HOME>/.local/state/work-graph/<SCRATCH1>\"] O_RDWR O_CREAT O_EXCL O_CLOEXEC ok",
+        "renameat [\"<HOME>/.local/state/work-graph/<SCRATCH1>\", \"<HOME>/.local/state/work-graph/wake.json\"] ok"
+      ],
+      [
+        "execve [\"<TMP>/bin/orca\", \"<TMP>/bin/orca\", \"agent\", \"list\", \"--json\"] ok"
+      ]
+    ]
+  }
+]

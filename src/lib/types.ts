@@ -174,6 +174,13 @@ export interface ViewAsChoices {
   viewAs: ViewAsAccount | null;
   viewState: string;
 }
+export const METRICS_NOTE_PREFIX = "metrics @effort -: ";
+
+export function statusViewLines(lines: { level: string; text: string }[] = []) {
+  const metrics = lines.find(({ level, text }) => level === "note" && text.startsWith(METRICS_NOTE_PREFIX));
+  return { metrics, lines: metrics ? lines.filter((line) => line !== metrics) : lines };
+}
+
 /** The counts of one link room. No message text. */
 export interface RoomCounts { workspace: string; project: string; coordinators: number; pages: number; queued: number; asks: number }
 /** `GET /api/status`: the state of the server. It holds no key, no issue text, and no message body. */

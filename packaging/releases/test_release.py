@@ -46,6 +46,12 @@ def disposable_key(signer):
 
 run("git", "init", "-q")
 write("skills/work-graph/SKILL.md", "tagged skill\n")
+bundled = Path("skills/work-graph/bundled")
+shutil.copytree(source.parents[1] / bundled, bundled, ignore=shutil.ignore_patterns("__pycache__"))
+bundled_files = {str(path) for path in bundled.rglob("*") if path.is_file()}
+assert {path.parent.name for path in bundled.glob("*/SKILL.bundled.md")} == {
+    "code-review", "grilling", "diagnosing-bugs", "resolving-merge-conflicts", "gh-close-review-loop"
+}
 write("orca-plugin/orca-plugin.json", "{}\n")
 write("tests/cli-parity/run.sh", 'set -eu\ncase "$1" in /*) ;; *) exit 1 ;; esac\n"$1" parity\n')
 Path("packaging/releases").mkdir(parents=True)
@@ -77,6 +83,10 @@ esac
     command = [sys.executable, "-I", source / "package.py"]
     args = [tag, target, directory]
     run(*command, "build", *args, "--binary", "candidate")
+    manifest = json.loads(next(directory.glob("*.json")).read_bytes())
+    packaged_bundled = {name for name in manifest["files"] if name.startswith(f"{bundled}/")}
+    assert packaged_bundled == bundled_files
+    assert all(Path(name).name != "SKILL.md" for name in packaged_bundled)
     os.environ["FIXTURE_EXIT"] = "3"
     run(*command, "test", *args, "--extract", "failed-" + target, success=False)
     run(*command, "check", *args, success=False)

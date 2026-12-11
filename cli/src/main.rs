@@ -45,6 +45,9 @@ fn dispatch(on_io_failure: &dyn Fn(std::io::ErrorKind)) -> ExitCode {
     if let Some(status) = help_command() {
         return status;
     }
+    if let Some(status) = wg::skills::command(std::env::args_os().skip(1)) {
+        return status;
+    }
     if let Some(status) = wg::integration::command(std::env::args_os().skip(1)) {
         return status;
     }

@@ -27,3 +27,6 @@ Managed install and updates:
   ./wg install    (from an extracted release; see wg install --help)
   wg update status
   wg update rollback
+
+Required skills:
+  wg skills       show the required skills and their providers

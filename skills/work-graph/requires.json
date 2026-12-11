@@ -1,0 +1,69 @@
+[
+  {
+    "name": "work-graph",
+    "provider": "release",
+    "agents": ["claude", "codex"]
+  },
+  {
+    "name": "code-review",
+    "provider": "bundled",
+    "path": "bundled/code-review",
+    "agents": ["claude", "codex"]
+  },
+  {
+    "name": "grilling",
+    "provider": "bundled",
+    "path": "bundled/grilling",
+    "agents": ["claude", "codex"]
+  },
+  {
+    "name": "diagnosing-bugs",
+    "provider": "bundled",
+    "path": "bundled/diagnosing-bugs",
+    "agents": ["claude", "codex"]
+  },
+  {
+    "name": "resolving-merge-conflicts",
+    "provider": "bundled",
+    "path": "bundled/resolving-merge-conflicts",
+    "agents": ["claude", "codex"]
+  },
+  {
+    "name": "gh-close-review-loop",
+    "provider": "bundled",
+    "path": "bundled/gh-close-review-loop",
+    "agents": ["claude", "codex"]
+  },
+  {
+    "name": "egm-*",
+    "provider": "egm",
+    "agents": ["claude", "codex"],
+    "claude_plugin": "egm",
+    "repository": "google/elephant-goldfish-model",
+    "asset_pattern": "egm-claude-{version}.zip",
+    "required_files": [
+      "agents/design_critic.md",
+      "agents/zoom_out.md",
+      "agents/implementation_readiness.md",
+      "agents/codebase_details.md",
+      "agents/comprehension.md",
+      "resources/document_standards/zoom-out-standard.md",
+      "resources/document_standards/implementation-readiness-standard.md"
+    ]
+  },
+  {
+    "name": "stax",
+    "provider": "stax",
+    "agents": ["claude", "codex"]
+  },
+  {
+    "name": "orca-cli",
+    "provider": "orca",
+    "agents": ["claude", "codex"]
+  },
+  {
+    "name": "orchestration",
+    "provider": "orca",
+    "agents": ["claude", "codex"]
+  }
+]

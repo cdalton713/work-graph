@@ -248,8 +248,10 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
     for (scenario, launches, cancel) in [
         ("lost", 1, 0),
         ("trust", 2, 1),
-        ("coordinator-name-lost", 1, 1),
+        ("coordinator-name-lost", 2, 2),
+        ("coordinator-not-ready", 2, 2),
         ("coordinator-stale-row", 2, 1),
+        ("coordinator-busy", 1, 0),
         ("trust-overwritten", 1, 0),
         ("other-dialog", 1, 0),
         ("codex", 1, 0),
@@ -320,11 +322,7 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
         };
         assert_eq!(calls_to("agent", "start"), launches, "{scenario}");
         assert_eq!(calls_to("agent", "send-keys"), cancel, "{scenario}");
-        assert_eq!(
-            calls_to("agent", "rename"),
-            usize::from(scenario.starts_with("coordinator-")),
-            "{scenario}"
-        );
+        assert_eq!(calls_to("agent", "rename"), 0, "{scenario}");
         assert!(calls_to("tab", "create") <= 1, "{scenario}");
         if scenario == "malformed-config" {
             assert_eq!(calls_to("tab", "create"), 0);
@@ -347,6 +345,78 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
             let ssh = fs::read_to_string(dir.join("ssh-call")).unwrap();
             assert!(ssh.contains("example-remote\nwg host trust --agent claude --path '/fixture/worktree with spaces'"));
             assert_eq!(ssh.matches("wg host trust").count(), 1);
+        }
+    }
+}
+
+#[test]
+fn coordinator_recovery_requires_the_original_launch_across_invocations() {
+    for (change, value) in [
+        ("", Value::Null),
+        ("terminal_id", json!("term_other")),
+        ("cwd", json!("/fixture/other")),
+        ("tab_id", json!("w5:t9")),
+        ("agent", json!("codex")),
+        ("group", json!(16000)),
+        ("at", json!(0)),
+        ("unrecorded", Value::Null),
+    ] {
+        let fixture = Fixture::new();
+        let worktree = fixture.home.path().canonicalize().unwrap();
+        fixture.run("coordinator-resume", "herdr_start_fixture", &worktree);
+        let state_file = worktree.join("fixture-state.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+        let agent = state["agent"].as_object_mut().unwrap();
+        agent.remove("name");
+        agent.remove("launch_pending");
+        agent.insert("agent_status".into(), json!("idle"));
+        match change {
+            "group" => state["group"] = value,
+            "at" | "unrecorded" => {
+                let file = fs::read_dir(worktree.join(".local/state/work-graph/herdr-start"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+                    .unwrap();
+                if change == "unrecorded" {
+                    fs::remove_file(file).unwrap();
+                } else {
+                    let mut record: Value =
+                        serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                    record["launch"]["at"] = value;
+                    fs::write(file, record.to_string()).unwrap();
+                }
+            }
+            "" => {}
+            _ => state["agent"][change] = value,
+        }
+        fs::write(state_file, state.to_string()).unwrap();
+        let before = fixture.calls().len();
+        let output = fixture
+            .command("coordinator-resume", "herdr_start_fixture", &worktree)
+            .env(
+                "RECOVERY_EXPECTATION",
+                if change.is_empty() {
+                    "ready"
+                } else {
+                    "occupied"
+                },
+            )
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{change}: {output:?}");
+        let calls = fixture.calls();
+        let mutations: Vec<_> = calls[before..]
+            .iter()
+            .filter(|args| {
+                args[2] == "agent" && matches!(args[3].as_str(), "start" | "send-keys" | "rename")
+            })
+            .map(|args| args[3].as_str())
+            .collect();
+        if change.is_empty() {
+            assert_eq!(mutations, ["send-keys", "start"]);
+        } else {
+            assert!(mutations.is_empty(), "{change}: {mutations:?}");
         }
     }
 }
@@ -375,7 +445,7 @@ fn herdr_start_fixture() {
         "ssh_alias": (scenario == "remote").then_some("example-remote"),
         "agent_name": match scenario.as_str() {
             "codex-dialog" => "wg-fedcba987654",
-            "coordinator-name-lost" | "coordinator-stale-row" => "wgc-13579bdf02",
+            name if name.starts_with("coordinator-") => "wgc-13579bdf02",
             _ => "wg-13579bdf0246",
         },
         "workspace": "w5", "tab": null, "pane": null,
@@ -383,7 +453,49 @@ fn herdr_start_fixture() {
         "prompt": "first prompt", "setup": "run"
     });
     let result = host.start_agent(&request);
+    if scenario == "coordinator-resume" {
+        let expectation = env::var("RECOVERY_EXPECTATION");
+        if expectation.as_deref() != Ok("ready") {
+            let expected = if expectation.as_deref() == Ok("occupied") {
+                "pane w5:p2 already contains an agent"
+            } else {
+                "Allow the proposed command?"
+            };
+            assert!(
+                matches!(result, Outcome::Refused(ref reason) if reason.contains(expected)),
+                "{result:?}"
+            );
+            return;
+        }
+    }
     match scenario.as_str() {
+        "coordinator-busy" => {
+            assert!(
+                matches!(result, Outcome::Refused(ref text) if text.contains("pane w5:p2 already contains an agent")),
+                "{result:?}"
+            );
+        }
+        "coordinator-not-ready" => {
+            let reason = "coordinator started without herdr readiness; wg cannot prompt it";
+            assert!(
+                matches!(result, Outcome::Unconfirmed(ref text, _) if text.contains(reason)),
+                "{result:?}"
+            );
+            let home = PathBuf::from(env::var_os("HOME").unwrap());
+            fs::write(
+                home.join(".local/state/work-graph/hosts.json"),
+                r#"{"version":1,"hosts":{"herdr":{"sessions":{},"plans":[]}}}"#,
+            )
+            .unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_wg"))
+                .args(["doctor"])
+                .env("WG_CONFIG", home.join("config.json"))
+                .env("WG_UI_URL", "http://127.0.0.1:1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.lines().any(|line| line.starts_with("FAIL herdr coordinator") && line.contains(reason)), "{output:?}");
+        }
         "other-dialog" => {
             for result in [result, host.start_agent(&request)] {
                 assert!(
@@ -422,14 +534,7 @@ fn herdr_start_fixture() {
                     "w5:p2"
                 }
             );
-            if scenario.starts_with("coordinator-") {
-                assert_eq!(
-                    host.agent_state(&binding).into_result().unwrap()["name"],
-                    request["agent_name"]
-                );
-            } else {
-                assert!(host.ready_for_input(&binding));
-            }
+            assert!(host.ready_for_input(&binding));
             assert_eq!(host.start_agent(&request).into_result().unwrap(), binding);
         }
     }

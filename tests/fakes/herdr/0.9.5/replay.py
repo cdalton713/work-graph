@@ -53,8 +53,12 @@ def option(name):
 
 
 def git(cwd, *args):
-    return subprocess.check_output(["git", "-C", cwd, *args], text=True).strip()
+    return subprocess.check_output(["git", "-C", cwd, *args], text=True, stderr=subprocess.PIPE).strip()
 
+
+if ARGS == ["--version"]:
+    print("herdr 0.9.5")
+    raise SystemExit(0)
 
 with TRAIL.open("a") as file:
     file.write(json.dumps(ARGS) + "\n")
@@ -66,7 +70,10 @@ if COMMAND[0] == "worktree":
     verb = COMMAND[1]
     if verb in ("create", "open", "list"):
         cwd = option("--cwd")
-        repo = Path(git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")).parent
+        try:
+            repo = Path(git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")).parent
+        except subprocess.CalledProcessError:
+            reject("not_git_repository", "The source directory is not a Git repository")
         if verb in ("create", "open") and repo != Path(cwd):
             reject("linked_worktree_source", "New and open worktree actions start from the repo parent workspace")
         if verb == "list":
@@ -150,7 +157,11 @@ if COMMAND == ["tab", "create"]:
 
 if COMMAND == ["pane", "process-info"]:
     def pane_cwd(reply):
-        reply["result"]["process_info"]["foreground_processes"][0]["cwd"] = CWD
+        info = reply["result"]["process_info"]
+        info["foreground_processes"][0]["cwd"] = CWD
+        if COORDINATOR and agent and "group" in state:
+            info["foreground_process_group_id"] = state["group"]
+            info["foreground_processes"][0]["pid"] = state["group"]
     if CODEX_DIALOG:
         respond("codex-busy" if agent else "codex-shell", pane_cwd)
     respond("claude-exiting" if agent and not state.get("stale_row") else "claude-shell", pane_cwd)
@@ -163,7 +174,7 @@ if COMMAND == ["agent", "get"]:
     respond(f"{AGENT_KIND}-name-released")
 
 if COMMAND == ["agent", "read"]:
-    if SCENARIO == "other-dialog":
+    if SCENARIO in ("other-dialog", "coordinator-resume"):
         print("Allow the proposed command?")
         raise SystemExit(0)
     if CODEX_DIALOG and state.get("escaped"):
@@ -172,6 +183,11 @@ if COMMAND == ["agent", "read"]:
 
 if COMMAND == ["agent", "send-keys"]:
     if COORDINATOR:
+        if TAIL == [PANE, "ctrl+c"]:
+            assert "name" not in agent
+            del state["agent"]
+            save()
+            respond("claude-escape")
         assert TAIL == [WORKER, "esc"]
         state["agent"].update(agent_status="done")
         for key in ("name", "launch_pending"):
@@ -213,6 +229,12 @@ if COMMAND == ["agent", "start"]:
         save()
         respond(f"{AGENT_KIND}-blocked")
     if COORDINATOR and not state.get("retried"):
+        if SCENARIO == "coordinator-busy":
+            state["agent"] = dict(CAPTURES["claude-retry"]["output"]["result"]["agent"], cwd=CWD)
+            del state["agent"]["name"]
+            del state["agent"]["interactive_ready"]
+            save()
+            reject("agent_pane_busy", "pane has a foreground process")
         state["retried"] = True
         state["agent"] = dict(
             CAPTURES["claude-blocked-get"]["output"]["result"]["agent"],
@@ -221,21 +243,18 @@ if COMMAND == ["agent", "start"]:
         save()
         respond("claude-blocked")
     if COORDINATOR:
-        state["agent"] = dict(CAPTURES["claude-retry"]["output"]["result"]["agent"], cwd=CWD)
-        del state["agent"]["name"]
-        del state["agent"]["interactive_ready"]
-        save()
-        reject("agent_name_not_found", "named agent no longer owns the target terminal")
+        def relaunched(reply):
+            agent = reply["result"]["agent"]
+            agent.update(cwd=CWD, name=WORKER)
+            if SCENARIO == "coordinator-not-ready":
+                del agent["interactive_ready"]
+            state["agent"] = agent
+            save()
+        respond("claude-retry", relaunched)
     state["agent"] = CAPTURES[f"{AGENT_KIND}-retry"]["output"]["result"]["agent"]
     save()
     if SCENARIO == "lost":
         raise SystemExit(0)
     respond(f"{AGENT_KIND}-retry")
-
-if COMMAND == ["agent", "rename"] and COORDINATOR:
-    assert TAIL == [PANE, WORKER] and "name" not in agent
-    agent["name"] = WORKER
-    save()
-    respond("agent-get", lambda reply: reply["result"].update(agent=agent))
 
 raise SystemExit(f"Unexpected fixture command: {ARGS}")

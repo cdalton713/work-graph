@@ -661,6 +661,9 @@ pub(crate) fn diagnostics(config: &crate::state::Config) -> crate::diagnostics::
         Ok(SenderHealth::SessionListFailed(error)) => ("FAIL".into(), format!("sender: {error}")),
         Err(error) => ("FAIL".into(), format!("sender: {error}")),
     });
+    lines.extend(startup::coordinator::diagnostics().unwrap_or_else(|error| {
+        vec![("FAIL".into(), format!("herdr coordinator state: {error}"))]
+    }));
     let mut open_work = false;
     let mut worker_kinds = BTreeSet::new();
     for path in marker["plans"]

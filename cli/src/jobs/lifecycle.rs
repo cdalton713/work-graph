@@ -149,6 +149,29 @@ impl Context<'_> {
         field(&r["commentCreate"]["comment"], "id")?;
         Ok(())
     }
+    pub(crate) fn mail_comment(&self, id: &str, body: &str, message: &str) -> Result<(), String> {
+        let marker = format!("<!-- wg:msg:{message} -->");
+        let mut client = Client::connect(
+            self.scope()?,
+            self.install,
+            self.install,
+            &LinearHttp,
+            &SystemTiming,
+        )?;
+        let comments = client.pages(
+            "query($id:String!,$after:String){issue(id:$id){comments(first:50,after:$after){nodes{body} pageInfo{hasNextPage endCursor}}}}",
+            json!({"id":id}),
+            "/issue/comments",
+        )?;
+        if comments.iter().any(|comment| {
+            comment["body"]
+                .as_str()
+                .is_some_and(|body| body.lines().any(|line| line == marker))
+        }) {
+            return Ok(());
+        }
+        self.comment(id, &format!("{body}\n\n{marker}"))
+    }
     pub fn claim_event(&self, cmd: &str, k: &str, old: Option<&str>, new: Option<&str>) {
         if let Err(e) = crate::local::record_claim(self.dir, cmd, k, old, new) {
             eprintln!("warn: journal not written ({e})");
@@ -341,6 +364,7 @@ pub(super) fn done(
     dispatch: Option<&str>,
     failed: Option<&str>,
     worktree: Option<&Path>,
+    mail: Option<&str>,
 ) -> Result<u8, String> {
     // A delayed completion must not clear the label of a newer dispatch.
     let _job_lock = if ctx.node(k).is_ok() {
@@ -348,9 +372,54 @@ pub(super) fn done(
     } else {
         None
     };
+    let effect = mail
+        .map(|id| {
+            let stored = ctx.admitted_keymap()?;
+            crate::local::mail::begin(ctx.dir, &stored, k, id, crate::host::mailbox::Effect::Done)
+        })
+        .transpose()?;
     let km = ctx.km()?;
-    ctx.lease(&km, k)?;
-    let snap = crate::workflow::snapshot(ctx.install, ctx.plan, &km)?;
+    let row = &km["run"]["nodes"][k];
+    if effect.as_ref().is_some_and(|effect| effect.done) {
+        return Ok(0);
+    }
+    let result = finish_job(
+        ctx,
+        k,
+        dispatch.or_else(|| effect.as_ref().map(|e| e.message.dispatch.as_str())),
+        failed,
+        worktree,
+        &km,
+        effect.as_ref(),
+    )?;
+    if result == 0 {
+        if row["host"].is_string()
+            && row["mail_job"].is_string()
+            && (failed.is_none() || effect.is_some())
+        {
+            ctx.change(k, "done", |current| {
+                current["mail_settled"] = row["mail_job"].clone();
+                Ok(())
+            })?;
+        }
+        if let Some(effect) = effect {
+            effect.finish()?;
+        }
+    }
+    Ok(result)
+}
+
+fn finish_job(
+    ctx: &Context,
+    k: &str,
+    dispatch: Option<&str>,
+    failed: Option<&str>,
+    worktree: Option<&Path>,
+    km: &Value,
+    effect: Option<&crate::local::mail::MailEffect>,
+) -> Result<u8, String> {
+    ctx.lease(km, k)?;
+    let snap = crate::workflow::snapshot(ctx.install, ctx.plan, km)?;
     let node = ctx.node(k)?;
     if !matches!(node["kind"].as_str(), Some("task" | "spike")) {
         return Err(format!("{k}: wg done is for a task or a spike"));
@@ -403,24 +472,29 @@ pub(super) fn done(
         }
         if failed.is_some() {
             r["state"] = "failed".into();
+            if effect.is_none() && row["host"].is_string() && row["mail_job"].is_string() {
+                r["mail_settled"] = row["mail_job"].clone();
+            }
         } else {
             r.as_object_mut().unwrap().remove("state");
         }
         Ok(())
     })?;
     if let Some(reason) = failed {
-        ctx.comment(
-            id,
-            &format!(
-                "Job `{}` failed: {}",
-                row["job"].as_str().unwrap_or("-"),
-                if reason.trim().is_empty() {
-                    "no error given"
-                } else {
-                    reason.trim()
-                }
-            ),
-        )?;
+        let comment = format!(
+            "Job `{}` failed: {}",
+            row["job"].as_str().unwrap_or("-"),
+            if reason.trim().is_empty() {
+                "no error given"
+            } else {
+                reason.trim()
+            }
+        );
+        if let Some(effect) = effect {
+            ctx.mail_comment(id, &comment, &effect.message.id)?;
+        } else {
+            ctx.comment(id, &comment)?;
+        }
         ctx.refresh_card(k);
         println!("{k}: state=failed");
         return Ok(0);

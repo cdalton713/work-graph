@@ -2,6 +2,8 @@
 
 The coordinator starts each worker job with one `wg` command, and ends it with `wg done`. A section with a `wg next` verb is also the `wg explain` text of that verb.
 
+For herdr dispatch, job end, and follow-ups, see [host-herdr.md](host-herdr.md).
+
 <!-- explain: dispatch -->
 ## Dispatch
 

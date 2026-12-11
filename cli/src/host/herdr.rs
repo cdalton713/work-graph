@@ -461,6 +461,104 @@ impl Host for Herdr {
         Error::outcome(startup::start(request))
     }
 
+    fn mail_binding(&self, row: &Value, name: &str) -> std::result::Result<Value, String> {
+        let path = Path::new(row["path"].as_str().ok_or("no worktree path")?);
+        let existing = self
+            .workspace_for(path)
+            .into_result()
+            .map_err(|e| e.to_string())?;
+        let workspace = if let Some(workspace) = existing {
+            workspace.details["id"].clone()
+        } else {
+            let path = path.to_str().ok_or("invalid worktree path")?;
+            let reply = Error::outcome(Target::caller().invoke(&[
+                "workspace",
+                "create",
+                "--cwd",
+                path,
+                "--label",
+                name,
+                "--no-focus",
+            ]))
+            .into_result()
+            .map_err(|e| e.to_string())?;
+            reply["result"]["workspace"]["workspace_id"].clone()
+        };
+        if !workspace.is_string() {
+            return Err("herdr did not confirm a workspace".into());
+        }
+        Ok(json!({
+            "host": NAME, "herdr_session": session(),
+            "agent_name": name, "workspace": workspace,
+        }))
+    }
+
+    fn mail_coordinator(&self, dir: &Path) -> Outcome<Option<Value>> {
+        Error::outcome((|| {
+            let session = session();
+            let agents = Target::Session(session.clone()).agent_list()?;
+            let mut matches = agents.iter().filter(|agent| {
+                agent["cwd"]
+                    .as_str()
+                    .is_some_and(|path| Path::new(path) == dir)
+            });
+            let Some(agent) = matches.next() else {
+                return Ok(None);
+            };
+            if matches.next().is_some() {
+                return Ok(None);
+            }
+            Ok(Some(json!({
+                "host": NAME, "herdr_session": session, "agent_name": agent["name"],
+                "pane": agent["pane_id"], "workspace": agent["workspace_id"],
+            })))
+        })())
+    }
+
+    fn trust_worker(&self, kind: &str, path: &Path) -> std::result::Result<(), String> {
+        super::fill::trust::arguments(kind, path, None).map(|_| ())
+    }
+
+    fn setup_worker(&self, path: &Path, name: &str) -> std::result::Result<(), String> {
+        Error::outcome(startup::setup::run(path, name))
+            .into_result()
+            .map_err(|e| e.to_string())
+    }
+
+    fn printed_dispatch(&self, request: &super::DispatchCommands<'_>) -> String {
+        use crate::jobs::launch::quote;
+        format!(
+            "wg dispatch {} {} --run\n",
+            quote(&request.dir.to_string_lossy()),
+            quote(request.key)
+        )
+    }
+
+    fn printed_follow_up(
+        &self,
+        dir: &Path,
+        key: &str,
+        command: &super::WorkerCommand<'_>,
+    ) -> String {
+        use crate::jobs::launch::quote;
+        match command {
+            super::WorkerCommand::Start(request)
+                if matches!(request.kind, super::StartKind::Dispatch) =>
+            {
+                format!(
+                    "wg dispatch {} {} --run\n",
+                    quote(&dir.to_string_lossy()),
+                    quote(key)
+                )
+            }
+            _ => format!(
+                "wg claim {} {} <job> --send --work-file <file>\n",
+                quote(&dir.to_string_lossy()),
+                quote(key)
+            ),
+        }
+    }
+
     fn agent_name(&self, role: &str, seed: &str) -> String {
         let digest = format!("{:x}", Sha256::digest(seed.as_bytes()));
         match role {

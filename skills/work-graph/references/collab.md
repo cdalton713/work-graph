@@ -92,6 +92,8 @@ Compare the plans, apply the edits you want to keep, and run
 
 ## Claims
 
+For claim and recovery commands in herdr, see [host-herdr.md](host-herdr.md).
+
 `wg dispatch` checks the local prerequisites before it claims the node on
 the page. It claims the node before it starts the worker. If dispatch
 fails after the claim request, it attempts to release the claim. A follow-up `wg claim` checks that the account still holds the

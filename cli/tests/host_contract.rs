@@ -23,6 +23,21 @@ fn legacy_rows_select_orca_and_unknown_hosts_are_rejected() {
 }
 
 #[test]
+fn file_mail_drives_the_worker_and_replays_interrupted_effects() {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/cli-parity/host_mail.py");
+    assert!(
+        Command::new("python3")
+            .args(["-IB"])
+            .arg(fixture)
+            .arg(env!("CARGO_BIN_EXE_wg"))
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
 fn plain_shell_refuses_before_refresh_when_hosted_work_is_open() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join(".wg");

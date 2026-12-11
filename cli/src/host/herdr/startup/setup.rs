@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn run(path: &Path, name: &str) -> Result<()> {
+pub(in crate::host::herdr) fn run(path: &Path, name: &str) -> Result<()> {
     let config = match fs::read_to_string(path.join("orca.yaml")) {
         Ok(config) => config,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),

@@ -108,6 +108,8 @@ Linear's Free plan holds 250 issues in a workspace; archived issues do not count
 
 ## Worker sessions
 
+For a coordinator and workers in herdr, see [host-herdr.md](host-herdr.md).
+
 A worker session loads the full setup of the machine: all plugins, MCP servers, skills, and tools. Most of it is not necessary for a worker. A worker needs Bash, the file tools, git, `gh`, `wg`, the Orca CLI and the Orca status hooks, and the Linear MCP server (the worker spec reads and writes Linear through it). Put the settings that turn off the rest in the config `worker_settings` (README "Config"). `wg dispatch` writes them into each new worker worktree before the worker starts. Do not turn off hooks as a group: the Orca status hooks are hooks. A Codex project file has an effect only when Codex trusts the repository.
 
 A coordinator session also needs `AskUserQuestion`, `SendMessage`, `ListAgents`, auto memory,

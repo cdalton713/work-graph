@@ -52,8 +52,8 @@ fn merge_toml(old: &mut toml::Value, new: toml::Value) {
     }
 }
 
-fn safe_target(dir: &Path, name: &str) -> io::Result<()> {
-    let dest = dir.join(name);
+pub(crate) fn safe_target(dir: &Path, name: &str) -> io::Result<()> {
+    let dest = dir.join(name.trim_end_matches('/'));
     for p in [dest.parent().unwrap(), &dest] {
         if p.is_symlink() {
             return Err(invalid(format!(

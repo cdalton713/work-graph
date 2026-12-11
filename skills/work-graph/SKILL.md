@@ -15,6 +15,8 @@ The installed `wg` command holds the rules that must not slip: it checks the gra
 
 Load `stax` and `orchestration` when a step names their commands. Read `<cmd> --help` for flags; the references hold only what help does not say.
 
+**herdr.** Follow [host-herdr.md](references/host-herdr.md).
+
 **Config and local rules.** `~/.config/work-graph/config.json` (or `WG_CONFIG`) names the Linear workspaces, the human, the page, the branch prefix, the release branch, and the test runner (the repository README "Config"). **The human** is the person that config names: the one who answers, merges, and deploys. `Needs <human>` is the status `Needs <their name>`. `wg config` prints the config and the path of the local rules file (config `rules`, default `~/.config/work-graph/rules.md`). Read that file when it exists, before step 0: it holds the rules of the human's own workspaces and repositories, and it wins over a default here where they differ.
 
 ## Terms

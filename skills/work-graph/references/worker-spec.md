@@ -10,6 +10,8 @@ A dispatch spec (`wg dispatch`) starts with one line that gives the time when `w
 
 `{lint}` is the lint part of step 4: from `effort.lint` in plan.json, else from the config `test_runner.lint` when the plan has no `effort.test` (graph.md). With no lint command, step 4 has no lint. A job spec (`wg claim`) is one `job` header and the work; a new worker also gets the `task` section first.
 
+For herdr, the spec begins with [worker-protocol.md](worker-protocol.md). Ask and finish with the commands of your worker protocol.
+
 ## task
 
 **Task:** Linear issue `{identifier}` ({url}), node `{key}`. Worktree `{path}`, branch `{branch}`, stax parent and PR base `{parent}`, diff base `{lower}`. `wg` = `{wg}`, plan dir `{plan_dir}`. The coordinator holds the claim and moves the issue. You change no `agent:*` label, no assignee, and no status, except in step 8.

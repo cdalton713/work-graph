@@ -88,6 +88,10 @@ def run_case(command, args, service=False):
             stderr = re.sub(r"^usage: [^\n]*(?:\n[ \t]+[^\n]*)*",
                             lambda match: re.sub(r"\n[ \t]+", " ", match[0]), stderr)
             stderr = re.sub(r"(?m)^(usage: )?wg\.py(?=[ :])", r"\1wg", stderr)
+            stderr = re.sub(r"^(usage: wg \[-h\] )\{([\w,-]+)\}",
+                            lambda match: match[1] + "{" + ",".join(
+                                verb for verb in match[2].split(",") if verb not in NATIVE_ONLY
+                            ) + "}", stderr)
         stdout = normalize(result.stdout)
         if args == ["doctor", "effort"]:
             # Runtime, installed modules and OS checks vary. Compare the effort diagnosis.
@@ -108,6 +112,9 @@ def help_flags(help_text):
     return sorted(set(flags))
 
 
+NATIVE_ONLY = {"update", "mail", "host"}
+
+
 def main():
     os.umask(0o022)
     python_candidate = sys.argv[1:2] == ["--python-candidate"]
@@ -125,20 +132,26 @@ def main():
     cases = [line for line in (HERE / "cases.txt").read_text().splitlines()
              if line and not line.startswith("#")]
     commands = [case.removeprefix("service | ") for case in cases]
+    native = command != REFERENCE and not python_candidate
+    native_mail_help = {"claim --help", "done --help", "move --help"}
     for group in ("", "run", "owns"):
         help_result = run_case(command, group.split() + ["--help"])
         choices = re.search(r"\{([\w,-]+)\}", help_result["stdout"])
         paths = [line.split() for line in commands if not group or line.startswith(group + " ")]
         listed = {path[len(group.split())] for path in paths}
         roots = set(choices[1].split(",")) if choices else set()
-        if not group and command != REFERENCE and not python_candidate:
-            if "update" not in roots:
-                sys.exit("Native root help must include update")
-            roots.remove("update")
+        if not group and native:
+            if missing := NATIVE_ONLY - roots:
+                sys.exit(f"Native root help must include {', '.join(sorted(missing))}")
+            roots -= NATIVE_ONLY
             for control in ("status", "rollback"):
                 result = run_case(command, ["update", control, "--help"])
                 if result["exit"] or result["stderr"] or result["files"] or f"wg update {control}" not in result["stdout"]:
                     sys.exit(f"Native update {control} help failed: {result}")
+            for verb in ("mail", "host"):
+                result = run_case(command, [verb, "--help"])
+                if result["exit"] or result["stderr"] or result["files"] or f"Usage: wg {verb}" not in result["stdout"]:
+                    sys.exit(f"Native {verb} help failed: {result}")
         if not choices or roots != listed:
             sys.exit(f"Update cases.txt for the verbs in {group or 'root'} help:\n{help_result['stdout']}")
     observed = {}
@@ -158,11 +171,19 @@ def main():
             result["stdout"] = "<contract.json>"
         observed[case] = result
     snapshot = HERE / "expected.json"
+    if record:
+        for key in native_mail_help:
+            observed[key] = sorted(set(observed[key]) | {"--mail"})
     actual = json.dumps(observed, indent=2) + "\n"
     if record:
         snapshot.write_text(actual)
     else:
         expected = snapshot.read_text()
+        if not native:
+            reference = json.loads(expected)
+            for key in native_mail_help:
+                reference[key].remove("--mail")
+            expected = json.dumps(reference, indent=2) + "\n"
         if actual != expected:
             sys.exit("".join(difflib.unified_diff(expected.splitlines(True), actual.splitlines(True),
                                                   fromfile="expected", tofile="actual")))

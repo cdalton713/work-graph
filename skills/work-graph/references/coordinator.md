@@ -2,6 +2,8 @@
 
 The coordinator is this session. It reads `wg next`, runs the Orca commands that `wg` prints, and talks to the human. `wg` holds the claims, the checkpoints, and the checks. Load `orchestration` (and through it `orca-cli`) before you start a worker.
 
+**herdr.** Follow [host-herdr.md](host-herdr.md).
+
 ## Loop
 
 0. At the start of a run only: ask for the autonomy level and the review effort in one question, and record them with `wg autonomy <plan-dir> <level>` (autonomy.md) and `wg review-effort <plan-dir> <level>` (review-and-merge.md "Review effort"). Without a level, each command prints the current level.

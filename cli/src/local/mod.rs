@@ -2,6 +2,8 @@ mod card;
 mod contract;
 mod graph;
 mod journal;
+#[path = "../mail/mod.rs"]
+pub mod mail;
 pub(crate) mod metrics;
 mod rows;
 pub mod time;

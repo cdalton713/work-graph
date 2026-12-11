@@ -102,8 +102,12 @@ fn claim_label(ctx: &Context, issue: &Value, agent: &str) -> Result<(), String> 
     ctx.labels(field(issue,"id")?,json!({"addedLabelIds":[team_id.ok_or_else(||format!("label {name} not found (wg preflight)"))?]}))
 }
 pub(super) fn job_lock(ctx: &Context) -> Result<fs::File, String> {
+    lock_dir(ctx.dir)
+}
+
+pub(crate) fn lock_dir(dir: &Path) -> Result<fs::File, String> {
     // PlanLock protects each keymap write. Serialize launches on the distinct spec directory.
-    let specs = crate::state::files_for_write(ctx.dir)
+    let specs = crate::state::files_for_write(dir)
         .map_err(|e| e.to_string())?
         .join("specs");
     fs::create_dir_all(&specs).map_err(|e| e.to_string())?;
@@ -319,7 +323,11 @@ pub(super) fn dispatch(
     path: Option<&Path>,
     run: bool,
 ) -> Result<u8, String> {
-    if run && let Err(e) = caller("--run", "dispatch") {
+    let hosted = for_caller().name() != "orca";
+    if run
+        && !hosted
+        && let Err(e) = caller("--run", "dispatch")
+    {
         eprintln!("{e}");
         return Ok(1);
     }
@@ -342,6 +350,12 @@ pub(super) fn dispatch(
     let row = &km["run"]["nodes"][k];
     let mine =
         row["job"] == "dispatch" && matches!(row["state"].as_str(), Some("creating" | "starting"));
+    if hosted && run && row["job"] == "dispatch" && row["state"] == "running" {
+        if row["step"] == "receipt" {
+            crate::host::finish_receipt(ctx, k, "dispatch")?;
+        }
+        return Ok(0);
+    }
     if run && row["job"] == "dispatch" && row["state"] == "running" && row["step"] == "receipt" {
         ctx.lease(&km, k)?;
         print_started(k, &receipt(ctx, k, "dispatch")?, "dispatch");
@@ -498,7 +512,7 @@ pub(super) fn dispatch(
             prefix?;
             return Ok(0);
         }
-        let retry = row["retry_request"].is_string();
+        let retry = row["retry_request"].is_string() || hosted && row["mail_start"].is_string();
         if !retry {
             if let Some(path) = path {
                 worktree::check(ctx, path, &n)?;
@@ -519,7 +533,11 @@ pub(super) fn dispatch(
                 {
                     worktree::fetch_shared_parent(ctx.dir, &n.lower)?;
                 }
-                worktree::prepare(ctx, k, &n)?;
+                if hosted {
+                    worktree::prepare_hosted(ctx, k, &n)?;
+                } else {
+                    worktree::prepare(ctx, k, &n)?;
+                }
             }
             ctx.change(k, "dispatch", |r| {
                 r["state"] = "starting".into();
@@ -621,14 +639,34 @@ fn spec(
             })
             .into_owned()
     };
-    let task = render(
+    let hosted = for_caller().name() != "orca";
+    let render_protocol = |s: String| {
+        if !hosted {
+            return s;
+        }
+        s.replace(
+            "`orca orchestration ask` first",
+            "ask with your worker protocol first",
+        )
+        .replace("Use this form for an Orca ask", "Use this form for an ask")
+        .replace(
+            "Add `--files-modified` with the PR diff files.",
+            "Include the PR diff files.",
+        )
+        .replace("`--outcome succeeded`", "Report success")
+        .replace("`--outcome failed`", "report failure")
+    };
+    let mut task = render_protocol(render(
         &section(if node["kind"] == "spike" {
             "spike"
         } else {
             "task"
         })?
         .replace("{submit}", section(kind)?),
-    );
+    ));
+    if hosted {
+        task = format!("Ask and finish with the commands of your worker protocol.\n\n{task}");
+    }
     if follow.is_none() || follow.is_some_and(|f| f.3) {
         let design = ctx.request(
             "query($id:String!){issue(id:$id){description}}",
@@ -679,7 +717,7 @@ fn spec(
         } else {
             String::new()
         };
-        body.push_str(&render(section("job")?));
+        body.push_str(&render_protocol(render(section("job")?)));
         if !work.is_empty() {
             body.push_str("\n\n");
             body.push_str(work);
@@ -749,6 +787,11 @@ impl Drop for ClaimReservation<'_> {
     }
 }
 
+pub(super) struct ClaimInput<'a> {
+    pub work: Option<&'a Path>,
+    pub mail: Option<&'a str>,
+}
+
 pub(super) fn claim(
     ctx: &Context,
     k: &str,
@@ -756,16 +799,21 @@ pub(super) fn claim(
     agent: &Agent,
     send: bool,
     takeover: bool,
-    work: Option<&Path>,
+    input: ClaimInput<'_>,
 ) -> Result<u8, String> {
-    if send && work.is_none() {
+    let hosted = for_caller().name() != "orca";
+    if send && input.work.is_none() {
         return Err("wg claim --send needs --work-file <file> with the work of the job".into());
     }
-    if send && let Err(e) = caller("--send", "claim") {
+    if send
+        && !hosted
+        && let Err(e) = caller("--send", "claim")
+    {
         eprintln!("{e}");
         return Ok(1);
     }
-    let work = work
+    let work = input
+        .work
         .map(fs::read_to_string)
         .transpose()
         .map_err(|e| e.to_string())?
@@ -778,6 +826,15 @@ pub(super) fn claim(
     let (host, row) = crate::host::selected_row(&stored, k);
     if row.is_object() && host != for_caller().name() {
         return Err(format!("{k}: claim this worker from {host}"));
+    }
+    let effect = input
+        .mail
+        .map(|id| {
+            crate::local::mail::begin(ctx.dir, &stored, k, id, crate::host::mailbox::Effect::Claim)
+        })
+        .transpose()?;
+    if effect.as_ref().is_some_and(|effect| effect.done) {
+        return Ok(0);
     }
     let km = crate::host::view(&stored);
     if !takeover {
@@ -810,12 +867,32 @@ pub(super) fn claim(
         && ["agent", "model", "effort"]
             .iter()
             .all(|f| row[*f] == settings[*f]);
-    if same && row["state"] == "running" && row["step"] == "receipt" {
+    if hosted
+        && row["state"] == "running"
+        && same
+        && matches!(row["step"].as_str(), Some("receipt" | "receipt-done"))
+        && (input.mail.is_none() || row["mail_claim"].as_str() == input.mail)
+    {
+        reservation.release = false;
+        if row["step"] == "receipt" {
+            crate::host::finish_receipt(ctx, k, "claim")?;
+        }
+        if let Some(effect) = effect {
+            effect.finish()?;
+        }
+        return Ok(0);
+    }
+    if !hosted && same && row["state"] == "running" && row["step"] == "receipt" {
         reservation.release = false;
         print_started(k, &receipt(ctx, k, "claim")?, job);
         return Ok(0);
     }
-    let resume = same && row["state"] == "starting";
+    let resume = row["state"] == "starting"
+        && (same
+            || hosted
+                && input.mail.is_some()
+                && row["mail_claim"].as_str() == input.mail
+                && row["job"] == job);
     if resume && row["step"] == "send" {
         reservation.release = false;
     }
@@ -958,7 +1035,7 @@ pub(super) fn claim(
         eprintln!("{} holds the claim", field(labels[0], "name")?);
         return Ok(1);
     }
-    if !send && !resume {
+    if !send && !resume && !hosted {
         claim_label(ctx, &issue, worker)?;
         ctx.claim_event("claim", k, None, Some(&format!("agent:{worker}")));
     }
@@ -991,10 +1068,18 @@ pub(super) fn claim(
             if fresh && r["dispatch"].is_string() {
                 r["fresh_worker"] = true.into();
             }
+            if hosted {
+                for field in ["mail_start", "mail_pending", "mail_claim"] {
+                    r.as_object_mut().unwrap().remove(field);
+                }
+                if let Some(id) = input.mail {
+                    r["mail_claim"] = json!(id);
+                }
+            }
             Ok(())
         })?;
     }
-    if send
+    if (send || hosted)
         && !labels
             .iter()
             .any(|l| l["name"] == format!("agent:{worker}"))
@@ -1056,6 +1141,9 @@ pub(super) fn claim(
     if !send {
         print!("{}", host.printed_follow_up(ctx.dir, k, &command));
         reservation.release = false;
+        if let Some(effect) = effect {
+            effect.finish()?;
+        }
         return Ok(0);
     }
     let newly_acquired = reservation.release;
@@ -1068,6 +1156,11 @@ pub(super) fn claim(
     // A confirmed refusal clears the send step and can release this attempt's lease.
     if newly_acquired && matches!(result, Ok(1)) && ctx.km()?["run"]["nodes"][k]["step"].is_null() {
         reservation.release = true;
+    }
+    if matches!(result, Ok(0))
+        && let Some(effect) = effect
+    {
+        effect.finish()?;
     }
     result
 }

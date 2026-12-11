@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests/cli-parity"))
-from orca_trace import GOLDEN, Service, page, read, run_case
+from orca_trace import CONTRACT, GOLDEN, REPO, Service, page, read, run_case
 
 
 original_post = Service.post
@@ -31,6 +31,7 @@ def post(service, handler):
 
 
 def run(binary):
+    contract = (REPO / CONTRACT).read_bytes()
     cases = {case["name"]: case for case in read(GOLDEN / "cases.json")}
     selected = [
         cases[name]
@@ -61,7 +62,7 @@ def run(binary):
         )
         shim.chmod(0o755)
         for case in selected:
-            run_case(case, shim, None)
+            run_case(case, shim, None, contract=contract)
 
 
 if __name__ == "__main__":

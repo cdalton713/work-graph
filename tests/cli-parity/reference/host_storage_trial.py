@@ -11,15 +11,17 @@ import tempfile
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from orca_trace import Fixture, Handler, Service, fixture_service, read, write
+from orca_trace import CONTRACT, GOLDEN, REPO, Fixture, Handler, Service, fixture_service, read, write
 
 LEGACY_VERSION = "0.5.0"
 
 
 @contextlib.contextmanager
 def effort(binary, name):
+    case = next(case for case in read(GOLDEN / "cases.json") if case["name"] == name)
+    contract = (REPO / CONTRACT).read_bytes()
     with tempfile.TemporaryDirectory() as root, fixture_service() as (settings, _):
-        fixture = Fixture(Path(root).resolve(), binary, name, settings)
+        fixture = Fixture(Path(root).resolve(), binary, case, settings, contract)
         service = Service(fixture)
         with patch.object(Handler, "do_GET", lambda h: service.get(h)), patch.object(
             Handler, "do_POST", lambda h: service.post(h)
@@ -109,6 +111,28 @@ def old_binary(binary):
             assert "fixture/" not in trace["stdout"], trace
 
 
+def legacy_rows(binary):
+    fields = {"host": "fixture", "binding": "legacy note", "legacy.empty": "", "unknown:key": "kept"}
+    for name, args in [
+        ("dispatch-fresh", ["dispatch", "{plan}", "a", "--run"]),
+        ("claim-send", ["claim", "{plan}", "a", "review", "--send", "--work-file", "{tmp}/work-file"]),
+        ("claim-send", ["run", "set", "{plan}", "a", "host=updated", "binding=updated note"]),
+    ]:
+        with effort(binary, name) as (fixture, _):
+            folder = fixture.core / ".wg"
+            stored = folder / "keymap.json"
+            fixture.keymap["run"]["nodes"]["a"].update(fields)
+            write(stored, fixture.keymap)
+            trace = fixture.run(args, 20, None)
+            assert trace["exit"] == 0, trace
+            expected = fields if args[0] != "run" else dict(fields, host="updated", binding="updated note")
+            run = read(stored)["run"]
+            assert "hosted" not in run, run
+            assert {key: run["nodes"]["a"][key] for key in expected} == expected, run
+            records = (json.loads(line) for line in (folder / "journal.jsonl").read_text().splitlines())
+            assert all(not entry["kind"].startswith("hosted") for entry in records)
+
+
 def rollback(binary, legacy, manifest, signature):
     version, target = subprocess.check_output([binary, "--version"], text=True).split()[1:]
     info = read(manifest)
@@ -150,4 +174,5 @@ def rollback(binary, legacy, manifest, signature):
 
 if __name__ == "__main__":
     mode, *paths = sys.argv[1:]
-    {"race": race, "older": old_binary, "rollback": rollback}[mode](*(Path(p).resolve() for p in paths))
+    trials = {"race": race, "older": old_binary, "rollback": rollback, "legacy-rows": legacy_rows}
+    trials[mode](*(Path(p).resolve() for p in paths))

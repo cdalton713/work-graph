@@ -438,23 +438,58 @@ fn run_reset_deletes_the_selected_hosted_row_without_copying_it_to_orca() {
     let mut original = km(dir);
     original["run"]["hosted"]["testhost"]["nodes"]["a"] = json!({"state":"failed"});
     fs::write(wgd(dir).join("keymap.json"), original.to_string()).unwrap();
-    let output = Command::new(BIN)
-        .env_clear()
-        .env("HOME", dir)
-        .env("WG_CONFIG", dir.join("config"))
-        .args(["run", "reset"])
-        .arg(dir)
-        .arg("a")
-        .output()
-        .unwrap();
+    let records = [
+        json!({"kind":"hosted-generation","hosts":["testhost"]}),
+        json!({"kind":"baseline","time":"2026-01-01","key":"@baseline","changes":{},
+               "run":{"effort":{},"nodes":{}}}),
+        json!({"kind":"hosted-baseline","host":"testhost","nodes":{"a":{"state":"failed"},"merge":{}},
+               "effort":{}}),
+    ];
+    fs::write(
+        wgd(dir).join("journal.jsonl"),
+        records
+            .iter()
+            .map(|record| format!("{record}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    for args in [
+        ["run", "reset", ".", "a"],
+        ["run", "rebuild", ".", "--apply"],
+    ] {
+        let output = Command::new(BIN)
+            .env_clear()
+            .env("HOME", dir)
+            .env("WG_CONFIG", dir.join("config"))
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let actual = km(dir);
+        assert!(actual["run"].get("hosted").is_none());
+        assert!(actual["run"]["nodes"]["a"].is_null());
+    }
+}
+
+#[test]
+fn legacy_fields_stay_in_the_orca_store_across_workflow_writes() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/cli-parity/reference/host_storage_trial.py");
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        Command::new("python3")
+            .arg("-IB")
+            .arg(fixture)
+            .args(["legacy-rows", BIN])
+            .status()
+            .unwrap()
+            .success()
     );
-    let actual = km(dir);
-    assert!(actual["run"]["hosted"]["testhost"]["nodes"]["a"].is_null());
-    assert_eq!(actual["run"]["nodes"]["a"], original["run"]["nodes"]["a"]);
 }
 
 #[test]

@@ -55,7 +55,8 @@ pub fn view(km: &Value) -> Cow<'_, Value> {
     Cow::Owned(view)
 }
 
-pub(crate) fn selected_row(km: &Value, key: &str) -> Value {
+/// Return the physical store name with the unmodified row.
+pub(crate) fn selected_row<'a>(km: &'a Value, key: &str) -> (&'a str, &'a Value) {
     let mut selected = &km["run"]["nodes"][key];
     let mut host = ORCA;
     for (candidate, store) in hosted(km) {
@@ -65,29 +66,15 @@ pub(crate) fn selected_row(km: &Value, key: &str) -> Value {
             host = candidate;
         }
     }
-    let mut row = selected.clone();
-    if host != ORCA {
-        row["host"] = host.into();
-    }
-    row
+    (host, selected)
 }
 
 fn prefer_row(row: &Value, selected: &Value) -> bool {
     !selected.is_object() || (!row_is_open(selected) && row_is_open(row))
 }
 
-/// Write a row to its own store. A null row deletes the key in that store.
-pub fn write_row(km: &mut Value, key: &str, mut row: Value) -> Result<(), String> {
-    let host = row["host"].as_str().unwrap_or(ORCA).to_owned();
-    if let Some(fields) = row.as_object_mut() {
-        fields.shift_remove("host");
-    } else if !row.is_null() {
-        return Err("invalid run row".into());
-    }
-    write_row_for(km, &host, key, row)
-}
-
-fn write_row_for(km: &mut Value, host: &str, key: &str, row: Value) -> Result<(), String> {
+/// Write a physical row to the selected host's store. A null row deletes it.
+pub fn write_row(km: &mut Value, host: &str, key: &str, row: Value) -> Result<(), String> {
     if row.is_null() {
         let store = km.get_mut("run").and_then(|run| {
             if host == ORCA {
@@ -102,7 +89,15 @@ fn write_row_for(km: &mut Value, host: &str, key: &str, row: Value) -> Result<()
         {
             nodes.shift_remove(key);
         }
+        if host != ORCA
+            && let Some(run) = km.get_mut("run")
+        {
+            prune_empty_hosted(run);
+        }
         return Ok(());
+    }
+    if !row.is_object() {
+        return Err("invalid run row".into());
     }
     let run = &mut km["run"];
     let store = if host == ORCA {
@@ -117,8 +112,22 @@ fn write_row_for(km: &mut Value, host: &str, key: &str, row: Value) -> Result<()
     Ok(())
 }
 
-pub(crate) fn remove_row(km: &mut Value, key: &str, row: &Value) -> Result<(), String> {
-    write_row_for(km, row["host"].as_str().unwrap_or(ORCA), key, Value::Null)
+pub(crate) fn prune_empty_hosted(run: &mut Value) {
+    let Some(hosted) = run.get_mut("hosted").and_then(Value::as_object_mut) else {
+        return;
+    };
+    hosted.retain(|_, store| {
+        !store.is_null()
+            && !store.as_object().is_some_and(|fields| {
+                fields.iter().all(|(field, value)| {
+                    matches!(field.as_str(), "nodes" | "effort")
+                        && value.as_object().is_some_and(serde_json::Map::is_empty)
+                })
+            })
+    });
+    if hosted.is_empty() {
+        run.as_object_mut().unwrap().shift_remove("hosted");
+    }
 }
 
 /// List each open host with the rows and schedules that keep it open.
@@ -287,16 +296,17 @@ mod tests {
             "nodes":{"a":{"branch":"old"}},
             "hosted":{"testhost":{"nodes":{"a":{"state":"running","branch":"current"}}}}
         }});
-        let row = selected_row(&km, "a");
-        assert_eq!(row["host"], "testhost");
+        let (host, row) = selected_row(&km, "a");
+        assert_eq!(host, "testhost");
         assert_eq!(row["branch"], "current");
         let mut saved = row.clone();
         saved["step"] = "claim".into();
-        write_row(&mut km, "a", saved).unwrap();
+        write_row(&mut km, "testhost", "a", saved).unwrap();
         assert!(km["run"]["hosted"]["testhost"]["nodes"]["a"]["host"].is_null());
         assert_eq!(km["run"]["nodes"]["a"], json!({"branch":"old"}));
-        remove_row(&mut km, "a", &row).unwrap();
-        assert_eq!(selected_row(&km, "a"), json!({"branch":"old"}));
+        write_row(&mut km, "testhost", "a", Value::Null).unwrap();
+        assert!(km["run"].get("hosted").is_none());
+        assert_eq!(selected_row(&km, "a").1, &json!({"branch":"old"}));
     }
 
     #[test]

@@ -108,7 +108,7 @@ fn cleanup(
     crate::host::check_caller(&km)?;
     let caller = crate::host::for_caller().name();
     if let Some((k, _)) = target {
-        let row = crate::host::selected_row(&km, k);
+        let (_, row) = crate::host::selected_row(&km, k);
         if row["worktree_removed"].is_string()
             || (!row["worktree"].is_string() && !row["path"].is_string())
         {
@@ -164,11 +164,11 @@ fn cleanup(
     let before = km.clone();
     let mut changed = false;
     for k in keys {
-        let mut row = crate::host::selected_row(&km, k);
+        let (host, row) = crate::host::selected_row(&km, k);
         if target.is_some_and(|(key, _)| key != k)
             || !matches!(statuses.get(k).map(String::as_str), Some("Merged" | "Done"))
             || row["worktree_removed"].is_string()
-            || crate::host::for_row(&row).is_none_or(|host| host.name() != caller)
+            || host != caller
         {
             continue;
         }
@@ -208,8 +208,9 @@ fn cleanup(
             "gone".into()
         };
         if !dry {
+            let mut row = row.clone();
             row["worktree_removed"] = stamp.into();
-            crate::host::write_row(&mut km, k, row)?;
+            crate::host::write_row(&mut km, caller, k, row)?;
             changed = true;
         }
     }

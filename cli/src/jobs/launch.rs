@@ -112,7 +112,7 @@ pub(super) fn job_lock(ctx: &Context) -> Result<fs::File, String> {
     Ok(dir)
 }
 fn snapshot(ctx: &Context) -> Result<(Value, Snapshot), String> {
-    let km = ctx.read_keymap(true)?;
+    let km = ctx.admitted_keymap()?;
     let snap = crate::workflow::snapshot(ctx.install, ctx.plan, &km)?;
     Ok((km, snap))
 }
@@ -328,7 +328,8 @@ pub(super) fn dispatch(
         return Err(problem);
     }
     let _lock = job_lock(ctx)?;
-    let (km, snap) = snapshot(ctx)?;
+    let (stored, snap) = snapshot(ctx)?;
+    let km = crate::host::view(&stored);
     let node = ctx.node(k)?;
     if !matches!(node["kind"].as_str(), Some("task" | "spike")) || node["role"] == "integration" {
         return Err(format!("{k}: only a task or a spike gets a worker"));
@@ -773,14 +774,12 @@ pub(super) fn claim(
         return Err("empty work file".into());
     }
     let _lock = job_lock(ctx)?;
-    let km = ctx.read_keymap(true)?;
-    let row = &km["run"]["nodes"][k];
-    if let Some(bound) = crate::host::for_row(row)
-        && row.is_object()
-        && bound.name() != for_caller().name()
-    {
-        return Err(format!("{k}: claim this worker from {}", bound.name()));
+    let stored = ctx.admitted_keymap()?;
+    let (host, row) = crate::host::selected_row(&stored, k);
+    if row.is_object() && host != for_caller().name() {
+        return Err(format!("{k}: claim this worker from {host}"));
     }
+    let km = crate::host::view(&stored);
     if !takeover {
         ctx.lease(&km, k)?;
     }

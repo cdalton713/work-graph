@@ -18,7 +18,7 @@ use std::{
     sync::OnceLock,
 };
 pub use storage::{HOST_SUPPORT_SINCE, open_hosts, rows, view, write_row};
-pub(crate) use storage::{check_caller, remove_row, rollback_guard, selected_row};
+pub(crate) use storage::{check_caller, prune_empty_hosted, rollback_guard, selected_row};
 
 pub const AGENT_KINDS: [&str; 2] = ["codex", "claude"];
 const MARKER_PATH: &str = ".local/state/work-graph/hosts.json";
@@ -313,6 +313,7 @@ pub fn for_caller() -> &'static dyn Host {
         .host
 }
 
+/// Resolve a host tag from a binding. Physical row fields may contain arbitrary legacy data.
 pub fn for_row(row: &Value) -> Option<&'static dyn Host> {
     let name = match &row["host"] {
         Value::Null => orca::ENTRY.name,

@@ -72,9 +72,11 @@ pub(super) fn approve(
                 return Err(format!("{k}: issue mapping changed"));
             }
             let before = km.clone();
-            let mut row = crate::host::selected_row(&km, k);
+            let (host, row) = crate::host::selected_row(&km, k);
+            let host = host.to_owned();
+            let mut row = row.clone();
             row["approved"] = format!("{date}: {quote}").into();
-            crate::host::write_row(&mut km, k, row)?;
+            crate::host::write_row(&mut km, &host, k, row)?;
             crate::page::save_run_keymap(dir, &lock, p, &mut km)?;
             super::journal(dir, "approve", &before, &km);
         }

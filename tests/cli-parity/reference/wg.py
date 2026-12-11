@@ -760,9 +760,9 @@ def journal_baselines(plan_dir):
                 row[field] = journal_value(field, row[field])
     header = {"time": f"{utc_now():%Y-%m-%dT%H:%M:%SZ}", "command": journal_command("wg"), "key": "@baseline"}
     legacy = {**header, "kind": "baseline", "changes": {}, "run": rows}
-    if "hosted" not in run:
+    hosted = run.get("hosted")
+    if not isinstance(hosted, dict):
         return [legacy]
-    hosted = run["hosted"]
     return [{"kind": "hosted-generation", "hosts": sorted(hosted)}, legacy, *(
         {**header, "kind": "hosted-baseline", "host": host,
          "nodes": {key: redacted_row(row) for key, row in store.get("nodes", {}).items()},
@@ -1466,11 +1466,11 @@ def rebuilt_rows(plan, entries):
                 row[field] = new
     run["nodes"] = {k: row for k, row in run["nodes"].items() if row and k in keys}  # the plan's nodes only
     if "hosted" in run:
-        for host, store in list(run["hosted"].items()):
+        for store in run["hosted"].values():
             if "nodes" in store:
-                store["nodes"] = {key: row for key, row in store["nodes"].items() if key in keys}
-            if not (store.get("nodes") or store.get("effort")):
-                del run["hosted"][host]
+                store["nodes"] = {key: row for key, row in store["nodes"].items()
+                                  if key in keys and isinstance(row, dict) and row}
+        prune_empty_hosted(run)
     return run
 
 
@@ -3828,7 +3828,25 @@ def run_rows(km):
 def host_stores(km):
     run = km.get("run") or {}
     yield "orca", run
-    yield from (run.get("hosted") or {}).items()
+    hosted = run.get("hosted")
+    if isinstance(hosted, dict):
+        yield from ((host, store) for host, store in hosted.items()
+                    if host != "orca" and isinstance(store, dict))
+
+
+def prefer_row(row, selected):
+    return isinstance(row, dict) and (not isinstance(selected, dict)
+                                      or (selected.get("state") not in LIVE and row.get("state") in LIVE))
+
+
+def selected_row(km, key):
+    host, row = "orca", (km.get("run") or {}).get("nodes", {}).get(key)
+    for candidate, store in host_stores(km):
+        if candidate != "orca":
+            candidate_row = store.get("nodes", {}).get(key)
+            if prefer_row(candidate_row, row):
+                host, row = candidate, candidate_row
+    return host, row if row is not None else {}
 
 
 def view(km):
@@ -3841,27 +3859,41 @@ def view(km):
             continue
         for key, row in store.get("nodes", {}).items():
             selected = nodes.get(key)
-            if not isinstance(selected, dict) or (selected.get("state") not in LIVE and row.get("state") in LIVE):
+            if prefer_row(row, selected):
                 nodes[key] = {**copy.deepcopy(row), "host": host}
     return merged
 
 
-def write_row(km, key, row, *, host=None):
-    host = host if host is not None else (row or {}).get("host", "orca")
+def prune_empty_hosted(run):
+    hosted = run.get("hosted")
+    if not isinstance(hosted, dict):
+        return
+    for host, store in list(hosted.items()):
+        if store is None or (isinstance(store, dict) and all(
+                key in ("nodes", "effort") and value == {} for key, value in store.items())):
+            del hosted[host]
+    if not hosted:
+        del run["hosted"]
+
+
+def write_row(km, host, key, row):
     run = km.get("run") or {}
     if row is None:
         store = run if host == "orca" else run.get("hosted", {}).get(host, {})
         store.get("nodes", {}).pop(key, None)
+        if host != "orca":
+            prune_empty_hosted(run)
         return
     run = km.setdefault("run", {})
     store = run if host == "orca" else run.setdefault("hosted", {}).setdefault(host, {})
-    store.setdefault("nodes", {})[key] = {f: value for f, value in row.items() if f != "host"}
+    store.setdefault("nodes", {})[key] = row
 
 
 def open_hosts(km):
     result = {}
     for host, store in host_stores(km):
-        opened = [f"row {key}" for key, row in store.get("nodes", {}).items() if row.get("state") in LIVE]
+        opened = [f"row {key}" for key, row in store.get("nodes", {}).items()
+                  if isinstance(row, dict) and row.get("state") in LIVE]
         effort = store.get("effort", {})
         opened.extend(f"schedule {key}" for key in ("autostart", "health_automation")
                       if isinstance(effort.get(key), dict) or isinstance(effort.get(key), str) and effort[key])
@@ -3901,10 +3933,12 @@ def run_set(plan_dir, plan, key, assignments):
         get_node(plan, key)
     km = load_keymap(plan_dir)
     run = run_rows(km)
-    row = run["effort"] if key == "@effort" else copy.deepcopy(run_row(view(km), key))
+    host, row = ("orca", run["effort"]) if key == "@effort" else selected_row(km, key)
+    if key != "@effort":
+        row = copy.deepcopy(row)
     fields = parse_fields(assignments)
     for field in fields:
-        if field in ("host", "binding"):
+        if host != "orca" and field in ("host", "binding"):
             die(f"invalid run field: {field}")
     if fields.get("approved"):
         die(f"an approval is recorded with wg approve, with {HUMAN}'s own words", 1)
@@ -3955,7 +3989,7 @@ def run_set(plan_dir, plan, key, assignments):
                 # This result is the gate of the merge request at this level: it stays one after a level change.
                 row["gate"] = review_level(km)
     if key != "@effort":
-        write_row(km, key, row)
+        write_row(km, host, key, row)
     save_keymap(plan_dir, km)
     print(" ".join(pairs(row)))
     if key != "@effort":
@@ -3968,10 +4002,11 @@ def run_reset(plan_dir, plan, key):
     """Forget the node's branch, jobs, approval, and reviews: its work starts again from nothing."""
     get_node(plan, key)
     km = load_keymap(plan_dir)
-    row = run_row(view(km), key)
+    run_rows(km)
+    host, row = selected_row(km, key)
     if row.get("state") in LIVE:
         die(f"{key}: a job is live (state={row['state']}): end it with wg done first", 1)
-    write_row(km, key, None, host=row.get("host", "orca"))
+    write_row(km, host, key, None)
     save_keymap(plan_dir, km)
     refresh_card(plan_dir, plan, key)
     print(f"{key}: run row removed")

@@ -61,11 +61,26 @@ class HostedRowsTests(unittest.TestCase):
                          "Finish or stop the jobs and remove the schedules from their host.")
         selected = wg.view(km)["run"]["nodes"]["a"]
         self.assertEqual(selected, {"state": "running", "branch": "current", "host": "fixture"})
-        wg.write_row(km, "a", {**selected, "state": "failed"})
+        host, stored = wg.selected_row(km, "a")
+        wg.write_row(km, host, "a", {**stored, "state": "failed"})
         self.assertEqual(km["run"]["hosted"]["fixture"]["nodes"]["a"], {"state": "failed", "branch": "current"})
-        wg.write_row(km, "a", None, host="fixture")
+        wg.write_row(km, "fixture", "a", None)
         self.assertEqual(wg.view(km)["run"]["nodes"]["a"], {"branch": "old"})
         self.assertEqual(wg.open_hosts(km), {"fixture": ["schedule autostart"]})
+
+    def test_run_set_preserves_legacy_host_and_binding_as_fields(self):
+        plan = {"nodes": [{"key": "a"}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = wgd(root) / "keymap.json"
+            fields = {"host": "fixture", "binding": "legacy note", "unknown:key": "kept"}
+            path.write_text(json.dumps({"run": {"nodes": {"a": fields}}}))
+            with patch.object(wg, "refresh_card"), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(wg.run_set(root, plan, "a", ["host=updated", "binding=new note"]), 0)
+            run = json.loads(path.read_text())["run"]
+        self.assertNotIn("hosted", run)
+        self.assertEqual(run["nodes"]["a"], dict(fields, host="updated", binding="new note"))
+        self.assertIsNone(wg.caller_refusal({"run": run}, "orca"))
 
     def test_incomplete_generation_discards_its_baseline_and_deltas(self):
         entries = [

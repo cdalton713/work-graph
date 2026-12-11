@@ -1,0 +1,57 @@
+== pane env
+HERDR_BIN_PATH=<set>
+HERDR_ENV=1
+HERDR_PANE_ID=<set>
+HERDR_SESSION=<set>
+HERDR_SOCKET_PATH=<set>
+HERDR_TAB_ID=<set>
+HERDR_WORKSPACE_ID=<set>
+ORCA_AGENT_SESSION_ID=<redacted>
+ORCA_AGENT_SESSION_SPAWN_TOKEN=<redacted>
+ORCA_APP_VERSION=<redacted>
+ORCA_CHAT_SCRATCH_DIR=<redacted>
+ORCA_CLAUDE_PROFILE_POINTER=<redacted>
+ORCA_CLI_BIN_DIR=<redacted>
+ORCA_CLI_COMMAND=<redacted>
+ORCA_ENVIRONMENT=<redacted>
+ORCA_PAIRING_CODE=<redacted>
+ORCA_PROVIDER_TREE=<redacted>
+ORCA_REMOTE_PAIRING=<redacted>
+ORCA_STRUCTURED_SESSION=<redacted>
+ORCA_TERMINAL_HANDLE=<redacted>
+ORCA_USER_DATA_PATH=<redacted>
+ORCA_WSL_HOSTS_GATE_STATE=<redacted>
+TERM_PROGRAM=herdr
+TERM_PROGRAM_VERSION=0.9.5
+== agent start
+{"error":{"code":"agent_not_ready","message":"agent wgspike2 is blocked during startup and is not ready for prompts"},"id":"cli:agent:start"}
+blocked
+== accept trust of scratch dir
+{"id":"cli:agent:send-keys","result":{"type":"ok"}}
+{"id":"cli:agent:send-keys","result":{"type":"ok"}}
+== wait idle
+{"id":"cli:agent:wait","result":{"agent":{"agent":"claude","agent_status":"idle","cwd":"/private/tmp/herdr-spike/trustme","focused":true,"foreground_cwd":"/private/tmp/herdr-spike/trustme","interactive_ready":true,"name":"wgspike2","pane_id":"w2:p1","revision":4,"state_change_seq":9,"tab_id":"w2:t1","terminal_id":"<terminal-id>","terminal_title":"claude","terminal_title_stripped":"claude","workspace_id":"w2"},"type":"agent_info"}}
+== prompt
+{"id":"cli:agent:prompt","result":{"agent":{"agent":"claude","agent_status":"idle","completion_seq":11,"cwd":"/private/tmp/herdr-spike/trustme","focused":true,"foreground_cwd":"/private/tmp/herdr-spike/trustme","interactive_ready":true,"name":"wgspike2","pane_id":"w2:p1","revision":6,"state_change_seq":11,"tab_id":"w2:t1","terminal_id":"<terminal-id>","terminal_title":"✳ Single word reply","terminal_title_stripped":"Single word reply","workspace_id":"w2"},"type":"agent_prompted"}}
+== state
+{'agent': 'claude', 'agent_status': 'idle', 'completion_seq': 11, 'cwd': '/private/tmp/herdr-spike/trustme', 'focused': True, 'foreground_cwd': '/private/tmp/herdr-spike/trustme', 'interactive_ready': True, 'name': 'wgspike2', 'pane_id': 'w2:p1', 'revision': 6, 'state_change_seq': 11, 'tab_id': 'w2:t1', 'terminal_id': '<terminal-id>', 'terminal_title': '✳ Single word reply', 'terminal_title_stripped': 'Single word reply', 'workspace_id': 'w2'}
+== read tail
+
+
+                                                                                                   ◐ medium · /effort
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  /private/tmp/herdr-spike/trustme Opus 5.5
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents== second prompt while idle, no wait (nudge test)
+{"id":"cli:agent:prompt","result":{"agent":{"agent":"claude","agent_status":"idle","completion_seq":11,"cwd":"/private/tmp/herdr-spike/trustme","focused":true,"foreground_cwd":"/private/tmp/herdr-spike/trustme","interactive_ready":true,"name":"wgspike2","pane_id":"w2:p1","revision":6,"state_change_seq":11,"tab_id":"w2:t1","terminal_id":"<terminal-id>","terminal_title":"✳ Single word reply","terminal_title_stripped":"Single word reply","workspace_id":"w2"},"type":"agent_prompted"}}
+                                                                               ✔ Update installed · /restart to apply
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  /private/tmp/herdr-spike/trustme Opus 5.5 ctx:4%
+  ⏵⏵ auto mode on (shift+tab to cycle)== close
+{"id":"cli:agent:send-keys","result":{"type":"ok"}}
+{"id":"cli:agent:send-keys","result":{"type":"ok"}}
+{"id":"cli:workspace:close","result":{"type":"ok"}}
+== done

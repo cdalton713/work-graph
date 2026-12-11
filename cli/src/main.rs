@@ -51,6 +51,9 @@ fn dispatch(on_io_failure: &dyn Fn(std::io::ErrorKind)) -> ExitCode {
     if let Some(status) = wg::integration::command(std::env::args_os().skip(1)) {
         return status;
     }
+    if let Some(status) = wg::local::mail::command() {
+        return status;
+    }
     if matches!(
         std::env::args_os()
             .nth(1)
@@ -187,8 +190,13 @@ fn dispatch(on_io_failure: &dyn Fn(std::io::ErrorKind)) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn root_usage() -> &'static str {
-    ROOT_HELP.split("\n\n").next().unwrap_or(ROOT_HELP)
+fn root_usage() -> String {
+    // Preserve the legacy error synopsis. Full help lists native-only verbs.
+    ROOT_HELP
+        .split("\n\n")
+        .next()
+        .unwrap_or(ROOT_HELP)
+        .replace(",mail,host}", "}")
 }
 
 /// The error for an argument list that no command accepts, with the root usage.

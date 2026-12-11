@@ -582,6 +582,18 @@ pub(crate) fn move_node(
     force: Option<&str>,
     keep: bool,
 ) -> Result<(), String> {
+    move_with_mail(ctx, k, want, note, force, keep, None)
+}
+
+pub(super) fn move_with_mail(
+    ctx: Workflow<'_>,
+    k: &str,
+    want: &str,
+    note: Option<&str>,
+    force: Option<&str>,
+    keep: bool,
+    mail: Option<&str>,
+) -> Result<(), String> {
     let Workflow {
         dir,
         installation: i,
@@ -862,7 +874,16 @@ pub(crate) fn move_node(
         ));
     }
     if !notes.is_empty() {
-        comment(&mut linear, &entry["id"], &notes.join("\n\n"))?;
+        if let Some(mail) = mail {
+            let jobs = crate::jobs::lifecycle::Context {
+                dir,
+                install: i,
+                plan: p,
+            };
+            jobs.mail_comment(id, &notes.join("\n\n"), mail)?;
+        } else {
+            comment(&mut linear, &entry["id"], &notes.join("\n\n"))?;
+        }
     }
     if want == "Done" && n["kind"] == "ship-point" {
         let all = snapshot(i, p, km)?;

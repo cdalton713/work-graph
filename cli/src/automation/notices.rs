@@ -71,6 +71,86 @@ pub(super) fn page_request(
     Ok(serde_json::from_slice(&response.bytes()?)?)
 }
 
+pub(super) struct HostedMail {
+    pub asks: Vec<Value>,
+    pub lines: Vec<(String, String)>,
+    pub shown: Vec<crate::host::mailbox::Message>,
+}
+
+pub(super) fn hosted_mail(e: &Effort, host: &dyn crate::host::Host) -> Result<HostedMail> {
+    use crate::host::mailbox::{EffectState, Kind, Mailbox};
+    use crate::jobs::launch::quote;
+    let dir = e.dir.canonicalize()?;
+    if let Err(error) = crate::host::watch_mail(host, &dir, &e.km) {
+        eprintln!("warn mail: {error}");
+    }
+    let mailbox = Mailbox::at(&dir);
+    let _lock = mailbox.lock()?;
+    let handled = mailbox.handled()?;
+    let mut result = HostedMail {
+        asks: Vec::new(),
+        lines: Vec::new(),
+        shown: Vec::new(),
+    };
+    let plan = quote(&dir.to_string_lossy());
+    for message in mailbox.inbox()? {
+        let Ok((key, row)) = crate::local::mail::node_for(&e.km, &message) else {
+            continue;
+        };
+        let entry = handled.get(&message.id);
+        if entry.is_some_and(|entry| entry.state == EffectState::Done) {
+            continue;
+        }
+        let issue = text(&e.km["nodes"][key]["identifier"]);
+        let id = &message.id;
+        let body = message.body["text"].as_str().unwrap_or_default();
+        let replay = if entry.is_some() {
+            " (acting; check the recorded effect)"
+        } else {
+            ""
+        };
+        let line = match message.kind {
+            Kind::Question => {
+                result.asks.push(json!({
+                    "id":id,"key":key,"issue":issue,"from":message.from,"at":message.created_at,
+                    "kind":"question","body":body,
+                }));
+                format!(
+                    "question {key} {issue} --mail {id}{replay}: {body} -> wg mail reply {plan} {id} --mail {id} --body-file <file>"
+                )
+            }
+            Kind::Escalation => {
+                result.asks.push(json!({
+                    "id":id,"key":key,"issue":issue,"from":message.from,"at":message.created_at,
+                    "kind":"escalation","body":body,
+                }));
+                format!("escalation {key} {issue} --mail {id}{replay}: {body}")
+            }
+            Kind::WorkerDone
+                if message.body["job"].is_string() && message.body["job"] == row["mail_job"] =>
+            {
+                format!(
+                    "worker_done {key} {issue} --mail {id}{replay}: {body} -> wg done {plan} {} --mail {id}",
+                    quote(key)
+                )
+            }
+            Kind::WorkerDone => {
+                result.lines.push((
+                    "note".into(),
+                    format!("stale {key} {issue} --mail {id}: worker_done from an earlier job"),
+                ));
+                continue;
+            }
+            _ => continue,
+        };
+        result.lines.push(("do".into(), line));
+        if message.kind.gets_read_receipt() {
+            result.shown.push(message);
+        }
+    }
+    Ok(result)
+}
+
 pub(super) fn send(
     channel: &Value,
     title: &str,

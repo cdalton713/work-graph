@@ -1,11 +1,11 @@
 usage: wg [-h]
-          {check,share,pull,preflight,base,status,load,ready,next,watch,wake,health,autostart,approve,dispatch,claim,started,done,move,cleanup,archive,run,log,usage,evidence,autonomy,review-effort,verify,owns,explain,doctor,setup,config,contract,tick,agents,login,logout,join,leave,ui,update}
+          {check,share,pull,preflight,base,status,load,ready,next,watch,wake,health,autostart,approve,dispatch,claim,started,done,move,cleanup,archive,run,log,usage,evidence,autonomy,review-effort,verify,owns,explain,doctor,setup,config,contract,tick,agents,login,logout,join,leave,ui,update,mail,host}
           ...
 
 Validate and manage a work-graph effort.
 
 positional arguments:
-  {check,share,pull,preflight,base,status,load,ready,next,watch,wake,health,autostart,approve,dispatch,claim,started,done,move,cleanup,archive,run,log,usage,evidence,autonomy,review-effort,verify,owns,explain,doctor,setup,config,contract,tick,agents,login,logout,join,leave,ui,update}
+  {check,share,pull,preflight,base,status,load,ready,next,watch,wake,health,autostart,approve,dispatch,claim,started,done,move,cleanup,archive,run,log,usage,evidence,autonomy,review-effort,verify,owns,explain,doctor,setup,config,contract,tick,agents,login,logout,join,leave,ui,update,mail,host}
     explain             print what to do for a verb of wg next; with no verb,
                         list the verbs
     doctor              check this machine and, with a plan directory, that
@@ -19,6 +19,8 @@ positional arguments:
     tick                refresh the page for each loaded effort
     agents              send each loaded effort's Orca agents to the page,
                         each 10 seconds
+    mail                read and send mail for a host without native mail
+    host                list, stop, trust, and start hosted agents
 
 options:
   -h, --help            show this help message and exit

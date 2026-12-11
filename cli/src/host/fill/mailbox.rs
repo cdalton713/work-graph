@@ -1,0 +1,453 @@
+use crate::automation::machine::{save_state, state_lock};
+use chrono::Utc;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+pub(crate) const COORDINATOR: &str = "coordinator";
+pub(super) const PROTOCOL: &str =
+    include_str!("../../../../skills/work-graph/references/worker-protocol.md");
+pub(super) const FIRST_PROMPT: &str = "wg: new job (work-graph worker protocol). Run wg mail read.";
+
+type Result<T> = std::result::Result<T, String>;
+
+pub(crate) fn canonical(dir: &Path) -> Result<PathBuf> {
+    dir.canonicalize()
+        .map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Kind {
+    Job,
+    Accepted,
+    Question,
+    Escalation,
+    WorkerDone,
+    Reply,
+    FollowUp,
+    PageReply,
+    Read,
+}
+
+impl Kind {
+    pub(crate) fn gets_read_receipt(self) -> bool {
+        matches!(
+            self,
+            Self::Job
+                | Self::FollowUp
+                | Self::Reply
+                | Self::PageReply
+                | Self::Question
+                | Self::Escalation
+        )
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct Message {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: Kind,
+    pub from: String,
+    pub to: String,
+    pub dispatch: String,
+    pub in_reply_to: Option<String>,
+    pub created_at: String,
+    pub body: Value,
+}
+
+impl Message {
+    pub(crate) fn new(
+        id: String,
+        kind: Kind,
+        dispatch: &str,
+        to_worker: bool,
+        body: Value,
+    ) -> Self {
+        let (from, to) = if to_worker {
+            (COORDINATOR, dispatch)
+        } else {
+            (dispatch, COORDINATOR)
+        };
+        Self {
+            id,
+            kind,
+            from: from.into(),
+            to: to.into(),
+            dispatch: dispatch.into(),
+            in_reply_to: None,
+            created_at: Utc::now().to_rfc3339(),
+            body,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Worker {
+    pub version: u8,
+    pub host: String,
+    pub effort: PathBuf,
+    pub node: String,
+    pub dispatch: String,
+    pub job: Option<String>,
+}
+
+impl Worker {
+    pub(crate) fn at(dir: &Path) -> Result<Option<Self>> {
+        let worker: Option<Self> = read(&dir.join(".wg/worker.json"))?;
+        if let Some(w) = &worker
+            && (w.version != 1
+                || w.host == "orca"
+                || !w.effort.is_absolute()
+                || !valid_id(&w.dispatch)
+                || w.job.as_deref().is_some_and(|id| !valid_id(id)))
+        {
+            return Err(format!("invalid worker file in {}", dir.display()));
+        }
+        Ok(worker)
+    }
+
+    pub(crate) fn save(&self, dir: &Path) -> Result<()> {
+        save(&dir.join(".wg/worker.json"), self)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Job {
+    pub protocol: u8,
+    pub job: String,
+    pub dispatch: String,
+    pub spec: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Effect {
+    Done,
+    Move,
+    Claim,
+    Reply,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EffectState {
+    Acting,
+    Done,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Handled {
+    pub effect: Effect,
+    pub state: EffectState,
+}
+
+pub(crate) fn random_id() -> String {
+    format!("{:012x}", fastrand::u64(0..1 << 48))
+}
+
+pub(crate) fn stable_id(parts: &[&str]) -> String {
+    let digest = Sha256::digest(serde_json::to_vec(parts).expect("string slice serializes"));
+    format!("{digest:x}")[..12].to_owned()
+}
+
+fn valid_id(id: &str) -> bool {
+    let id = id.strip_prefix("r-").unwrap_or(id);
+    let id = id.strip_prefix("wg-").unwrap_or(id);
+    id.len() == 12
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn save(path: &Path, value: &impl Serialize) -> Result<()> {
+    let data = serde_json::to_value(value).map_err(|e| e.to_string())?;
+    save_state(path, &data).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub(crate) struct Mailbox(PathBuf);
+
+impl Mailbox {
+    pub(crate) fn at(worktree: &Path) -> Self {
+        Self(worktree.join(".wg/mail"))
+    }
+
+    pub(crate) fn lock(&self) -> Result<fs::File> {
+        let lock = state_lock(&self.0.join("mail")).map_err(|e| e.to_string())?;
+        lock.lock().map_err(|e| e.to_string())?;
+        Ok(lock)
+    }
+
+    fn file(&self, folder: &str, id: &str) -> Result<PathBuf> {
+        if !valid_id(id) {
+            return Err(format!("invalid mail id {id}"));
+        }
+        Ok(self.0.join(folder).join(format!("{id}.json")))
+    }
+
+    fn messages(&self, folder: &str) -> Result<Vec<Message>> {
+        let dir = self.0.join(folder);
+        let files = match fs::read_dir(&dir) {
+            Ok(files) => files,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        };
+        let mut messages = Vec::new();
+        for file in files {
+            let path = file.map_err(|e| e.to_string())?.path();
+            if path.extension().is_some_and(|suffix| suffix == "json")
+                && let Some(message) = read::<Message>(&path)?
+            {
+                if self.file(folder, &message.id)? != path {
+                    return Err(format!("mail id does not match {}", path.display()));
+                }
+                messages.push(message);
+            }
+        }
+        messages.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
+        Ok(messages)
+    }
+
+    pub(crate) fn inbox(&self) -> Result<Vec<Message>> {
+        self.messages("in")
+    }
+
+    pub(crate) fn received(&self, id: &str) -> Result<Message> {
+        let message: Message = read(&self.file("in", id)?)?
+            .ok_or_else(|| format!("mail {id} is missing from the inbox"))?;
+        if message.id != id {
+            return Err(format!("mail {id} has a different id in its body"));
+        }
+        Ok(message)
+    }
+
+    pub(crate) fn outgoing(&self) -> Result<Vec<Message>> {
+        let mut messages = self.messages("out")?;
+        messages.extend(self.messages("sent")?);
+        Ok(messages)
+    }
+
+    pub(crate) fn sent_or_queued(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .file("out", id)?
+            .try_exists()
+            .map_err(|e| e.to_string())?
+            || self
+                .file("sent", id)?
+                .try_exists()
+                .map_err(|e| e.to_string())?)
+    }
+
+    pub(crate) fn enqueue(&self, message: &Message) -> Result<bool> {
+        if self.sent_or_queued(&message.id)? {
+            return Ok(false);
+        }
+        save(&self.file("out", &message.id)?, message)?;
+        Ok(true)
+    }
+
+    pub(crate) fn receive(&self, message: &Message) -> Result<()> {
+        let path = self.file("in", &message.id)?;
+        if !path.try_exists().map_err(|e| e.to_string())?
+            && !self
+                .file("sent", &message.id)?
+                .try_exists()
+                .map_err(|e| e.to_string())?
+            && !self.handled()?.contains_key(&message.id)
+        {
+            save(&path, message)?;
+        }
+        Ok(())
+    }
+
+    fn deliver(&self, from: &str, receive: impl Fn(&Message) -> Result<bool>) -> Result<()> {
+        for message in self.messages("out")? {
+            if message.from != from {
+                return Err(format!("mail {} is in the wrong outbox", message.id));
+            }
+            if !receive(&message)? {
+                continue;
+            }
+            let sent = self.file("sent", &message.id)?;
+            fs::create_dir_all(self.0.join("sent")).map_err(|e| e.to_string())?;
+            fs::rename(self.file("out", &message.id)?, sent).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn handled(&self) -> Result<BTreeMap<String, Handled>> {
+        Ok(read(&self.0.join("handled.json"))?.unwrap_or_default())
+    }
+
+    pub(crate) fn mark(&self, id: &str, effect: Effect, state: EffectState) -> Result<()> {
+        let mut handled = self.handled()?;
+        handled.insert(id.into(), Handled { effect, state });
+        save(&self.0.join("handled.json"), &handled)
+    }
+
+    pub(crate) fn receipt(&self, message: &Message) -> Result<()> {
+        let mut receipt = Message::new(
+            format!("r-{}", message.id),
+            Kind::Read,
+            &message.dispatch,
+            message.to == COORDINATOR,
+            Value::Null,
+        );
+        receipt.in_reply_to = Some(message.id.clone());
+        self.enqueue(&receipt)?;
+        Ok(())
+    }
+
+    pub(crate) fn was_read(&self, message: &Message) -> Result<bool> {
+        self.sent_or_queued(&format!("r-{}", message.id))
+    }
+
+    pub(super) fn nudged_at(&self) -> Result<Option<i64>> {
+        read(&self.0.join("nudged_at.json"))
+    }
+
+    pub(super) fn record_nudge(&self, at: i64) -> Result<()> {
+        save(&self.0.join("nudged_at.json"), &at)
+    }
+}
+
+pub(crate) fn deliver_pending(effort: &Path, km: &Value, host: &str) -> Result<()> {
+    let coordinator = Mailbox::at(effort);
+    let _lock = coordinator.lock()?;
+    let mut workers = BTreeMap::new();
+    for (store, node, row) in super::super::rows(km) {
+        if store == host
+            && let (Some(dispatch), Some(path)) = (row["dispatch"].as_str(), row["path"].as_str())
+            && Path::new(path).is_dir()
+            && let Some(worker) = Worker::at(Path::new(path))?
+            && worker.dispatch == dispatch
+            && worker.node == node
+            && worker.host == host
+            && worker.effort == effort
+        {
+            workers.insert(dispatch, Path::new(path));
+        }
+    }
+    coordinator.deliver(COORDINATOR, |message| {
+        let Some(path) = workers
+            .get(message.to.as_str())
+            .filter(|_| message.to == message.dispatch)
+        else {
+            return Ok(false);
+        };
+        let worker = Mailbox::at(path);
+        let _worker_lock = worker.lock()?;
+        worker.receive(message)?;
+        Ok(true)
+    })?;
+    for (dispatch, path) in workers {
+        let worker = Mailbox::at(path);
+        let _worker_lock = worker.lock()?;
+        worker.deliver(dispatch, |message| {
+            if message.to != COORDINATOR || message.dispatch != dispatch {
+                return Ok(false);
+            }
+            coordinator.receive(message)?;
+            Ok(true)
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn write_job(
+    dir: &Path,
+    source: &Path,
+    id: &str,
+    dispatch: &str,
+    kind: Kind,
+) -> Result<Message> {
+    if !valid_id(id) {
+        return Err(format!("invalid job id {id}"));
+    }
+    let folder = dir.join(".wg/specs");
+    let spec = folder.join(format!("{id}.md"));
+    fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    if !spec.try_exists().map_err(|e| e.to_string())? {
+        let body = fs::read_to_string(source).map_err(|e| e.to_string())?;
+        let file = tempfile::NamedTempFile::new_in(&folder).map_err(|e| e.to_string())?;
+        fs::write(file.path(), format!("{PROTOCOL}\n\n{body}")).map_err(|e| e.to_string())?;
+        file.as_file().sync_all().map_err(|e| e.to_string())?;
+        file.persist_noclobber(&spec).map_err(|e| e.to_string())?;
+    }
+    Ok(Message::new(
+        id.into(),
+        kind,
+        dispatch,
+        true,
+        json!(Job {
+            protocol: 1,
+            job: id.into(),
+            dispatch: dispatch.into(),
+            spec
+        }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_drivers_deliver_each_message_once_even_after_a_copy_was_interrupted() {
+        let root = tempfile::tempdir().unwrap();
+        let effort = root.path().join("core");
+        let path = root.path().join("worker");
+        let dispatch = "wg-0123456789ab";
+        Worker {
+            version: 1,
+            host: "herdr".into(),
+            node: "task".into(),
+            effort: effort.clone(),
+            dispatch: dispatch.into(),
+            job: Some(dispatch.into()),
+        }
+        .save(&path)
+        .unwrap();
+        let km = json!({"run":{"hosted":{"herdr":{"nodes":{"task":{"path": path,"dispatch": dispatch}}}}}});
+        let worker = Mailbox::at(&path);
+        let coordinator = Mailbox::at(&effort);
+        for i in 1..=8 {
+            let question = Message::new(
+                format!("{i:012x}"),
+                Kind::Question,
+                dispatch,
+                false,
+                json!(i),
+            );
+            worker.enqueue(&question).unwrap();
+            if i == 1 {
+                coordinator.receive(&question).unwrap();
+            }
+        }
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| deliver_pending(&effort, &km, "herdr"));
+            let second = scope.spawn(|| deliver_pending(&effort, &km, "herdr"));
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+        });
+        assert_eq!(coordinator.inbox().unwrap().len(), 8);
+        assert_eq!(worker.messages("sent").unwrap().len(), 8);
+        assert!(worker.messages("out").unwrap().is_empty());
+    }
+}

@@ -1,0 +1,328 @@
+use super::{
+    mailbox::{self, FIRST_PROMPT, Kind, Mailbox, Worker, canonical},
+    nudge,
+};
+use crate::{
+    host::{self, Context, FollowUp, Host, StartKind, StartRequest},
+    jobs::lifecycle::field,
+};
+use chrono::Utc;
+use serde_json::{Value, json};
+use std::path::Path;
+
+type Result<T> = std::result::Result<T, String>;
+
+pub(in crate::host) fn start(
+    host: &(impl Host + ?Sized),
+    ctx: &Context<'_>,
+    key: &str,
+    request: &StartRequest<'_>,
+) -> Result<u8> {
+    let command = match request.kind {
+        StartKind::Dispatch => "dispatch",
+        StartKind::Claim => "claim",
+    };
+    let row = request.row;
+    let dir = canonical(Path::new(field(row, "path")?))?;
+    let effort = canonical(ctx.dir)?;
+    let agent = field(row, "agent")?;
+    let saved = row["mail_start"].as_str();
+    let dispatch = saved.map_or_else(|| host.agent_name("worker", key), str::to_owned);
+    let mut step = row["step"].as_str().unwrap_or_default();
+
+    if saved.is_none() || !matches!(step, "trust" | "setup" | "agent") {
+        if saved.is_none() && row["fresh_worker"] == true && row["binding"]["pane"].is_string() {
+            host.stop_worker(&row["binding"])
+                .into_result()
+                .map_err(|e| e.to_string())?;
+        }
+        ctx.change(key, command, |row| {
+            row["mail_start"] = json!(dispatch);
+            row["dispatch"] = json!(dispatch);
+            row["mail_job"] = json!(dispatch);
+            row["step"] = json!("stage");
+            Ok(())
+        })?;
+        let worker = Worker {
+            version: 1,
+            host: host.name().into(),
+            effort: effort.clone(),
+            node: key.into(),
+            dispatch: dispatch.clone(),
+            job: None,
+        };
+        crate::workflow::settings::safe_target(&dir, ".wg/").map_err(|e| e.to_string())?;
+        stage(&dir, &worker, request.spec)?;
+        let binding = host.mail_binding(row, &dispatch)?;
+        ctx.change(key, command, |row| {
+            row["binding"] = binding;
+            row["step"] = json!("trust");
+            Ok(())
+        })?;
+        step = "trust";
+    }
+    if step == "trust" {
+        host.trust_worker(agent, &dir)?;
+        set_step(ctx, key, command, "setup")?;
+        step = "setup";
+    }
+    if step == "setup" {
+        if matches!(request.kind, StartKind::Dispatch) {
+            host.setup_worker(&dir, &dispatch)?;
+        }
+        Mailbox::at(&dir).record_nudge(Utc::now().timestamp())?;
+        set_step(ctx, key, command, "agent")?;
+    }
+
+    let km = ctx.km()?;
+    let row = &km["run"]["nodes"][key];
+    let binding = start_agent(host, row["binding"].clone(), row, &dir, request.title)?;
+    settle_start(ctx, key, command, &dispatch, Some(binding))?;
+    Ok(0)
+}
+
+fn set_step(ctx: &Context<'_>, key: &str, command: &str, step: &str) -> Result<()> {
+    ctx.change(key, command, |row| {
+        row["step"] = step.into();
+        Ok(())
+    })
+}
+
+pub(in crate::host) fn stage(dir: &Path, worker: &Worker, spec: &Path) -> Result<()> {
+    let mailbox = Mailbox::at(dir);
+    let _lock = mailbox.lock()?;
+    if !Worker::at(dir)?.is_some_and(|w| w.dispatch == worker.dispatch) {
+        worker.save(dir)?;
+    }
+    let job = mailbox::write_job(dir, spec, &worker.dispatch, &worker.dispatch, Kind::Job)?;
+    mailbox.receive(&job)
+}
+
+pub(in crate::host) fn start_agent(
+    host: &(impl Host + ?Sized),
+    mut binding: Value,
+    row: &Value,
+    dir: &Path,
+    title: &str,
+) -> Result<Value> {
+    let agent = field(row, "agent")?;
+    let mut args = Vec::<String>::new();
+    if let Some(model) = row["model"].as_str() {
+        args.extend(["--model".into(), model.into()]);
+    }
+    if let Some(effort) = row["effort"].as_str() {
+        if agent == "codex" {
+            args.extend(["-c".into(), format!("model_reasoning_effort={effort}")]);
+        } else {
+            args.extend(["--effort".into(), effort.into()]);
+        }
+    }
+    binding["path"] = json!(dir);
+    binding["agent"] = json!(agent);
+    binding["title"] = json!(title);
+    binding["args"] = json!(args);
+    binding["prompt"] = json!(FIRST_PROMPT);
+    let result = host
+        .start_agent(&binding)
+        .into_result()
+        .map_err(|e| e.to_string())?;
+    if !result.is_object() {
+        return Err(format!("{} gave no worker binding", host.name()));
+    }
+    Ok(result)
+}
+
+fn settle_start(
+    ctx: &Context<'_>,
+    key: &str,
+    command: &str,
+    dispatch: &str,
+    binding: Option<Value>,
+) -> Result<()> {
+    ctx.change(key, command, |row| {
+        if row["dispatch"] != dispatch {
+            return Err("dispatch changed".into());
+        }
+        if let Some(binding) = binding {
+            row["binding"] = binding;
+        }
+        row["state"] = json!("running");
+        row["step"] = json!("receipt");
+        row["started_at"] = json!(Utc::now().to_rfc3339());
+        row.as_object_mut().unwrap().remove("fresh_worker");
+        Ok(())
+    })?;
+    finish_receipt(ctx, key, command)
+}
+
+pub(crate) fn finish_receipt(ctx: &Context<'_>, key: &str, command: &str) -> Result<()> {
+    let km = ctx.km()?;
+    let row = &km["run"]["nodes"][key];
+    let dispatch = field(row, "dispatch")?;
+    let id = field(&km["nodes"][key], "id")?;
+    let path = field(row, "path")?;
+    let job = field(row, "job")?;
+    let marker_id = row["mail_claim"]
+        .as_str()
+        .unwrap_or(field(row, "mail_job")?);
+    ctx.mail_comment(
+        id,
+        &format!("Claimed: dispatch {dispatch}, worktree {path}, job {job}"),
+        marker_id,
+    )?;
+    set_step(ctx, key, command, "receipt-done")?;
+    ctx.refresh_card(key);
+    println!("started {key} dispatch={dispatch} job={job}");
+    Ok(())
+}
+
+pub(in crate::host) fn follow_up(
+    host: &(impl Host + ?Sized),
+    ctx: &Context<'_>,
+    key: &str,
+    request: &FollowUp<'_>,
+) -> Result<u8> {
+    queue_follow_up(host, ctx, key, request.dispatch, request.spec)?;
+    settle_start(ctx, key, "claim", request.dispatch, None)?;
+    Ok(0)
+}
+
+fn queue_follow_up(
+    host: &(impl Host + ?Sized),
+    ctx: &Context<'_>,
+    key: &str,
+    dispatch: &str,
+    spec: &Path,
+) -> Result<String> {
+    let effort = canonical(ctx.dir)?;
+    let km = ctx.km()?;
+    let row = &km["run"]["nodes"][key];
+    let dir = canonical(Path::new(field(row, "path")?))?;
+    let id = if let Some(id) = row["mail_pending"].as_str() {
+        id.to_owned()
+    } else {
+        let id = mailbox::random_id();
+        // Reserve the ID before the outbox write. A retry uses it even when the
+        // sender already moved the file to sent/ before the row was updated.
+        ctx.change(key, "claim", |row| {
+            row["mail_pending"] = json!(id);
+            Ok(())
+        })?;
+        id
+    };
+    let coordinator = Mailbox::at(&effort);
+    {
+        let _lock = coordinator.lock()?;
+        let worker = Worker::at(&dir)?.ok_or("the worktree has no worker file")?;
+        if worker.dispatch != dispatch
+            || worker.host != host.name()
+            || worker.node != key
+            || worker.effort != effort
+        {
+            return Err("the worker file does not match the run row".into());
+        }
+        let message = mailbox::write_job(&dir, spec, &id, dispatch, Kind::FollowUp)?;
+        coordinator.enqueue(&message)?;
+    }
+    ctx.change(key, "claim", |row| {
+        row["mail_job"] = json!(id);
+        Ok(())
+    })?;
+    Ok(id)
+}
+
+pub(crate) fn send_follow_up(dir: &Path, key: &str, subject: &str, body: &Path) -> Result<()> {
+    let install = crate::linear::Installation::load()?;
+    let plan = install.config.load_plan(dir).map_err(|e| e.to_string())?;
+    let ctx = Context {
+        dir,
+        install: &install,
+        plan: &plan,
+    };
+    ctx.node(key)?;
+    let km = ctx.km()?;
+    let row = &km["run"]["nodes"][key];
+    let host = host::for_caller();
+    if row["host"] != host.name() {
+        return Err(format!("{key}: no worker of this host"));
+    }
+    let dispatch = field(row, "dispatch")?;
+    let pending = row["step"] == "mail-send" && row["state"] == "starting";
+    if !pending
+        && matches!(
+            row["state"].as_str(),
+            Some("creating" | "starting" | "running")
+        )
+    {
+        return Err(format!(
+            "{key}: settle the current job before sending a follow-up"
+        ));
+    }
+    let body = std::fs::read_to_string(body).map_err(|e| e.to_string())?;
+    if body.trim().is_empty() || subject.trim().is_empty() {
+        return Err("follow-up subject and body are required".into());
+    }
+    let mut spec = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    use std::io::Write;
+    writeln!(spec, "# {subject}\n\n{body}").map_err(|e| e.to_string())?;
+    if !pending {
+        ctx.change(key, "claim", |r| {
+            r["step"] = json!("mail-send");
+            r["state"] = json!("starting");
+            r.as_object_mut().unwrap().remove("mail_pending");
+            Ok(())
+        })?;
+    }
+    let id = queue_follow_up(host, &ctx, key, dispatch, spec.path())?;
+    ctx.change(key, "claim", |row| {
+        row["state"] = json!("running");
+        row.as_object_mut().unwrap().remove("step");
+        Ok(())
+    })?;
+    println!("Queued follow-up {id}");
+    Ok(())
+}
+
+pub(crate) fn watch_mail(host: &dyn Host, effort: &Path, km: &Value) -> Result<()> {
+    let effort = canonical(effort)?;
+    mailbox::deliver_pending(&effort, km, host.name())?;
+    let now = Utc::now().timestamp();
+    for (store, _, row) in host::rows(km) {
+        if store == host.name()
+            && let (Some(path), Some(dispatch)) = (row["path"].as_str(), row["dispatch"].as_str())
+            && row["binding"].is_object()
+        {
+            nudge::nudge(
+                host,
+                &effort,
+                Some((Path::new(path), dispatch)),
+                &row["binding"],
+                now,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn wake_coordinator_for_mail(worker: &Worker) {
+    let effort = &worker.effort;
+    if !effort.join(".wg/keymap.json").is_file() {
+        return;
+    }
+    let result = (|| -> Result<()> {
+        let km = crate::state::load_keymap(effort).map_err(|e| e.to_string())?;
+        mailbox::deliver_pending(effort, &km, &worker.host)?;
+        let host = host::for_row(&json!({"host":worker.host})).ok_or("unknown worker host")?;
+        if let Some(binding) = host
+            .mail_coordinator(effort)
+            .into_result()
+            .map_err(|e| e.to_string())?
+        {
+            nudge::nudge(host, effort, None, &binding, Utc::now().timestamp())?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        eprintln!("warn mail: {error}");
+    }
+}

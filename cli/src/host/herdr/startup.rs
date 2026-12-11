@@ -2,7 +2,7 @@ use super::*;
 use crate::host::fill::trust;
 use std::time::Instant;
 
-mod setup;
+pub(super) mod setup;
 
 /// The saved binding is filled with the tab and pane after herdr confirms them.
 /// The request adds a worktree path, agent kind, arguments, and optional first prompt.
@@ -333,11 +333,17 @@ fn retry_trust(
     }
 }
 
-pub(super) fn stop(binding: Binding) -> Result<()> {
+pub(super) fn stop(mut binding: Binding) -> Result<()> {
     let target = binding.target();
     let Some(mut agent) = target.agent(&binding.name)? else {
         return Ok(());
     };
+    if binding.pane.is_none()
+        && let Some(workspace) = &binding.workspace
+        && let Some((_, pane)) = find_tab(&target, workspace, &binding.name)?
+    {
+        binding.pane = Some(pane);
+    }
     for _ in 0..4 {
         if !binding.matches(&agent) {
             return Err(Error::Refused(

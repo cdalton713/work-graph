@@ -1,6 +1,8 @@
 # Coordinator loop
 
-The coordinator is this session. It reads `wg next`, runs the Orca commands that `wg` prints, and talks to the human. `wg` holds the claims, the checkpoints, and the checks. Load `orchestration` (and through it `orca-cli`) before you start a worker.
+The coordinator reads `wg next`, runs the Orca commands that `wg` prints, and talks to the human. `wg` holds the claims, the checkpoints, and the checks. Load `orchestration` (and through it `orca-cli`) before you start a worker.
+
+**herdr.** Follow [host-herdr.md](host-herdr.md).
 
 ## Loop
 

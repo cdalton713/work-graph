@@ -13,7 +13,9 @@ The installed `wg` command holds the rules that must not slip: it checks the gra
 
 **First in each run, ask the human for both levels** ("Autonomy level and review effort"). **`wg next <plan-dir>` is the first command of each session and of each turn.** It prints one status line, then what to do (`do`), what you wait for (`wait`), and what you must know (`note`). It changes no status, no claim, and no run field (setup.md "Queries"). `wg explain <verb>` prints what to do for one verb of these lines.
 
-Load `stax` and `orchestration` when a step names their commands. Read `<cmd> --help` for flags; the references hold only what help does not say.
+Load `stax` and `orchestration` when a step names their commands. Check flags with `<cmd> --help`.
+
+**herdr.** Follow [host-herdr.md](references/host-herdr.md).
 
 **Config and local rules.** `~/.config/work-graph/config.json` (or `WG_CONFIG`) names the Linear workspaces, the human, the page, the branch prefix, the release branch, and the test runner (the repository README "Config"). **The human** is the person that config names: the one who answers, merges, and deploys. `Needs <human>` is the status `Needs <their name>`. `wg config` prints the config and the path of the local rules file (config `rules`, default `~/.config/work-graph/rules.md`). Read that file when it exists, before step 0: it holds the rules of the human's own workspaces and repositories, and it wins over a default here where they differ.
 

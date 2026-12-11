@@ -4,6 +4,8 @@ Agents review, undraft, restack, and push feature branches. The human merges PRs
 
 A review covers a **patch** (terms.md). `wg done` clears `review` and `merge_review` when the patch changes, and keeps them through a restack with no conflict.
 
+In herdr, use the reviewer start command in [host-herdr.md](host-herdr.md).
+
 <!-- explain: review -->
 ## Wave review
 

@@ -30,6 +30,8 @@ enum Verb {
         force: Option<String>,
         #[arg(long)]
         keep_worktree: bool,
+        #[arg(long)]
+        mail: Option<String>,
     },
     Approve {
         dir: PathBuf,
@@ -146,19 +148,49 @@ fn execute(verb: Verb) -> Result<u8, String> {
             note,
             force,
             keep_worktree,
-        } => super::transition::move_node(
-            super::transition::Workflow {
+            mail,
+        } => {
+            let ctx = super::transition::Workflow {
                 dir,
                 installation: &installation,
                 plan: &plan,
                 command: "move",
-            },
-            &key,
-            &status,
-            note.as_deref(),
-            force.as_deref(),
-            keep_worktree,
-        ),
+            };
+            if let Some(id) = mail {
+                let _lock = crate::jobs::launch::lock_dir(dir)?;
+                let km = crate::state::load_keymap(dir).map_err(|e| e.to_string())?;
+                crate::host::check_caller(&km)?;
+                let effect = crate::local::mail::begin(
+                    dir,
+                    &km,
+                    &key,
+                    &id,
+                    crate::host::mailbox::Effect::Move,
+                )?;
+                if !effect.done {
+                    super::transition::move_with_mail(
+                        ctx,
+                        &key,
+                        &status,
+                        note.as_deref(),
+                        force.as_deref(),
+                        keep_worktree,
+                        Some(&id),
+                    )?;
+                    effect.finish()?;
+                }
+                Ok(())
+            } else {
+                super::transition::move_node(
+                    ctx,
+                    &key,
+                    &status,
+                    note.as_deref(),
+                    force.as_deref(),
+                    keep_worktree,
+                )
+            }
+        }
         Verb::Approve {
             ref dir,
             keys,

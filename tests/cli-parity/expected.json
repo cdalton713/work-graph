@@ -45,6 +45,7 @@
     "--agent",
     "--effort",
     "--help",
+    "--mail",
     "--model",
     "--send",
     "--takeover",
@@ -83,6 +84,7 @@
     "--dispatch",
     "--failed",
     "--help",
+    "--mail",
     "--worktree",
     "-h"
   ],
@@ -140,6 +142,7 @@
     "--force",
     "--help",
     "--keep-worktree",
+    "--mail",
     "--note",
     "-h"
   ],

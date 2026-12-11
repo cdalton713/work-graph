@@ -74,7 +74,7 @@ impl Session {
             .any(|line| line.split_whitespace().next() == Some("WG-PLAN-REVIEW"))
         {
             "reviewer"
-        } else if first.starts_with(WORKER) {
+        } else if first.starts_with(WORKER) || first.contains("work-graph worker protocol") {
             "worker"
         } else if key.is_none()
             && self.coordinating

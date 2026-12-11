@@ -133,7 +133,12 @@ def main():
              if line and not line.startswith("#")]
     commands = [case.removeprefix("service | ") for case in cases]
     native = command != REFERENCE and not python_candidate
-    native_mail_help = {"claim --help", "done --help", "move --help"}
+    native_help_flags = {
+        "claim --help": {"--mail"}, "done --help": {"--mail"}, "move --help": {"--mail"},
+        "agents --help": {"--host", "--session"},
+        "health --help": {"--host", "--session"},
+        "wake --help": {"--clear", "--host", "--session"},
+    }
     for group in ("", "run", "owns"):
         help_result = run_case(command, group.split() + ["--help"])
         choices = re.search(r"\{([\w,-]+)\}", help_result["stdout"])
@@ -172,8 +177,8 @@ def main():
         observed[case] = result
     snapshot = HERE / "expected.json"
     if record:
-        for key in native_mail_help:
-            observed[key] = sorted(set(observed[key]) | {"--mail"})
+        for key, flags in native_help_flags.items():
+            observed[key] = sorted(set(observed[key]) | flags)
     actual = json.dumps(observed, indent=2) + "\n"
     if record:
         snapshot.write_text(actual)
@@ -181,8 +186,8 @@ def main():
         expected = snapshot.read_text()
         if not native:
             reference = json.loads(expected)
-            for key in native_mail_help:
-                reference[key].remove("--mail")
+            for key, flags in native_help_flags.items():
+                reference[key] = [flag for flag in reference[key] if flag not in flags]
             expected = json.dumps(reference, indent=2) + "\n"
         if actual != expected:
             sys.exit("".join(difflib.unified_diff(expected.splitlines(True), actual.splitlines(True),

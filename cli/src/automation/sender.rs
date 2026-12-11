@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn link(effort: &Effort) -> Result<(Link, String, String)> {
+pub(crate) fn link(effort: &Effort) -> Result<(Link, String, String)> {
     let scope = effort.scope()?;
     let settings = PageSettings(effort.install).resolve(scope)?;
     let c = &effort.km["collab"];
@@ -240,7 +240,7 @@ pub(crate) fn deliver(effort: &Effort, reply: &Value) -> Value {
         return unknown();
     }
 }
-pub(super) fn roots(settings: &Value, override_roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
+pub(crate) fn roots(settings: &Value, override_roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
     if !override_roots.is_empty() {
         return Ok(override_roots.to_vec());
     }

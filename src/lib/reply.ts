@@ -1,5 +1,5 @@
 import { CARD_PREFIX } from "./graph";
-import { AGENT_REPLY_NOT_CONFIRMED, AGENT_REPLY_NOT_TAKEN, agentsFresh, type AgentReplyResult, type AgentRow, type Agents, type Ask } from "./link";
+import { AGENT_REPLY_NOT_CONFIRMED, AGENT_REPLY_NOT_TAKEN, HERDR_AGENT_ID, agentAcceptsReply, agentsFresh, type AgentReplyResult, type AgentRow, type Agents, type Ask } from "./link";
 import type { YourMove } from "./overview";
 import type { Comment } from "./types";
 
@@ -41,8 +41,9 @@ export interface AgentReplyReceipt {
   result?: AgentReplyResult;
 }
 
-export function canReplyToAgent(row: Pick<AgentRow, "id" | "state">, report: Agents | undefined, now: number, owner: boolean): boolean {
-  return owner && row.state === "done" && /^(?:orca_session_id:)?[A-Za-z0-9_-]{1,180}$/.test(row.id)
+export function canReplyToAgent(row: Pick<AgentRow, "id" | "state" | "agent_host" | "ready">, report: Agents | undefined, now: number, owner: boolean): boolean {
+  const id = row.agent_host === "herdr" ? HERDR_AGENT_ID : /^(?:orca_session_id:)?[A-Za-z0-9_-]{1,180}$/;
+  return owner && agentAcceptsReply(row) && id.test(row.id)
     && agentsFresh(report, now) && report.replies === true;
 }
 
@@ -58,8 +59,9 @@ export function agentReplyPending(receipt: AgentReplyReceipt, now: number): bool
 
 export function agentReplyLine(receipt: AgentReplyReceipt, now: number): { text: string; signal: "idle" | "done" | "stop" } {
   const { result } = receipt;
+  const host = HERDR_AGENT_ID.test(receipt.agent) ? "herdr" : "Orca";
   if (!result) return agentReplyPending(receipt, now) ? { text: "sent", signal: "idle" }
-    : { text: "no result: check Orca before you reply again", signal: "stop" };
+    : { text: `no result: check ${host} before you reply again`, signal: "stop" };
   if (result.status === "delivered") return { text: "delivered", signal: "done" };
   if (result.status === "unconfirmed") return { text: `not confirmed · ${result.reason}`, signal: "stop" };
   // The server knows whether the watcher took the reply before its two-minute deadline.

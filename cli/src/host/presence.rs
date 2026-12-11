@@ -47,19 +47,31 @@ fn ensure_host<'a>(hosts: &'a mut Value, name: &str) -> machine::Result<&'a mut 
 pub(super) fn record_caller() {
     static WRITTEN: OnceLock<()> = OnceLock::new();
     WRITTEN.get_or_init(|| {
-        if let Err(error) = edit_marker(|hosts| {
-            let entry = &mut ensure_host(hosts, HERDR)?["sessions"][herdr::session()];
-            let now = Utc::now();
-            if DateTime::parse_from_rfc3339(machine::text(&entry["seen"])).map_or(true, |seen| {
-                now - seen.with_timezone(&Utc) > chrono::Duration::minutes(10)
-            }) {
-                *entry = json!({"seen": now.to_rfc3339()});
-            }
-            Ok(())
-        }) {
+        if let Err(error) = record_session(&herdr::session(), None) {
             warn_marker(format!("could not record the herdr session: {error}"));
         }
     });
+}
+
+pub(super) fn record_session(session: &str, plan: Option<&Path>) -> machine::Result<()> {
+    edit_marker(|hosts| {
+        let host = ensure_host(hosts, HERDR)?;
+        let entry = &mut host["sessions"][session];
+        let now = Utc::now();
+        if DateTime::parse_from_rfc3339(machine::text(&entry["seen"])).map_or(true, |seen| {
+            now - seen.with_timezone(&Utc) > chrono::Duration::minutes(10)
+        }) {
+            *entry = json!({"seen": now.to_rfc3339()});
+        }
+        if let Some(plan) = plan {
+            let plan = json!(plan.canonicalize()?);
+            let plans = host["plans"].as_array_mut().expect("validated plans array");
+            if !plans.contains(&plan) {
+                plans.push(plan);
+            }
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn record_keymap(dir: &Path, km: &Value) {

@@ -44,7 +44,9 @@ pub(super) fn nudge(
                     && !mailbox.was_read(&message)?
             }
             Target::Coordinator => match message.kind {
-                Kind::Question | Kind::Escalation => !mailbox.was_read(&message)?,
+                Kind::Question | Kind::Escalation | Kind::PageReply => {
+                    !mailbox.was_read(&message)?
+                }
                 Kind::WorkerDone => !handled.contains_key(&message.id),
                 _ => false,
             },

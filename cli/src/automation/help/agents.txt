@@ -1,8 +1,10 @@
-usage: wg agents [-h] [--root ROOT] [--once | --install | --uninstall | --wait] [--approve FINGERPRINT]
+usage: wg agents [-h] [--root ROOT] [--host HOST] [--session SESSION] [--once | --install | --uninstall | --wait] [--approve FINGERPRINT]
 
 options:
   -h, --help            show this help message and exit
   --root ROOT
+  --host HOST           use Orca or herdr (default: the calling host)
+  --session SESSION     include this herdr session
   --once
   --install
   --uninstall

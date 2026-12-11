@@ -8,7 +8,7 @@ import { type OverviewData, type OverviewFilter, type OverviewRow, type YourMove
 import { holdEnded } from "../lib/hold";
 import { ageText, compareMoves, type Signal } from "../lib/graph";
 import { PROJECT_STATES, type ProjectStateName, type Stall, overviewTitle } from "../lib/attention";
-import { type AgentReplyResult, type Agents, type Ask, type Presence, type ProjectRef, agentName, agentNeeds, agentState, agentsFresh, agentsShown, presenceText, projectKey } from "../lib/link";
+import { type AgentReplyResult, type Agents, type Ask, type Presence, type ProjectRef, agentHostName, agentName, agentNeeds, agentState, agentsFresh, agentsShown, presenceText, projectKey } from "../lib/link";
 import { site } from "../lib/site";
 import { useNarrow } from "../lib/screen";
 import { useLink } from "../useLink";
@@ -492,9 +492,9 @@ export function Overview({ createAction, list: given, loading, missing, now, onO
                 {!fresh ? <span className="is-warning"> · Stale report</span>
                   : waitingAgents > 0 && <span className="sig-fg-stop"> · {waitingAgents} waiting</span>}
               </summary>
-              <ul className={`ov-agents${fresh ? "" : " is-stale"}`} aria-label={`Agents of ${p.name} in Orca`}>
+              <ul className={`ov-agents${fresh ? "" : " is-stale"}`} aria-label={`Agents of ${p.name} in ${agentHostName(shown[0])}`}>
                 {!fresh && <li className="ov-agents-note is-warning">agent view stopped · last report {ageText(now - Date.parse(reported!.at))} · wg agents does not run</li>}
-                {owner && reported?.replies !== true && <li className="ov-agents-note">To turn on replies, set <code>agent_replies</code> to <code>true</code> and run <code>wg agents</code> in your Orca terminal.</li>}
+                {owner && reported?.replies !== true && <li className="ov-agents-note">To turn on replies, set <code>agent_replies</code> to <code>true</code> and run <code>wg agents</code> in your {agentHostName(shown[0])} terminal.</li>}
                 {shown.map((a) => {
                   const state = agentState(a);
                   const receipt = owner ? receipts.find((r) => projectKey(r.project) === key && r.agent === a.id) : undefined;
@@ -511,7 +511,7 @@ export function Overview({ createAction, list: given, loading, missing, now, onO
                         </summary>
                         {a.title && <p className="ov-agent-full">{a.title}</p>}
                         <p className="ov-agent-full">{a.said || "no message yet"}{messageCut(a.said) && <span className="ov-agents-note"> (message cut at 500 characters)</span>}</p>
-                        {agentNeeds(a) && <p className="ov-agent-full">answer this agent in Orca</p>}
+                        {agentNeeds(a) && <p className="ov-agent-full">answer this agent in {agentHostName(a)}</p>}
                         {canReplyToAgent(a, reported, now, owner) && (!receipt || !agentReplyPending(receipt, now)) &&
                           <div className="ov-agent-full">
                             <Reply label="Reply to the agent" placeholder="Write a reply" send={async (body) => {
@@ -607,7 +607,7 @@ export function Overview({ createAction, list: given, loading, missing, now, onO
                       {m.agentWait && <>
                         {m.agentWait.said && <span className="inbox-agent-message">{m.agentWait.said}</span>}
                         {messageCut(m.agentWait.said) && <span className="inbox-effect">Message cut at 500 characters.</span>}
-                        {!target && <span className="inbox-effect">answer this agent in Orca</span>}
+                        {!target && <span className="inbox-effect">answer this agent in {agentHostName(m.agentWait)}</span>}
                       </>}
                       {effect && <span className="inbox-effect">{effect}</span>}
                       {receipt

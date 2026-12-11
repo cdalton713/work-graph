@@ -1,9 +1,11 @@
 """Exercise scheduled commands through the native CLI and local TLS fixture."""
 import base64
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -25,7 +27,7 @@ from services import Handler, fixture_service
 BIN = Path(sys.argv[1]).resolve()
 
 
-def scenario(root):
+def scenario(root, herdr=False):
     plan = root / "example-core"
     shutil.copytree(HERE / "fixture", plan)
     (wgd(plan) / "journal.jsonl").unlink()
@@ -146,10 +148,18 @@ def scenario(root):
         env = dict(settings, HOME=str(root), PATH=str(bin_dir), WG_CONFIG=str(cfg),
                    ORCA_CLI_COMMAND=str(bin_dir / "orca"), WG_LINK="off", WG_DEFAULT_LINK_TOKEN="diagnostic-token")
 
-        def run(*args, code=0):
+        def run(*args, code=0, contains=None):
             proc = subprocess.run([BIN, *args], env=env, cwd=root, text=True, capture_output=True, timeout=30)
             assert proc.returncode == code, (args, proc.stdout, proc.stderr)
+            if contains:
+                assert contains in proc.stdout + proc.stderr, (args, proc.stdout, proc.stderr)
             return proc.stdout
+
+        if herdr:
+            config.update(health_agent="codex")
+            cfg.write_text(json.dumps(config))
+            check_herdr_duties(root, plan, cfg, env, run)
+            return
 
         assert "start: no check yet" in run("health", plan, "--due")
         assert "last check was" in run("health", plan, "--due", code=1)
@@ -246,5 +256,137 @@ def scenario(root):
 
 
 
+def check_herdr_duties(root, plan, cfg, env, run):
+    health = root / "example-health"
+    health.mkdir()
+    (root / "missing").mkdir()
+    fake = root / "herdr"
+    fake.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(HERE / 'herdr-duty-fake.py')!r}, run_name='__main__')\n")
+    fake.chmod(0o755)
+    env.update(HERDR_ENV="1", HERDR_SESSION="duty", HERDR_CLI_COMMAND=str(fake), FIXTURE_HEALTH_WORKTREE=str(health))
+
+    keymap = wgd(plan) / "keymap.json"
+    km = json.loads(keymap.read_text())
+    for key in ("merge", "ship"):
+        km["nodes"][key] = {"id": key, "identifier": key}
+    keymap.write_text(json.dumps(km))
+
+    inbox = wgd(plan) / "mail/in"
+    inbox.mkdir(parents=True)
+    (inbox / "0123456789ab.json").write_text(json.dumps({
+        "id": "0123456789ab", "type": "page_reply", "to": "coordinator",
+        "from": "coordinator", "dispatch": "coordinator", "in_reply_to": None,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "body": {"text": "Check the evidence.\r\n\nThen continue."},
+    }))
+    out = run("next", plan, "--no-publish")
+    assert "warn sender: herdr sender has no heartbeat" in out, out
+    assert "do answer @effort -: Check the evidence. Then continue." in out.splitlines(), out
+    assert "Then continue." not in run("next", plan, "--no-publish")
+    assert "replied to this coordinator" in run("explain", "answer")
+
+    config = json.loads(cfg.read_text())
+    cfg.write_text(json.dumps(config | {"tick_roots": [str(root / "elsewhere")]}))
+    before = keymap.read_bytes()
+    for command in ("autostart", "health"):
+        run(command, plan, "--install", code=2, contains="requires an effort under tick_roots")
+        assert keymap.read_bytes() == before
+    assert not list((root / "Library/LaunchAgents").glob("*.plist"))
+    cfg.write_text(json.dumps(config))
+
+    for command in ("autostart", "health"):
+        installed = run(command, plan, "--install")
+        assert f"{command} on: herdr sender" in installed and "requires a running sender" in installed
+        assert "/bin/launchctl bootstrap" in installed
+        assert run(command, plan) == f"{command} on: herdr sender\n"
+        assert run(command, plan, "--uninstall") == f"{command} off\n"
+        assert run(command, plan) == f"{command} off\n"
+    job, = (root / "Library/LaunchAgents").glob("*.plist")
+    args = plistlib.loads(job.read_bytes())
+    assert args["KeepAlive"] is True and args["ProgramArguments"][1:] == ["agents", "--host", "herdr", "--wait"]
+    run("health", plan, "--install")
+    state_dir = root / ".local/state/work-graph"
+    state_path = state_dir / "agents-herdr.json"
+    alias = root / "alias"
+    alias.symlink_to(plan, target_is_directory=True)
+    marker_path = state_dir / "hosts.json"
+    marker = json.loads(marker_path.read_text())
+    marker["hosts"]["herdr"]["plans"].append(str(alias))
+    marker_path.write_text(json.dumps(marker))
+
+    reviewer = wgd(plan) / "reviewers/wg-1234567890ab"
+    reviewer_binding = wgd(reviewer) / "agent-binding.json"
+    reviewer_binding.write_text("{")
+    inventory = root / "herdr-inventory.json"
+    coordinator = {"name": "wgc-1234567890", "cwd": str(plan), "pane_id": "w1:p1",
+                   "agent": "codex", "agent_status": "idle", "interactive_ready": True}
+    agents = [coordinator,
+              dict(coordinator, name="manual", pane_id="w1:p2"),
+              dict(coordinator, name=reviewer.name, cwd=str(reviewer), pane_id="w1:p3")]
+    inventory.write_text(json.dumps(agents))
+
+    def calls():
+        return [json.loads(line) for line in (root / "herdr-duty-calls.jsonl").read_text().splitlines()]
+
+    out = run("agents", "--once", contains="start: health in herdr session duty")
+    row, = json.loads(out)
+    assert row["role"] == "coordinator" and row["id"].endswith(":wgc-1234567890"), row
+    launched = [args[:2] for args in calls()]
+    assert launched.count(["server"]) == 1 and launched.count(["agent", "start"]) == 1
+    assert launched.index(["server"]) < launched.index(["agent", "start"])
+    row = json.loads(keymap.read_text())["run"]["effort"]
+    assert row["health_started"] and row["health_worktree"] == str(health)
+    report = health / "report.json"
+    report.write_text('{"findings":[]}')
+    run("health", plan, "--report", report, contains="health onTrack: 0 fault(s)")
+    assert json.loads(keymap.read_text())["run"]["effort"]["health_at"]
+    run("health", plan, "--due", code=1, contains="the last check was")
+
+    # Age the report without aging the last sender pass. A due health
+    # report still waits for the sender's five-minute duty check.
+    km = json.loads(keymap.read_text())
+    km["run"]["effort"]["health_at"] = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+    keymap.write_text(json.dumps(km))
+    inventory.write_text(json.dumps(agents + [dict(coordinator, name="wgc-0987654321", pane_id="w1:p4")]))
+    assert json.loads(run("agents", "--once", contains=str(reviewer_binding))) == []
+    assert sum(args[:2] == ["agent", "start"] for args in calls()) == 1
+    state = json.loads(state_path.read_text())
+    state["plans"][str(plan)]["health_automation"] -= 301
+    state_path.write_text(json.dumps(state))
+    run("agents", "--once", contains="start: health in herdr session duty")
+    assert sum(args[:2] == ["agent", "start"] for args in calls()) == 2
+    assert sum(args == ["server"] for args in calls()) == 1
+    assert not (state_dir / "wake-reservations.json").exists()
+    assert not (state_dir / "wake.json").exists()
+
+    env["FIXTURE_SESSION_LIST_ERROR"] = "1"
+    run("agents", "--once", code=2, contains="herdr session list failed")
+    state = json.loads(state_path.read_text())
+    assert "herdr session list failed" in state["session_list_error"]
+    assert "warn sender: herdr session list failed" in run("next", plan, "--no-publish")
+    del env["FIXTURE_SESSION_LIST_ERROR"]
+
+    worker = root / "worker"
+    worker.mkdir()
+    worker_alias = root / "worker-alias"
+    worker_alias.symlink_to(worker, target_is_directory=True)
+    worker_name = "wg-abcdef012345"
+    km = json.loads(keymap.read_text())
+    km["run"]["hosted"]["herdr"]["nodes"] = {"a": {
+        "state": "running", "dispatch": worker_name, "path": str(worker_alias),
+        "binding": {"herdr_session": "duty", "agent_name": worker_name, "pane": "w1:p5"},
+    }}
+    keymap.write_text(json.dumps(km))
+    inventory.write_text(json.dumps([dict(coordinator, name=worker_name, cwd=str(worker), pane_id="w1:p5")]))
+    worker_row, = json.loads(run("agents", "--once"))
+    assert worker_row["id"].endswith(f":duty:{worker_name}"), worker_row
+    assert (worker_row["role"], worker_row["key"], worker_row["issue"], worker_row["ready"]) == (
+        "worker", "a", "EX-1", True,
+    ), worker_row
+    assert "warn sender: herdr session list failed" not in run("next", plan, "--no-publish")
+
+
 with tempfile.TemporaryDirectory() as tmp:
     scenario(Path(tmp).resolve())
+with tempfile.TemporaryDirectory() as tmp:
+    scenario(Path(tmp).resolve(), herdr=True)

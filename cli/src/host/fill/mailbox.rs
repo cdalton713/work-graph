@@ -410,8 +410,29 @@ impl Mailbox {
         read(&self.0.join("nudged_at.json"))
     }
 
-    pub(super) fn record_nudge(&self, at: i64) -> Result<()> {
+    pub(in crate::host) fn record_nudge(&self, at: i64) -> Result<()> {
         save(&self.0.join("nudged_at.json"), &at)
+    }
+
+    /// Keep unread replies. Their receipts can be collected after the reply has been read and aged out.
+    pub(in crate::host) fn prune_page_replies(&self, now: chrono::DateTime<Utc>) -> Result<()> {
+        let _lock = self.lock()?;
+        for message in self.inbox()? {
+            if message.kind != Kind::PageReply
+                || !chrono::DateTime::parse_from_rfc3339(&message.created_at)
+                    .is_ok_and(|at| now - at.with_timezone(&Utc) >= chrono::Duration::days(1))
+                || !self.was_read(&message)?
+            {
+                continue;
+            }
+            fs::remove_file(self.file("in", &message.id)?).map_err(|e| e.to_string())?;
+            // An outgoing receipt may still need delivery. Leave it to the regular mail pass.
+            let receipt = self.file("sent", &format!("r-{}", message.id))?;
+            if receipt.is_file() {
+                fs::remove_file(receipt).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
     }
 }
 

@@ -2,9 +2,11 @@
   "agents --help": [
     "--approve",
     "--help",
+    "--host",
     "--install",
     "--once",
     "--root",
+    "--session",
     "--uninstall",
     "--wait",
     "-h"
@@ -99,8 +101,10 @@
   "health --help": [
     "--due",
     "--help",
+    "--host",
     "--install",
     "--report",
+    "--session",
     "--uninstall",
     "-h"
   ],
@@ -254,7 +258,10 @@
     "-h"
   ],
   "wake --help": [
+    "--clear",
     "--help",
+    "--host",
+    "--session",
     "-h"
   ],
   "watch --help": [

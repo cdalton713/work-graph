@@ -28,7 +28,7 @@ impl<'a> Effort<'a> {
         crate::page::refresh_workflow(install, dir, false)?;
         Self::read_local(install, dir)
     }
-    pub(super) fn read_local(install: &'a Installation, dir: &'a Path) -> Result<Self> {
+    pub(crate) fn read_local(install: &'a Installation, dir: &'a Path) -> Result<Self> {
         Ok(Self {
             install,
             dir,

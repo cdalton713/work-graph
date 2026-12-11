@@ -20,6 +20,8 @@ use std::{
 
 const NAME: &str = "herdr";
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+mod sender;
+pub(crate) use sender::{diagnostics, run_sender, sender_health};
 pub(super) const ENTRY: HostEntry = HostEntry {
     name: NAME,
     detect: || env::var_os("HERDR_ENV").is_some_and(|flag| flag == "1"),
@@ -463,34 +465,31 @@ impl Host for Herdr {
 
     fn mail_binding(&self, row: &Value, name: &str) -> std::result::Result<Value, String> {
         let path = Path::new(row["path"].as_str().ok_or("no worktree path")?);
-        let existing = self
-            .workspace_for(path)
-            .into_result()
-            .map_err(|e| e.to_string())?;
-        let workspace = if let Some(workspace) = existing {
-            workspace.details["id"].clone()
-        } else {
-            let path = path.to_str().ok_or("invalid worktree path")?;
-            let reply = Error::outcome(Target::caller().invoke(&[
-                "workspace",
-                "create",
-                "--cwd",
-                path,
-                "--label",
-                name,
-                "--no-focus",
-            ]))
-            .into_result()
-            .map_err(|e| e.to_string())?;
-            reply["result"]["workspace"]["workspace_id"].clone()
-        };
-        if !workspace.is_string() {
-            return Err("herdr did not confirm a workspace".into());
-        }
-        Ok(json!({
-            "host": NAME, "herdr_session": session(),
-            "agent_name": name, "workspace": workspace,
-        }))
+        workspace_binding(path, name, &session())
+    }
+
+    fn install_schedule(
+        &self,
+        kind: super::ScheduleKind,
+        effort: &super::EffortRef<'_>,
+    ) -> std::result::Result<String, String> {
+        super::fill::duties::schedule(kind, effort, Some(true)).map_err(|e| e.to_string())
+    }
+
+    fn show_schedule(
+        &self,
+        kind: super::ScheduleKind,
+        effort: &super::EffortRef<'_>,
+    ) -> std::result::Result<String, String> {
+        super::fill::duties::schedule(kind, effort, None).map_err(|e| e.to_string())
+    }
+
+    fn remove_schedule(
+        &self,
+        kind: super::ScheduleKind,
+        effort: &super::EffortRef<'_>,
+    ) -> std::result::Result<String, String> {
+        super::fill::duties::schedule(kind, effort, Some(false)).map_err(|e| e.to_string())
     }
 
     fn mail_coordinator(&self, dir: &Path) -> Outcome<Option<Value>> {
@@ -701,4 +700,45 @@ impl Host for Herdr {
             Ok(machine.clone())
         })())
     }
+}
+
+pub(super) fn workspace_binding(
+    path: &Path,
+    name: &str,
+    session: &str,
+) -> std::result::Result<Value, String> {
+    let path = path.canonicalize().map_err(|e| e.to_string())?;
+    let target = Target::Session(session.to_owned());
+    let lookup = Error::outcome(workspaces(&target, &path))
+        .into_result()
+        .map_err(|e| e.to_string())?;
+    let workspace = if let Some(workspace) = lookup.into_iter().find(|workspace| {
+        !machine::text(&workspace.details["id"]).starts_with("path:")
+            && workspace
+                .local_path
+                .as_ref()
+                .and_then(|p| p.canonicalize().ok())
+                .as_ref()
+                == Some(&path)
+    }) {
+        workspace.details["id"].clone()
+    } else {
+        let path = path.to_str().ok_or("invalid worktree path")?;
+        let reply = Error::outcome(target.invoke(&[
+            "workspace",
+            "create",
+            "--cwd",
+            path,
+            "--label",
+            name,
+            "--no-focus",
+        ]))
+        .into_result()
+        .map_err(|e| e.to_string())?;
+        reply["result"]["workspace"]["workspace_id"].clone()
+    };
+    if !workspace.is_string() {
+        return Err("herdr did not confirm a workspace".into());
+    }
+    Ok(json!({"host":NAME,"herdr_session":session,"agent_name":name,"workspace":workspace}))
 }

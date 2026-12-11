@@ -92,6 +92,15 @@ impl Commands {
                     &path,
                     "Reviewer",
                 )?;
+                crate::automation::machine::save_state(
+                    &path.join(".wg/agent-binding.json"),
+                    &binding,
+                )
+                .map_err(|e| e.to_string())?;
+                if let Some(session) = binding["herdr_session"].as_str() {
+                    super::presence::record_session(session, Some(&effort))
+                        .map_err(|e| e.to_string())?;
+                }
                 println!("{binding}");
                 Ok(())
             }

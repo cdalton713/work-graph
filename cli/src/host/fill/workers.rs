@@ -105,6 +105,24 @@ pub(in crate::host) fn start_agent(
     dir: &Path,
     title: &str,
 ) -> Result<Value> {
+    configure_start(&mut binding, row, dir, title, FIRST_PROMPT)?;
+    let result = host
+        .start_agent(&binding)
+        .into_result()
+        .map_err(|e| e.to_string())?;
+    if !result.is_object() {
+        return Err(format!("{} gave no worker binding", host.name()));
+    }
+    Ok(result)
+}
+
+pub(super) fn configure_start(
+    binding: &mut Value,
+    row: &Value,
+    dir: &Path,
+    title: &str,
+    prompt: &str,
+) -> Result<()> {
     let agent = field(row, "agent")?;
     let mut args = Vec::<String>::new();
     if let Some(model) = row["model"].as_str() {
@@ -121,15 +139,8 @@ pub(in crate::host) fn start_agent(
     binding["agent"] = json!(agent);
     binding["title"] = json!(title);
     binding["args"] = json!(args);
-    binding["prompt"] = json!(FIRST_PROMPT);
-    let result = host
-        .start_agent(&binding)
-        .into_result()
-        .map_err(|e| e.to_string())?;
-    if !result.is_object() {
-        return Err(format!("{} gave no worker binding", host.name()));
-    }
-    Ok(result)
+    binding["prompt"] = json!(prompt);
+    Ok(())
 }
 
 fn settle_start(

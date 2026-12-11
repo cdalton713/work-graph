@@ -11,6 +11,10 @@ A scheduled agent checks the status and the health of one effort, and reports. I
 
 `wg health <plan-dir>` prints the state and the last check. `--uninstall` removes the automation and keeps the worktree. The human installs it; a coordinator does not install it on its own. `wg doctor` checks the automation of each effort that has one.
 
+In herdr, `wg health <plan-dir> --install` records the duty for the current session. The plan must be under
+`tick_roots`. The herdr sender checks the duty every five minutes. The worktree, report path, and check interval
+follow the same rules. The sender also runs the duty recorded by `wg autostart <plan-dir> --install`.
+
 ## When a check starts
 
 `wg health <plan-dir> --due` says `start` only when all of these are true:

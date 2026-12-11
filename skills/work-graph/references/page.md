@@ -85,6 +85,7 @@ The link gives these lines. The server keeps each message until `wg next` prints
 | Line | Do this |
 |---|---|
 | `do answer <key> <issue>: <text>` | The human answered on the page. The full text is their comment on the issue, which has the label `answered`. Act on it as their answer: for a `decision` node, `wg move <plan-dir> <key> Done --note "<answer>"`; for a worker's question, send it to the worker and `wg move` the issue out of `Needs <human>`. The line comes back at each `wg next` until a `wg move` of the issue removes the label. |
+| `do answer @effort -: <text>` (herdr) | The human replied to this coordinator from the page. Read the text as a message to this session. `wg next` puts the message on one line and records that it showed it. |
 | `do dispatch <key> <issue>: …` | The human asked for this dispatch. Run jobs.md "Dispatch". |
 | `do relay <key> <issue>: …` | `wg next` could not send the human's reply to the worker. Send it with `orca orchestration reply --id <ask>`. |
 | `note replied <key> <issue>: …` | `wg next` sent the human's reply to the worker with `orca orchestration reply`. Do nothing. |
@@ -96,6 +97,12 @@ The link gives these lines. The server keeps each message until `wg next` prints
 <!-- /explain -->
 
 The human can reply to a worker's Orca question on the page. You still answer a question that they did not answer.
+
+For herdr, run `wg agents --host herdr --install` and use the printed command to load the sender in launchd.
+One sender serves the registered herdr sessions and the efforts under `tick_roots`. Use `wg doctor` to check its
+heartbeat. With `agent_replies` enabled, a ready worker or reviewer receives a page reply in its mailbox.
+It reads the reply with `wg mail read`. A coordinator reads its reply with `wg next`.
+If the page says to answer an agent in herdr, open the agent's pane there.
 
 A `wg next --wait` that runs in the background stays connected and takes the queued page commands. To check the queue yourself (for example after a deploy of the page), stop that process first.
 

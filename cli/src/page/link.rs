@@ -209,6 +209,67 @@ impl Link {
         }
         Ok(true)
     }
+
+    /// Hosted snapshots always receive the current ownership epoch, even without a reply poll.
+    pub(crate) fn send_hosted_agents(
+        &self,
+        payload: Value,
+        deliver: impl FnOnce(&Value) -> Value,
+    ) -> Result<u64> {
+        let (mut socket, epoch, reply) = self.runtime.block_on(async {
+            timeout(Duration::from_secs(7), async {
+                let mut socket = self.handshake().await?;
+                socket
+                    .send(self.frame("agents", &payload))
+                    .await
+                    .map_err(|_| "agents send failed")?;
+                while let Some(frame) = socket.next().await {
+                    match frame.map_err(|_| "agents receive failed")? {
+                        Message::Text(text) => {
+                            let msg: Value = serde_json::from_str(&text)
+                                .map_err(|_| "invalid hosted agents receipt")?;
+                            if msg["v"] != 1
+                                || msg["type"] != "agents-receipt"
+                                || msg["project"]["id"] != self.project
+                            {
+                                return Err("invalid hosted agents receipt".into());
+                            }
+                            let epoch = msg["payload"]["ownerEpoch"]
+                                .as_u64()
+                                .ok_or("invalid hosted agents ownership epoch")?;
+                            return Ok((socket, epoch, msg["payload"]["reply"].clone()));
+                        }
+                        Message::Ping(_) => {
+                            socket.flush().await.map_err(|_| "agents pong failed")?
+                        }
+                        Message::Close { .. } => break,
+                        _ => (),
+                    }
+                }
+                Err("agents connection closed".to_string())
+            })
+            .await
+            .map_err(|_| "hosted agents exchange timed out")?
+        })?;
+        if payload["replies"] == true
+            && reply["id"]
+                .as_str()
+                .is_some_and(|id| (1..=200).contains(&id.chars().count()))
+        {
+            let outcome = deliver(&reply);
+            self.runtime.block_on(async {
+                timeout(
+                    SEND_TIMEOUT,
+                    socket.send(self.frame("agent-reply-result", &outcome)),
+                )
+                .await
+                .map_err(|_| "agents reply result timed out")?
+                .map_err(|_| "agents reply result failed")
+            })?;
+        }
+        Ok(epoch)
+    }
+
     fn connect(&mut self) -> Result<()> {
         if self.socket.is_some() {
             return Ok(());
@@ -347,5 +408,90 @@ impl Link {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod hosted_exchange {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn learns_the_epoch_even_when_replies_are_disabled() {
+        hosted_snapshot(false);
+    }
+
+    #[test]
+    fn returns_the_epoch_and_acknowledges_a_hosted_page_reply() {
+        hosted_snapshot(true);
+    }
+
+    fn hosted_snapshot(replies: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let endpoint = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let frame: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(frame["type"], "agents");
+            assert_eq!(frame["payload"]["agent_host"], "herdr");
+            assert_eq!(frame["payload"]["ownerEpoch"], 6);
+            assert_eq!(frame["payload"]["replies"], replies);
+            let reply = if replies {
+                json!({"id":"reply-id","agent":"herdr:machine:default:reviewer","body":"Continue"})
+            } else {
+                Value::Null
+            };
+            ws.send(tungstenite::Message::text(
+                json!({
+                    "v":1, "type":"agents-receipt", "project":{"id":"project"},
+                    "payload":{"ownerEpoch":7,"reply":reply}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+            if replies {
+                let result: Value =
+                    serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(result["type"], "agent-reply-result");
+                assert_eq!(
+                    result["payload"],
+                    json!({"id":"reply-id","status":"delivered","messageId":"mail-id"})
+                );
+            }
+        });
+        let settings = Settings {
+            page: Some(url.clone()),
+            human: String::new(),
+            token_directory: std::path::PathBuf::new(),
+            workspaces: vec![],
+        };
+        let link = Link::new(
+            &settings,
+            &url,
+            "work",
+            "project",
+            "sender",
+            Value::Null,
+            None,
+        )
+        .unwrap();
+        let epoch = link
+            .send_hosted_agents(
+                json!({
+                    "agents":[], "agent_host":"herdr", "ownerEpoch":6, "replies":replies
+                }),
+                |reply| {
+                    assert!(replies);
+                    assert_eq!(reply["body"], "Continue");
+                    json!({"id":reply["id"],"status":"delivered","messageId":"mail-id"})
+                },
+            )
+            .unwrap();
+        assert_eq!(epoch, 7);
+        endpoint.join().unwrap();
     }
 }

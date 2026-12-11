@@ -8,4 +8,6 @@ options:
   --install
   --uninstall
   --due          the precheck of the automation: exit 0 starts a check
+  --host HOST        with --due: use Orca or herdr
+  --session SESSION  with --due: use this herdr session
   --report FILE  publish the findings of a check

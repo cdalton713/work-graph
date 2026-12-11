@@ -212,7 +212,15 @@ pub(super) fn generate() -> String {
             "version":1, "path":"/api/link","to_coordinator":["changed","answer","reply","command","agent-reply"],
             "from_coordinator":["hello","state","asks","progress","ack","wrote","agents","agent-reply-result"],
             "commands":["next","dispatch","pause","resume","autonomy","agents"],
-            "agent_reply_statuses":["delivered","refused","unconfirmed"],"close_codes":{"restart":1012,"recycle":4001}
+            "agent_reply_statuses":["delivered","refused","unconfirmed"],"close_codes":{"restart":1012,"recycle":4001},
+            "hosted_agents":{
+                "agent_host":"herdr","receipt":"agents-receipt",
+                "states":["working","blocked","idle","done","unknown"],
+                "ready_states":["idle","done"],"ready_default":false,
+                "legacy_host":"orca","legacy_reply_state":"done",
+                "frame_fields":["agent_host","ownerEpoch","takeover","release"],
+                "receipt_fields":["ownerEpoch","reply"]
+            }
         }
     });
     ascii(&serde_json::to_string_pretty(&contract).expect("JSON value")) + "\n"

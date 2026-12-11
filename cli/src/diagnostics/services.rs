@@ -67,7 +67,7 @@ fn tick(label: &str) -> Result<(String, String)> {
     Ok(line("ok", format!("tick: {label} loaded, each 15 minutes")))
 }
 
-fn plugin() -> Result<Option<Value>> {
+pub(crate) fn plugin() -> Result<Option<Value>> {
     let reply = machine::orca(&["plugin", "list"])?;
     Ok(reply["plugins"]
         .as_array()
@@ -153,7 +153,10 @@ pub(super) fn inspect(dir: Option<&Path>, config: &crate::state::Config) -> Resu
         ),
         Err(e) => line("warn", format!("installation: {e}")),
     });
-    let installed = plugin();
+    let host = crate::host::for_caller();
+    let installed = host
+        .sender_status(crate::host::SenderProbe::Registration)
+        .into_result();
     let finding = match &installed {
         Err(e) => line(
             "warn",
@@ -174,7 +177,9 @@ pub(super) fn inspect(dir: Option<&Path>, config: &crate::state::Config) -> Resu
                 )
             } else if let Ok(root) = &resources
                 && let Some(folder) = root.join("orca-plugin").to_str()
-                && let Ok(local) = machine::orca(&["plugin", "inspect", folder])
+                && let Ok(Some(local)) = host
+                    .sender_status(crate::host::SenderProbe::Bundle(folder))
+                    .into_result()
                 && local["contentHash"].is_string()
                 && local["contentHash"] != p["source"]["contentHash"]
             {

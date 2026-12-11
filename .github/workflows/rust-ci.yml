@@ -40,6 +40,7 @@ jobs:
       - run: cargo test --locked
         env:
           WG_NATIVE_UPGRADE_TRIAL: "1"
+      - run: cargo test --locked --features testhost --test host_contract
       - run: cargo build --release --locked
       - name: Verify and archive preview
         id: archive

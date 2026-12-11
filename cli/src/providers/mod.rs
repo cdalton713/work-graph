@@ -1,4 +1,4 @@
-mod collaboration;
+pub(crate) mod collaboration;
 mod effort;
 pub(crate) use effort::Effort;
 

@@ -120,14 +120,14 @@ pub(crate) fn client(installation: &Installation, plan: &Value) -> Result<Linear
     )
 }
 
-mod cleanup;
+pub(crate) mod cleanup;
 pub use cleanup::cleanup_worktrees;
 
 mod load;
 
 mod transition;
 
-mod settings;
+pub(crate) mod settings;
 pub(crate) use settings::coordinator_settings;
 
 fn journal(dir: &std::path::Path, cmd: &str, old: &Value, new: &Value) {

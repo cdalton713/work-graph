@@ -1,4 +1,4 @@
-use super::cleanup::orca;
+use crate::host::{WorkspaceScope, for_caller};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -162,21 +162,21 @@ pub(super) fn coordinator(
     apply: bool,
     changes: &mut Vec<String>,
 ) {
+    let host = for_caller();
     let rename = || -> Result<Option<(String, String)>, String> {
-        let found = orca(&["worktree", "list", "--limit", "10000"])?;
-        if found["truncated"] == true {
+        let found = host
+            .list_workspaces(WorkspaceScope::Workflow)
+            .into_result()
+            .map_err(|err| err.to_string())?;
+        if !found.complete {
             return Err("orca worktree list is truncated".into());
         }
         let path = dir.canonicalize().map_err(|e| e.to_string())?;
-        let tree = found["worktrees"]
-            .as_array()
-            .ok_or("missing worktrees")?
-            .iter()
-            .find(|w| {
-                w["path"]
-                    .as_str()
-                    .is_some_and(|s| Path::new(s).canonicalize().is_ok_and(|d| d == path))
-            });
+        let tree = found.items.iter().find(|w| {
+            w["path"]
+                .as_str()
+                .is_some_and(|s| Path::new(s).canonicalize().is_ok_and(|d| d == path))
+        });
         let Some(tree) = tree.filter(|t| t["displayName"] != name) else {
             return Ok(None);
         };
@@ -192,14 +192,9 @@ pub(super) fn coordinator(
         if let Some((id, old)) = tree {
             changes.push(format!("name the Orca worktree '{old}' as '{name}'"));
             if apply {
-                orca(&[
-                    "worktree",
-                    "set",
-                    "--worktree",
-                    &format!("id:{id}"),
-                    "--display-name",
-                    name,
-                ])?;
+                host.name_workspace(WorkspaceScope::Workflow, &id, name)
+                    .into_result()
+                    .map_err(|err| err.to_string())?;
             }
         }
         Ok(())

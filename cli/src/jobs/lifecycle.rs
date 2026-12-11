@@ -6,12 +6,12 @@ use crate::{
 };
 use serde_json::json;
 
-pub(super) fn field<'a>(v: &'a Value, f: &str) -> Result<&'a str, String> {
+pub(crate) fn field<'a>(v: &'a Value, f: &str) -> Result<&'a str, String> {
     v[f].as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("missing {f}"))
 }
-pub(super) struct Context<'a> {
+pub struct Context<'a> {
     pub dir: &'a Path,
     pub install: &'a Installation,
     pub plan: &'a Value,

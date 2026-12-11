@@ -87,6 +87,9 @@ pub fn command() -> ExitCode {
 }
 
 fn execute(verb: Verb) -> Result<u8, String> {
+    if matches!(verb, Verb::Load { .. } | Verb::Move { .. }) {
+        let _hosts = crate::host::installed();
+    }
     let installation = Installation::load()?;
     let dir = match &verb {
         Verb::Autonomy { dir, .. }

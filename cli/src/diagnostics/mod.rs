@@ -14,7 +14,7 @@ use std::{
 
 mod agent_setup;
 mod hosted;
-mod services;
+pub(crate) mod services;
 
 pub(crate) use agent_setup::agent_setup;
 
@@ -222,7 +222,7 @@ fn schedules(dirs: &BTreeSet<PathBuf>, hourly: bool) -> Result<Lines> {
             machine::quote(&dir.to_string_lossy())
         );
         let title = format!("{name} {}: automation {id}", dir.display());
-        let shown = match machine::orca(&["automations", "show", id]) {
+        let shown = match crate::host::for_caller().show_schedule(id).into_result() {
             Ok(result) => result,
             Err(e) => {
                 lines.push(line("FAIL", format!("{title}: {e}; {fix}")));
@@ -311,6 +311,7 @@ pub(crate) fn collect_ordered(
     before_effort: Lines,
     fetch: impl FnOnce(&Value) -> Result<BTreeMap<String, MappedIssue>>,
 ) -> Lines {
+    let _hosts = crate::host::installed();
     let hosted = hosted::inspect(dir, plan, install).unwrap_or_else(|e| hosted::Hosted {
         page: vec![failure("hosted diagnostics", e)],
         ..Default::default()

@@ -96,9 +96,9 @@ pub mod arguments;
 pub(crate) mod machine;
 pub mod manage;
 pub mod precheck;
-mod production;
+pub(crate) mod production;
 pub mod scheduled;
-mod sender;
+pub(crate) mod sender;
 
 /// Run machine operations that do not need a live effort connection.
 pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCode> {
@@ -164,6 +164,9 @@ pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCo
         }
     };
     let result = (|| -> machine::Result<Option<u8>> {
+        if !matches!(&parsed, Operation::Agents(_)) {
+            let _hosts = crate::host::installed();
+        }
         match parsed {
             Operation::Tick(tick) if tick.install || tick.uninstall => {
                 let config = crate::state::Config::discover()?.report(None)?;
@@ -243,11 +246,11 @@ mod actions;
 pub mod activity;
 pub mod findings;
 mod hold;
-mod live_loop;
+pub(crate) mod live_loop;
 mod page_agents;
 mod publish;
 
-mod notices;
+pub(crate) mod notices;
 
 pub(crate) fn joined_next(path: &std::path::Path) -> crate::page::Result<crate::page::Output> {
     let args = arguments::Next {

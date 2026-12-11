@@ -1,12 +1,18 @@
 use super::lifecycle::{Context, field, held, receipt, record};
 use super::*;
-use crate::workflow::Snapshot;
+use crate::{
+    host::{
+        DispatchCommands, FollowUp, LaneCommands, StartKind, StartRequest, WorkerCommand,
+        for_caller,
+    },
+    workflow::Snapshot,
+};
 use serde_json::json;
 use std::{fs, io::Write};
 
 #[derive(clap::Args)]
 pub(super) struct Agent {
-    #[arg(long,value_parser=["codex","claude"])]
+    #[arg(long,value_parser=crate::host::AGENT_KINDS)]
     agent: Option<String>,
     #[arg(long)]
     model: Option<String>,
@@ -157,55 +163,6 @@ fn apply_worker_settings(ctx: &Context, row: &Value) {
         eprintln!("warning: worker_settings: {error}; the worker starts without them");
     }
 }
-fn start_args(row: &Value, spec: &Path, title: &str) -> Result<Vec<String>, String> {
-    let location = if let Some(id) = row["worktree"].as_str() {
-        format!("id:{id}")
-    } else if let Some(path) = row["path"].as_str() {
-        format!("path:{path}")
-    } else {
-        "id:<child-id>".into()
-    };
-    let mut args = [
-        "orchestration",
-        "worker-start",
-        "--spec-file",
-        spec.to_str().ok_or("invalid spec path")?,
-        "--task-title",
-        title,
-        "--worktree",
-        &location,
-        "--agent",
-        field(row, "agent")?,
-        "--environment",
-        "local",
-    ]
-    .map(str::to_owned)
-    .to_vec();
-    for f in ["model", "effort"] {
-        if let Some(v) = row[f].as_str() {
-            args.extend([format!("--{f}"), v.into()]);
-        }
-    }
-    Ok(args)
-}
-fn print_worker_commands(ctx: &Context, k: &str, spec: &Path, args: &[String], fresh: bool) {
-    let command = args.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ");
-    println!(
-        "spec {}\n  orca {command} --json",
-        quote(&spec.to_string_lossy())
-    );
-    let extra = if fresh {
-        " worktree=<worktree-id> run_id=<run_id>"
-    } else {
-        ""
-    };
-    println!(
-        "  wg started {} {} dispatch=<dispatch_id> task=<task_id>{extra}",
-        quote(&ctx.dir.to_string_lossy()),
-        quote(k)
-    );
-}
-
 fn refused_start(ctx: &Context, k: &str, cmd: &str, step: &str) -> Result<(), String> {
     ctx.change(k, cmd, |r| {
         if step == "start" {
@@ -218,7 +175,7 @@ fn refused_start(ctx: &Context, k: &str, cmd: &str, step: &str) -> Result<(), St
     })
 }
 
-fn launch(
+pub(crate) fn launch(
     ctx: &Context,
     k: &str,
     cmd: &str,
@@ -471,50 +428,39 @@ pub(super) fn dispatch(
                 r.as_object_mut().unwrap().remove("step");
                 Ok(())
             })?;
-            let parent = quote(&n.parent);
-            let branch = quote(&n.branch);
-            let lower = quote(&n.lower);
-            let stack = quote(&n.stack);
-            let plan_dir = quote(&ctx.dir.to_string_lossy());
-            println!(
-                "branch {branch} on {lower}{}",
-                if n.track {
-                    format!(", stax parent {parent}")
-                } else {
-                    ", not tracked by stax".into()
-                }
-            );
-            println!("Run these in order. Each <...> is an id or a path from Orca's output:");
-            println!("  orca worktree list --json    # find the coordinator at {plan_dir}");
-            if node["kind"] != "spike" {
-                let stack_branch = quote(&format!(
+            let lane_branch;
+            let lane_base;
+            let lane = if node["kind"] != "spike" {
+                lane_branch = format!(
                     "{}{}",
                     field(ctx.install.config.settings(), "branch_prefix")?,
                     n.stack
-                ));
-                let base = if n.lower.starts_with("origin/") {
-                    lower.clone()
-                } else {
-                    quote(&format!("origin/{}", n.target))
-                };
-                println!(
-                    "  orca worktree create --name {stack} --branch {stack_branch} --parent-worktree id:<core-id> --base-branch {base} --setup skip --json    # only when {stack} is missing"
                 );
-            }
-            println!(
-                "  orca worktree create --name {} --branch {branch} --base-branch {lower} --parent-worktree id:<parent-id> --setup run --json",
-                quote(&n.child)
-            );
-            println!(
-                "  orca worktree set --worktree id:<child-id> --display-name {} --json",
-                quote(&n.display)
-            );
-            if n.track {
-                println!("  (cd \"<child-path>\" && st branch track --parent {parent})");
-            }
-            println!(
-                "  wg dispatch {plan_dir} {} --worktree \"<child-path>\"",
-                quote(k)
+                lane_base = if n.lower.starts_with("origin/") {
+                    n.lower.clone()
+                } else {
+                    format!("origin/{}", n.target)
+                };
+                Some(LaneCommands {
+                    name: &n.stack,
+                    branch: &lane_branch,
+                    base: &lane_base,
+                })
+            } else {
+                None
+            };
+            print!(
+                "{}",
+                for_caller().printed_dispatch(&DispatchCommands {
+                    dir: ctx.dir,
+                    key: k,
+                    branch: &n.branch,
+                    lower: &n.lower,
+                    lane,
+                    child: &n.child,
+                    display: &n.display,
+                    stax_parent: n.track.then_some(n.parent.as_str()),
+                })
             );
             return Ok(0);
         }
@@ -553,16 +499,20 @@ pub(super) fn dispatch(
         }
         let spec = spec(ctx, k, entry, issue, &row, None, !retry)?;
         let title = format!("{}: {}", field(entry, "identifier")?, field(node, "title")?);
-        let args = start_args(&row, &spec, &title)?;
+        let host = for_caller();
+        let request = StartRequest::new(&row, &spec, &title, StartKind::Dispatch)?;
         if !run {
-            print_worker_commands(ctx, k, &spec, &args, true);
+            print!(
+                "{}",
+                host.printed_follow_up(ctx.dir, k, &WorkerCommand::Start(request))
+            );
             return Ok(0);
         }
-        launch(ctx, k, "dispatch", "start", &row, args)
+        host.start_worker(ctx, k, &request)
     })
 }
 
-fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     if !s.is_empty()
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_.:/@".contains(&c))
@@ -1025,27 +975,24 @@ pub(super) fn claim(
         !row["retry_request"].is_string(),
     )?;
     let title = format!("{}: {}", field(entry, "identifier")?, field(node, "title")?);
-    let args = if fresh {
+    let subject;
+    let command = if fresh {
         if !row["retry_request"].is_string() {
             apply_worker_settings(ctx, &row);
         }
-        start_args(&row, &spec, &title)?
+        WorkerCommand::Start(StartRequest::new(&row, &spec, &title, StartKind::Claim)?)
     } else {
-        let subject = format!(
+        subject = format!(
             "{job}: {}",
             pr.map(|p| format!("#{p}"))
                 .unwrap_or_else(|| row["branch"].as_str().unwrap_or("-").to_owned())
         );
-        vec![
-            "orchestration".into(),
-            "send".into(),
-            "--to".into(),
-            format!("dispatch:{}", field(&row, "dispatch")?),
-            "--subject".into(),
-            subject,
-            "--body-file".into(),
-            spec.to_string_lossy().into_owned(),
-        ]
+        WorkerCommand::FollowUp(FollowUp {
+            row: &row,
+            dispatch: field(&row, "dispatch")?,
+            spec: &spec,
+            subject: &subject,
+        })
     };
     println!(
         "claimed {} agent:{worker} for job {job}",
@@ -1055,14 +1002,18 @@ pub(super) fn claim(
         println!("{restack}");
     }
     ctx.refresh_card(k);
+    let host = for_caller();
     if !send {
-        print_worker_commands(ctx, k, &spec, &args, fresh);
+        print!("{}", host.printed_follow_up(ctx.dir, k, &command));
         reservation.release = false;
         return Ok(0);
     }
     let newly_acquired = reservation.release;
     reservation.release = false;
-    let result = launch(ctx, k, "claim", "send", &row, args);
+    let result = match command {
+        WorkerCommand::Start(request) => host.start_worker(ctx, k, &request),
+        WorkerCommand::FollowUp(request) => host.follow_up(ctx, k, &request),
+    };
     // Keep the claim for a confirmed worker, a pending receipt, or an uncertain send.
     // A confirmed refusal clears the send step and can release this attempt's lease.
     if newly_acquired && matches!(result, Ok(1)) && ctx.km()?["run"]["nodes"][k]["step"].is_null() {

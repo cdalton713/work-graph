@@ -82,17 +82,32 @@ pub fn record_coordinator(dir: &Path, now: DateTime<Utc>) -> Result<()> {
         // replaces it), `wg wake` replaced this session, or it is a worker or a reviewer.
         return Ok(());
     }
-    save_fields(
-        dir,
-        &[
-            ("coordinator_released", Value::Null),
-            ("coordinator_session", json!(session)),
-            (
-                "coordinator_seen",
-                json!(now.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
-            ),
-        ],
-    )
+    // The checks above read Orca without the lock: write only if the record is still the one
+    // they read.
+    let lock = crate::state::PlanLock::acquire(dir, None)?;
+    let mut fresh = crate::state::load_keymap(dir)?;
+    let effort = &mut fresh["run"]["effort"];
+    if [
+        "coordinator_session",
+        "coordinator_seen",
+        "coordinator_released",
+    ]
+    .iter()
+    .any(|f| effort[*f] != row[*f])
+    {
+        return Ok(());
+    }
+    if !effort.is_object() {
+        *effort = json!({});
+    }
+    let fields = effort.as_object_mut().ok_or("invalid effort row")?;
+    fields.remove("coordinator_released");
+    fields.insert("coordinator_session".into(), json!(session));
+    fields.insert(
+        "coordinator_seen".into(),
+        json!(now.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+    );
+    Ok(lock.save_keymap(&fresh)?)
 }
 
 /// Whether `session` runs a dispatch of the effort's run rows (a worker, a reviewer, or a thorough

@@ -1058,7 +1058,7 @@ describe("/api/link over a real socket", () => {
     return { comments, marks, touch: (at: string) => { updatedAt = at; }, writeCard: (body: string) => { card = body; } };
   }
 
-  async function start(clock = { at: Date.now() }, linkTimers?: Timers, shared?: Pick<AppOptions, "linkState" | "linkBus" | "redisUrl" | "redisPrefix" | "linkMaxAgeMs">) {
+  async function start(clock = { at: Date.now() }, linkTimers?: Timers, shared?: Pick<AppOptions, "linkState" | "linkBus" | "redisUrl" | "redisPrefix" | "redisTiming" | "linkMaxAgeMs">) {
     const rules: Rules = { port: 0, tailnet: null };
     const app = createApp(rules, { team: "CD", dist: "/nonexistent/", workspaces: [{ id: "work", name: "Work", team: "CD", key: process.env.LINEAR_API_KEY ?? "", teamLabels: true }], watchMs: 0, now: () => clock.at, linkTimers, ...shared });
     const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
@@ -1516,7 +1516,8 @@ describe("/api/link over a real socket", () => {
     fakeLinear("WG");
     const redis = await startLocalRedis();
     closers.push(redis.close);
-    const { app, port } = await start(undefined, undefined, { redisUrl: redis.url });
+    // Short Redis waits (3 s each by default) keep the outage steps inside the test time limit on a busy machine.
+    const { app, port } = await start(undefined, undefined, { redisUrl: redis.url, redisTiming: { retryMaxMs: 100, readyWaitMs: 200 } });
     const host = `127.0.0.1:${port}`;
     const headers = { host, origin: `http://${host}`, "x-workspace": "work" };
     const status = async () => (await app.request("/api/status", { headers })).json();

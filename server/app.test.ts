@@ -4,7 +4,7 @@ import { configureSite, site } from "../src/lib/site.ts";
 import { connectRedis } from "./redis.ts";
 import { localRedis, startLocalRedis } from "./testing/redis.ts";
 import { testTenants } from "./testing/tenants.ts";
-import { pgliteSql } from "./testing/pglite.ts";
+import { pgliteSql, pgliteTemplate } from "./testing/pglite.ts";
 import { host as projectHost, projectFixture } from "./testing/projects.ts";
 import { credentialCrypto } from "./db/crypto.ts";
 import { migrate } from "./db/migrations.ts";
@@ -22,7 +22,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { serializeSigned } from "hono/utils/cookie";
 import type { Rules } from "./access.ts";
-import { CONFIRM_LIMIT, CONFIRM_WINDOW_MS, SLOW_MS, contractHash, createApp } from "./app.ts";
+import { CONFIRM_LIMIT, CONFIRM_WINDOW_MS, SLOW_MS, contractHash, createApp as makeApp } from "./app.ts";
 import { setTransport } from "./linear.ts";
 import { DEAD_MS, linkSettings, PING_MS, RESTART_CODE, stopOnSignals, type Timers } from "./link.ts";
 import { memoryLinkBus } from "./linkbus.ts";
@@ -32,7 +32,14 @@ const rules: Rules = { port: 4747, tailnet: null };
 const local = { host: "127.0.0.1:4747" };
 const write = { ...local, origin: "http://127.0.0.1:4747", "content-type": "application/json" };
 let dist: string;
-const testApps: ReturnType<typeof createApp>[] = [];
+// afterEach stops each app a test makes: a running app polls Linear every 30 s through the global fetch,
+// which a later test may have replaced with its own stub.
+const testApps: ReturnType<typeof makeApp>[] = [];
+const createApp: typeof makeApp = (...args) => {
+  const page = makeApp(...args);
+  testApps.push(page);
+  return page;
+};
 
 it("uses defaults for blank link settings and accepts valid limits", () => {
   expect(linkSettings({ WG_LINK_MAX_AGE: " ", WG_LINK_PONG_MS: "" }))
@@ -51,6 +58,7 @@ it.each([
 });
 
 beforeAll(async () => {
+  await pgliteTemplate();
   dist = (await mkdtemp(join(tmpdir(), "wg-ui-"))) + sep;
   await mkdir(join(dist, "assets"));
   await writeFile(join(dist, "index.html"), "<html>wg</html>");
@@ -66,9 +74,7 @@ afterEach(() => {
 // The one workspace of most tests. Its key is read when the app is made, as the server reads its config.
 const workWorkspace = () => ({ id: "work", name: "Work", team: "CD", key: process.env.LINEAR_API_KEY ?? "", teamLabels: true });
 const app = (linkToken?: string) => {
-  const page = createApp(rules, { team: "CD", dist, workspaces: [workWorkspace()], linkToken });
-  testApps.push(page);
-  return page;
+  return createApp(rules, { team: "CD", dist, workspaces: [workWorkspace()], linkToken });
 };
 /** An issue that the page may change: in a project of the served team, with no node card. */
 const mine = { team: { key: "CD" }, project: { id: "p1" }, description: "", labels: { nodes: [] }, comments: { nodes: [] } };
@@ -3286,13 +3292,16 @@ describe("sign-in of the viewer", () => {
     let shared = true;
     let now = Date.now();
     const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const list = vi.fn(async () => ({ ok: true, json: async () => ({ data: { teams: { nodes: [{ projects: {
+    const list = vi.fn(async (_url: string, _init?: { headers?: Record<string, string> }) => ({ ok: true, json: async () => ({ data: { teams: { nodes: [{ projects: {
       nodes: [{ id: "p1", name: "Shared", url: "u", status: null, labels: { nodes: shared ? [{ name: "shared", parent: null }] : [] } },
         { id: "p2", name: "Private", url: "u", status: null }],
       pageInfo: { hasNextPage: false, endCursor: null },
     } }] } } }) }));
-    vi.stubEnv("LINEAR_API_KEY", "test-key");
+    // fetch is global: count only the Linear reads of this page, which carry its own key.
+    const key = `viewer-sockets-${endSession}`;
+    vi.stubEnv("LINEAR_API_KEY", key);
     vi.stubGlobal("fetch", list);
+    const reads = () => list.mock.calls.filter(([, init]) => init?.headers?.Authorization === key).length;
     const page = rolesPage(() => now);
     const http = serve({ fetch: page.fetch, port: 0, hostname: "127.0.0.1" });
     page.injectWebSocket(http as never);
@@ -3319,7 +3328,9 @@ describe("sign-in of the viewer", () => {
         ws.on("message", (data) => messages.push(JSON.parse(data.toString())));
         const closed = new Promise<number>((resolve) => ws.once("close", resolve));
         await new Promise<void>((resolve, reject) => { ws.once("open", resolve); ws.once("error", reject); });
-        return { messages, closed };
+        // The server writes the pong after each frame it sent to this socket before the ping.
+        const settled = () => new Promise<void>((resolve) => { ws.once("pong", () => resolve()); ws.ping(); });
+        return { messages, closed, settled };
       };
       const own = await connect(owner, "&project=p1");
       const view = await connect(viewer, "&project=p1");
@@ -3333,28 +3344,31 @@ describe("sign-in of the viewer", () => {
       expect(presence).toMatchObject({ queued: 0, waiting: 0, coordinators: [{ host: "", plan: "" }, { host: "", plan: "" }] });
       expect(new Set(presence.coordinators.map((row: { session: string }) => row.session)).size).toBe(2);
 
-      const calls = list.mock.calls.length;
+      const calls = reads();
+      expect(calls).toBeGreaterThan(0);
       now += 6_000;
       await page.link.hub.publish({ ...ref, id: "p2" }, "changed", { by: "page", what: "issue", issues: ["WG-2"] });
       await send("wrote", { issues: ["WG-1"] });
       await vi.waitFor(() => expect(overview.messages.map((m) => m.type)).toEqual(["presence", "changed"]));
-      expect(view.messages.map((m) => m.type)).toEqual(["presence", "changed"]);
+      await vi.waitFor(() => expect(view.messages.map((m) => m.type)).toEqual(["presence", "changed"]));
       expect(view.messages[1]).toMatchObject({ project: { id: "p1" }, payload: { issues: [] } });
       expect(JSON.stringify(view.messages)).not.toContain("private-");
-      expect(list).toHaveBeenCalledTimes(calls);
+      expect(reads()).toBe(calls);
 
       now += 60_000;
       await send("wrote", { issues: ["WG-1"] });
       await vi.waitFor(() => expect(own.messages.filter((m) => m.type === "changed")).toHaveLength(2));
+      await Promise.all([view.settled(), overview.settled()]);
       expect(view.messages).toHaveLength(2);
       expect(overview.messages).toHaveLength(2);
-      expect(list).toHaveBeenCalledTimes(calls);
+      expect(reads()).toBe(calls);
 
       await page.request("/api/projects", { headers: viewer });
       shared = false;
       await page.request("/api/projects", { headers: viewer });
       await send("wrote", { issues: ["WG-1"] });
       await vi.waitFor(() => expect(own.messages.filter((m) => m.type === "changed")).toHaveLength(3));
+      await Promise.all([view.settled(), overview.settled()]);
       expect(view.messages).toHaveLength(2);
       expect(overview.messages).toHaveLength(2);
 

@@ -47,7 +47,7 @@ import { type Connection, type LinkMember, LinkHub, LinkRoomFull, QUEUE_MAX, REC
 import type { LinkBus } from "./linkbus.ts";
 import { redisLinkBus } from "./linkbus-redis.ts";
 import { redisLinkState } from "./linkstate-redis.ts";
-import { connectRedis, LINK_PREFIX, RedisCommandFailed, RedisUnavailable } from "./redis.ts";
+import { connectRedis, LINK_PREFIX, RedisCommandFailed, RedisUnavailable, type RedisTiming } from "./redis.ts";
 import { checkLinkTenant, memoryLinkState, roomAccount, roomAccounts, roomKey, type LinkRoomState, type RoomRef } from "./linkstate.ts";
 import { fileStore, isInside, type Store } from "./store.ts";
 import { linearWorkspace, type Workspace } from "./workspaces.ts";
@@ -120,6 +120,7 @@ export interface AppOptions {
   linkBus?: LinkBus;
   redisUrl?: string;
   redisPrefix?: string;
+  redisTiming?: RedisTiming;
   /**
    * The directory where the link keeps its queue and the open asks over a restart. Default: `WG_STATE_DIR`.
    * None: the link keeps them in memory only.
@@ -214,7 +215,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   pushEnv = process.env, hostedPushStore, pushSharedWorkspaces,
   appName,
   flushSentry,
-  version = process.env.WG_VERSION || "dev", contractFile, readOnly = !!process.env.WG_READ_ONLY && process.env.WG_READ_ONLY !== "0", auth = null, linearAuth, serviceReady, telemetryEnv = process.env, waitUntil, linkToken, linkState, linkBus, redisUrl, redisPrefix, tenants, workspaces = [{ id: "default", name: "Linear", team, key: process.env.LINEAR_API_KEY ?? "", teamLabels: true }] }: AppOptions): App {
+  version = process.env.WG_VERSION || "dev", contractFile, readOnly = !!process.env.WG_READ_ONLY && process.env.WG_READ_ONLY !== "0", auth = null, linearAuth, serviceReady, telemetryEnv = process.env, waitUntil, linkToken, linkState, linkBus, redisUrl, redisPrefix, redisTiming, tenants, workspaces = [{ id: "default", name: "Linear", team, key: process.env.LINEAR_API_KEY ?? "", teamLabels: true }] }: AppOptions): App {
   if (linkToken && [...linkToken].length < 32) {
     throw new Error("WG_LINK_TOKEN must have at least 32 characters");
   }
@@ -527,7 +528,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       });
       void requestSite.run(installationSite, flushLogouts);
     } else if (hub.hasSockets) hub.restartSockets();
-  }, readOnly, undefined, () => hub.hasSockets) : null;
+  }, readOnly, () => hub.hasSockets, redisTiming) : null;
   const eventLimit = attemptLimit({ redis: redis ?? undefined, prefix: linkPrefix ?? LINK_PREFIX, now: clock }, "usage-events:", 60_000, 60);
   const projectDays = new Set<string>();
   let lastProjectDay = -1;

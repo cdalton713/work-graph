@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { describe } from "vitest";
+import { beforeAll, describe } from "vitest";
 import { postgresSql, type Database } from "../db/sql.ts";
 
-import { pgliteSql } from "./pglite.ts";
+import { pgliteSql, pgliteTemplate } from "./pglite.ts";
 export { pgliteSql } from "./pglite.ts";
 
 async function isolatedPostgres(url: string): Promise<Database> {
@@ -24,7 +24,10 @@ async function isolatedPostgres(url: string): Promise<Database> {
 }
 
 export function databaseSuites(suite: (open: () => Promise<Database>) => void) {
-  describe("PGlite", () => suite(pgliteSql));
+  describe("PGlite", () => {
+    beforeAll(async () => { await pgliteTemplate(); });
+    suite(pgliteSql);
+  });
   const url = process.env.TEST_DATABASE_URL;
   if (url) describe("Postgres", () => suite(() => isolatedPostgres(url)));
 }

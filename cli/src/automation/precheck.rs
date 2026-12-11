@@ -553,6 +553,27 @@ fn hosted_wake(
         }
     };
     reservations.retain(|dir, entry| !alive.contains(dir) && !entry.expired(now));
+    // A recoverable herdr launch is already present, even though the admission
+    // inventory leaves it out so this caller can recover it.
+    let caller = crate::host::for_caller();
+    if caller.name() == "herdr"
+        && reservations
+            .get(&here)
+            .is_some_and(|entry| entry.host == caller.name())
+        && caller
+            .live_coordinators()
+            .into_result()
+            .is_ok_and(|inventory| {
+                inventory.complete
+                    && inventory
+                        .items
+                        .into_iter()
+                        .filter_map(plan_path)
+                        .any(|path| path == here)
+            })
+    {
+        reservations.remove(&here);
+    }
     save_state(&path, &json!(reservations))?;
     if alive.contains(&here) {
         return Ok(Decision::Skip(

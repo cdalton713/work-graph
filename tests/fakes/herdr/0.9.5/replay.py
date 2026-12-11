@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Replay 0.9.5 responses, assigning test process paths and agent names."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,11 @@ AGENT_KIND = "codex" if CODEX_DIALOG else "claude"
 TAB_CREATE = "tab-create-codex" if CODEX_DIALOG else "tab-create"
 PANE = "w5:p3" if CODEX_DIALOG else "w5:p2"
 CWD = "/fixture/worktree with spaces" if SCENARIO == "remote" else os.environ["FIXTURE_WORKTREE"]
+if os.environ.get("RECOVERY_CASE"):
+    WORKER = "wgc-" + hashlib.sha256(CWD.encode()).hexdigest()[:10]
+if SCENARIO == "health-repeat":
+    WORKER = "wgs-13579bdf02"
+    CWD = str(HOME.resolve() / "health")
 
 
 def respond(capture, update=None):
@@ -184,6 +190,16 @@ if COMMAND == ["agent", "read"]:
     respond(f"{AGENT_KIND}-dialog")
 
 if COMMAND == ["agent", "send-keys"]:
+    if SCENARIO == "health-repeat":
+        assert TAIL == [WORKER, "ctrl+c"]
+        assert agent["agent_status"] in ("idle", "done")
+        if agent["agent_status"] == "done" and not state.get("interrupted"):
+            state["interrupted"] = True
+            save()
+            respond("claude-escape")
+        del state["agent"]
+        save()
+        respond("claude-escape")
     if COORDINATOR:
         if TAIL == [PANE, "ctrl+c"]:
             assert "name" not in agent
@@ -270,6 +286,12 @@ if COMMAND == ["agent", "start"]:
             state["agent"] = agent
             save()
         respond("claude-retry", relaunched)
+    if SCENARIO == "health-repeat":
+        def health_started(reply):
+            state["agent"] = reply["result"]["agent"]
+            state["agent"].update(name=WORKER, cwd=CWD)
+            save()
+        respond("claude-retry", health_started)
     state["agent"] = CAPTURES[f"{AGENT_KIND}-retry"]["output"]["result"]["agent"]
     save()
     if SCENARIO == "lost":

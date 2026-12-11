@@ -55,6 +55,6 @@ jobs:
         run: |
           binary="target/$CARGO_BUILD_TARGET/release/wg"
           cp "$binary" "$RUNNER_TEMP/wg-golden"
-          WG_RELEASE_VERSION=9.8.7 WG_RELEASE_REPOSITORY=fixture/release cargo build --release --locked
+          WG_RELEASE_VERSION=9.8.7 WG_RELEASE_REPOSITORY=fixture/release cargo build --locked
           python3 ../tests/cli-parity/orca_trace.py --binary "$RUNNER_TEMP/wg-golden" \
-            --managed-binary "$binary"
+            --managed-binary "target/$CARGO_BUILD_TARGET/debug/wg"

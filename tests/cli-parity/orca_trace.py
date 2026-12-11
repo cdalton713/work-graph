@@ -115,7 +115,7 @@ def tool(root, name, *argv):
     with calls.open("a") as log:
         print(json.dumps(event), file=log)
     if delay:
-        write(root / "probe-start", [os.getpid(), time.monotonic()])
+        write(root / "probe-start", [os.getpid(), process_start()])
         (root / "probe-start").rename(root / "probe")
         time.sleep(PROBE_DELAY)
         (root / "probe-finished").touch()
@@ -355,12 +355,36 @@ class Service:
         h.reply({"data": data})
 
 
+def process_start():
+    """Find the kernel's process start time on the monotonic clock."""
+    if sys.platform == "linux":
+        # /proc/self/stat field 22 gives the start time in ticks since boot.
+        fields = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()
+        since_boot = int(fields[19]) / os.sysconf("SC_CLK_TCK")
+        age = time.clock_gettime(time.CLOCK_BOOTTIME) - since_boot
+    else:
+        import ctypes as c
+
+        # Darwin's proc_bsdinfo ends with a seconds/microseconds pair.
+        class ProcBSDInfo(c.Structure):
+            _fields_ = [("ids", c.c_uint32 * 12), ("names", c.c_char * 48),
+                        ("tty", c.c_uint32 * 6), ("seconds", c.c_uint64), ("micros", c.c_uint64)]
+
+        info = ProcBSDInfo()
+        proc_pidtbsdinfo = 3
+        size = c.CDLL(None).proc_pidinfo(os.getpid(), proc_pidtbsdinfo, 0, c.byref(info), c.sizeof(info))
+        assert size == c.sizeof(info), "cannot read the Orca fixture process start"
+        age = time.time() - info.seconds - info.micros / 1e6
+    return time.monotonic() - age
+
+
 def timeout_class(elapsed, finished):
     if finished:
         return "unbounded"
-    if 2.3 <= elapsed <= 3.6:
+    # Allow for process creation and the observer's polling interval.
+    if 2.6 <= elapsed <= 3.9:
         return "3s"
-    if 29.2 <= elapsed <= 30.6:
+    if 29.5 <= elapsed <= 31.0:
         return "30s"
     return f"{elapsed:.1f}s"
 
@@ -758,7 +782,8 @@ def probe_timeouts(runs):
              for name, binary, traces in runs
              for step, trace in enumerate(traces) for index, call in enumerate(trace["orca"])]
     print(f"Measuring time limits for {len(tasks)} Orca calls", flush=True)
-    with ThreadPoolExecutor(max_workers=8) as executor:
+    # Probes spend most of their time waiting for the selected child.
+    with ThreadPoolExecutor(max_workers=16) as executor:
         list(executor.map(observe, tasks))
 
 

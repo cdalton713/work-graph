@@ -59,8 +59,9 @@ SESSION = "orca_session_id:fixture-id-session"
 ORCA_TOOLS = {"orca-override", "orca-path"}
 SHORT_PROBE_CEILING = 33
 LONG_PROBE_CEILING = 125
-# A probe first replays the steps before the probed call. They are setup, not measurement, and they run while the
-# other probes compete for the CPU: about 25 at once, which a slow runner (macos-15-intel) needs over 20 s for.
+# A probe first replays the steps before the probed call. They are setup, not measurement. On macos-15-intel a
+# replayed `wg dispatch` (about 1 s alone) went over the 20 s case limit while up to 4 probes replayed and about 25
+# waited in their probed calls. A replay gets 3 times the case limit; a hang still fails, with the step's output.
 PROBE_REPLAY_FACTOR = 3
 RELEASE = "9.8.7"
 RELEASE_FILES = {"wg": b"#!/bin/sh\nexit 0\n", "skills/work-graph/SKILL.md": b"",
@@ -824,10 +825,10 @@ def run_case(case, binary, tracer, probe=None, *, contract):
                 except subprocess.TimeoutExpired as error:
                     replay = " (a replayed step before the probed call)" if probe else ""
                     # TimeoutExpired keeps bytes, even for text=True.
-                    output = {name: (value or b"").decode(errors="replace")[-2000:]
-                              for name, value in (("stdout", error.stdout), ("stderr", error.stderr))}
+                    def tail(data):
+                        return (data or b"").decode(errors="replace")[-2000:]
                     raise RuntimeError(f"{case['name']} step {step + 1}{replay}: wg {args[0]} did not exit in {limit:g} s; "
-                                       f"stdout: {output['stdout']!r}; stderr: {output['stderr']!r}") from None
+                                       f"stdout: {tail(error.stdout)!r}; stderr: {tail(error.stderr)!r}") from None
         assert not service.errors, service.errors
         calls = Counter(tuple(call["argv"][:2]) for trace in traces for call in trace["orca"])
         assert [trace["exit"] for trace in traces] == case["exit"], [

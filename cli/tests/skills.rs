@@ -88,7 +88,7 @@ with patch.object(fixture["Handler"], "do_GET", get), patch.object(fixture["Hand
             .output()
             .unwrap();
         assert!(
-            out.status.success(),
+            out.status.code() == Some(1),
             "doctor {args:?}: {}\n{}\n{}",
             out.status,
             String::from_utf8_lossy(&out.stdout),
@@ -156,20 +156,21 @@ fn first_install_links_both_agents_and_copies_the_source_checkout() {
         }
         assert!(home.path(folder).join("work-graph/SKILL.md").is_file());
     }
-    let status = home.wg(&["skills"]);
-    for agent in ["claude", "codex"] {
-        assert!(status.contains(&format!(
-            "warn egm-* ({agent}): not installed; EGM download is not available in this version"
-        )));
-    }
+    let status = home.command().arg("skills").output().unwrap();
+    assert_eq!(status.status.code(), Some(1));
+    assert!(
+        String::from_utf8(status.stdout)
+            .unwrap()
+            .contains("FAIL egm: not installed; run wg skills --install")
+    );
 }
 
 #[test]
-fn egm_update_and_rollback_report_that_they_are_unavailable() {
+fn egm_help_describes_update_and_rollback() {
     let home = Home::new();
-    let expected = "EGM updates and rollback are not available in this version.\n";
-    assert_eq!(home.wg(&["skills", "--update"]), expected);
-    assert_eq!(home.wg(&["skills", "--rollback", "egm"]), expected);
+    let help = home.wg(&["skills", "--help"]);
+    assert!(help.contains("Check for a new EGM release now."));
+    assert!(help.contains("Use and pin the previous EGM release."));
 }
 
 #[test]
@@ -349,15 +350,12 @@ esac
         let output = home.doctor(&["--fix"]);
         assert!(output.contains(expected), "{output}");
         assert!(output.contains("ok code-review (codex): user-managed"));
-        assert!(output.contains(
-            "warn egm-* (codex): not installed; EGM download is not available in this version"
-        ));
+        let missing_egm = "FAIL egm: not installed; run wg skills --install";
+        assert!(output.contains(missing_egm));
         assert!(!output.contains("(claude)"));
-        assert!(
-            output
-                .lines()
-                .all(|line| line.starts_with("ok ") || line.starts_with("warn "))
-        );
+        assert!(output.lines().all(|line| line.starts_with("ok ")
+            || line.starts_with("warn ")
+            || line == missing_egm));
     }
     let output = home.doctor(&[]);
     assert!(output.contains("codex mcp login linear"));

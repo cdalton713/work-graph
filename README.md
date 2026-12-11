@@ -93,6 +93,9 @@ To have an installed `wg` check a new release before any of its code runs, let t
 existing registrations that you manage. Run `wg skills` to check the providers and
 `wg skills --install` to repair the links that `wg` manages.
 
+Use `wg skills --rollback egm` to restore the previous EGM version and pin it in
+the `wg` config. Remove `skills.pin.egm` from that config to resume EGM updates.
+
 | Provider | Required skills |
 |---|---|
 | `wg` release | `work-graph`, `code-review`, `grilling`, `diagnosing-bugs`, `resolving-merge-conflicts`, `gh-close-review-loop` |

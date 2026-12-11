@@ -674,7 +674,7 @@ skills. `wg` does not provide them; it checks them.
 
 ```text
 ~/.local/share/work-graph/skills/
-  sources.json             # per source: version, commit or tag, last check and result, pin
+  sources.json             # per source: version, commit or tag, last check and result
   links.json               # every link that wg made: path, target, agent
   .lock
   bundled/<wg-version>/<name>/   # read-only copies of the bundled skills
@@ -741,8 +741,8 @@ Commands:
     (a failure prints the fix and does not fail the `wg` install), and `wg
     doctor --fix` runs it.
 *   `wg skills --update` checks EGM now.
-*   `wg skills --rollback egm` switches `current` to `previous` and pins EGM
-    to that tag until the user removes the pin.
+*   `wg skills --rollback egm` switches `current` to `previous` and writes its
+    tag to `skills.pin.egm` in the `wg` config.
 
 **Daily check.** `due`, `claim` and `schedule` in `cli/src/update/mod.rs`
 change to take a daily-job value (`flag`, `stamp`, `lock`, `limit`). The
@@ -757,9 +757,12 @@ bundled skills of that version and reconciles the links.
 
 **EGM update:**
 
-1.  Ask the GitHub API for the latest release of
-    `google/elephant-goldfish-model` (one request). Same tag as `current`, or
-    a pin: stop.
+1.  If a pin names `current`, stop. If it names `previous`, reuse that
+    tree. Otherwise ask the GitHub API for the pinned release, or for the
+    latest release of `google/elephant-goldfish-model` when there is no pin
+    (one request). If the result names `current`, stop. If it names
+    `previous`, reuse that tree. A reused tree goes straight to the
+    pointer switch and link reconciliation in step 5.
 2.  Download the release asset `egm-claude-<version>.zip` and the release's
     `SHA256SUMS` into a scratch folder in the store (size limit 64 MB), and
     check the zip's SHA-256 against it. This check finds a broken or partial
@@ -771,8 +774,8 @@ bundled skills of that version and reconciles the links.
     link, regular files and folders only, at most 5,000 files.
 4.  Check: each `skills/egm-*/SKILL.md` has a matching `name`, and the
     persona and standard files of A6 exist.
-5.  Make the tree read-only, rename it into place, switch `previous` to the
-    old tree and `current` to the new, then reconcile the links.
+5.  Rename the tree into place and make it read-only. Switch `previous` to
+    the old tree and `current` to the new, then reconcile the links.
 6.  On any failure: delete the scratch tree, keep `current`, and record the
     error in `sources.json`; `wg skills` and `wg update status` show it.
 
@@ -796,8 +799,10 @@ check. `wg skills --install` copies the bundled skills from the checkout's
 }
 ```
 
-`auto_update: false` stops the daily EGM check; `wg skills --update` still
-runs on request. A pin is an EGM release tag.
+`auto_update: false` stops the daily EGM check. `wg skills --update` still
+runs on request. `skills.pin.egm` selects an EGM release tag. Delete that key
+to resume checks for the latest release. `wg skills` and `wg update status`
+show `pinned to <tag>` while the key is set.
 
 #### B5. MCP servers
 
@@ -805,17 +810,17 @@ The flow needs one MCP server, Linear: workers and the coordinator read and
 write issues and comments through it (`references/worker-spec.md`,
 `references/recovery.md`, `references/coordinator.md`).
 
-*   `wg doctor` checks each installed agent CLI: `claude mcp list` and `codex
-    mcp list` must each show a server on `mcp.linear.app`.
-*   Missing: `warn linear mcp (<agent>): not set up`, followed by the command
-    that adds it.
-*   `wg doctor --fix` runs `claude mcp add --scope user --transport http
-    linear https://mcp.linear.app/mcp` and `codex mcp add linear --url
-    https://mcp.linear.app/mcp`, only for an agent whose doctor check found no
-    server on that host; it uses that result and does not list the servers
-    again. The
-    user signs in at first use, or with `codex mcp login linear`; `wg` prints
-    that step and never handles the sign-in.
+*   `wg doctor` checks each installed agent CLI for a server on
+    `mcp.linear.app`. A Codex server can reach that host through any
+    transport. A disabled entry gives a warning.
+*   If the Claude server is missing, `wg doctor --fix` runs
+    `claude mcp add --scope user --transport http linear https://mcp.linear.app/mcp`.
+    The user signs in at first use.
+*   Codex setup is manual because `codex mcp add` can block for sign-in.
+    When the server is missing and the name is free, `wg doctor --fix`
+    prints `codex mcp add linear --url https://mcp.linear.app/mcp` and
+    `codex mcp login linear` for the user to run. If an existing entry uses
+    the name `linear`, `wg` leaves it for the user to edit.
 
 #### B6. The owner's private skills repository (follow-up)
 
@@ -1131,8 +1136,8 @@ command that a later PR adds.
 *   **Type / Scope**: Rust.
 *   **Proposed Changes**: The `--wg-skills-update` entry point: `skills-check`
     stamp, `skills/.lock`, a 5-minute limit; `due`, `claim` and `schedule`
-    take the daily-job value of B4. `wg update
-    status` prints the EGM line of `sources.json`.
+    take the daily-job value of B4. `wg update status` prints the EGM check
+    result and the configured pin.
 
 ##### 13. `cli/src/state/config.rs`, `cli/src/state/defaults.json` (Modify)
 
@@ -1149,8 +1154,9 @@ command that a later PR adds.
     mismatch keeps `current`; a zip without `agents/` falls back to the
     tarball; a tarball with `..`, an absolute path or a link is refused; a
     missing persona fails the check; offline records and keeps `current`; a
-    pin stops the update; rollback pins; `auto_update: false` stops the
-    daily check; `update-hold` stops it.
+    pin selects a release; rollback pins; unpinning reuses the retained
+    latest release; `auto_update: false` stops the daily check; `update-hold`
+    stops it.
 
 #### P3. Counters
 

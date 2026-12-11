@@ -7972,6 +7972,12 @@ class ExplainTests(unittest.TestCase):
         self.assertIn("(references/jobs.md)\n## Follow-up jobs", both)
         self.assertEqual(both.count("(references/jobs.md)"), 1)
 
+    def test_review_explains_how_to_record_wave_findings(self):
+        text = wg.explain_text("review")
+        self.assertIn("review=clean review_blocking=0", text)
+        self.assertEqual(text.count("review_blocking=<n>"), 2)
+        self.assertIn("Keep the recorded count from the review round.", text)
+
     def test_the_command_lists_explains_and_refuses_an_unknown_verb(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(wg.main(["wg", "explain"]), 0)
@@ -8082,7 +8088,21 @@ class JournalTests(DirTests):
                         self.call(wg.main, ["wg", "run", "set", str(self.d), "a", *fields])
                 with patch.object(wg, "effort_usage", return_value=[]):
                     out, _ = self.call(wg.main, ["wg", "status", str(self.d), "--metrics"])
+                    with patch.object(wg, "sync_card", return_value=False):
+                        self.call(wg.main, ["wg", "run", "set", str(self.d), "a", "review_blocking="])
+                    after, _ = self.call(wg.main, ["wg", "status", str(self.d), "--metrics"])
                 self.assertIn(f"pr_rounds=2 pr_blocking={expected} ", out)
+                self.assertEqual(after, out)
+
+    def test_status_metrics_reports_findings_cost_and_pruned_results(self):
+        case = json.loads((Path(__file__).resolve().parents[1] / "fixture/status-metrics.json").read_text())
+        km = self.keymap()
+        km["run"] = {"effort": case["effort"], "nodes": {}}
+        wg.save_keymap(self.d, km)
+        (wgd(self.d) / "journal.jsonl").write_text(json.dumps(case["journal"]) + "\n")
+        with patch.object(wg, "effort_usage", return_value=[]):
+            out, _ = self.call(wg.main, ["wg", "status", str(self.d), "--metrics"])
+        self.assertEqual(out.splitlines(), case["stdout"])
 
     def test_run_set_journals_each_changed_field_but_no_secret_and_no_same_value(self):
         self.keymap(rows={"a": {"pr": "7", "review": "requested"}})

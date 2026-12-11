@@ -3389,7 +3389,8 @@ def effort_metrics(plan_dir, plan, run):
             if new_round:
                 counters["pr_rounds"] += 1
             change = changes.get("review_blocking")
-            if new_round or entry.get("command") == "run reset":
+            removed = change is not None and change[1] is None
+            if new_round or removed or entry.get("command") == "run reset":
                 prior = blocking.get(key, 0)
                 if key in blocking:
                     blocking[key] = 0
@@ -3419,7 +3420,8 @@ def effort_metrics(plan_dir, plan, run):
     for field, finding in effort.items():
         if not field.startswith("plan_finding_") or not isinstance(finding, dict):
             continue
-        group = tuple(finding.get(key) or "" for key in ("kind", "severity", "type", "state"))
+        values = (finding.get(key) for key in ("kind", "severity", "type", "state"))
+        group = tuple(value if isinstance(value, str) and value else "-" for value in values)
         if group[1] not in ("blocking", "note"):
             continue
         counters["plan_blocking" if group[1] == "blocking" else "plan_notes"] += 1

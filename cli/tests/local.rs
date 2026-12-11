@@ -168,6 +168,60 @@ fn status_metrics_sums_the_blocking_count_of_each_review_round() {
             status.contains(&format!("pr_rounds=2 pr_blocking={expected} ")),
             "{status}"
         );
+        run(["run", "set"], &["a", "review_blocking="]);
+        assert_eq!(run(["status", "--metrics"], &[]), status);
+    }
+}
+
+#[test]
+fn status_metrics_matches_the_oracle_for_findings_cost_and_pruned_results() {
+    let root = fixture();
+    let dir = root.path();
+    let case: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../tests/cli-parity/fixture/status-metrics.json"
+    )))
+    .unwrap();
+    let mut keymap = km(dir);
+    keymap["run"] = json!({"effort":case["effort"], "nodes":{}});
+    fs::write(wgd(dir).join("keymap.json"), keymap.to_string()).unwrap();
+    fs::write(
+        wgd(dir).join("journal.jsonl"),
+        format!("{}\n", case["journal"]),
+    )
+    .unwrap();
+    let expected = case["stdout"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let mut oracle = Command::new("python3");
+    oracle.args([
+        "-IB",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tests/cli-parity/reference/wg.py"
+        ),
+    ]);
+    for command in [&mut Command::new(BIN), &mut oracle] {
+        let output = command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", dir)
+            .env("WG_CONFIG", dir.join("config"))
+            .args(["status", "--metrics"])
+            .arg(dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
     }
 }
 

@@ -98,7 +98,8 @@ impl<'a> Metrics<'a> {
                         metrics.pr_rounds += 1;
                     }
                     let change = changes.get("review_blocking");
-                    if new_round || entry["command"] == "run reset" {
+                    let removed = change.is_some_and(|pair| pair[1].is_null());
+                    if new_round || removed || entry["command"] == "run reset" {
                         // A baseline can contain the result of the first write in the file.
                         // When that write changes the count, its old value is the prior result.
                         let prior = blocking.get_mut(key).map(std::mem::take);
@@ -153,7 +154,12 @@ impl<'a> Metrics<'a> {
             if !field.starts_with("plan_finding_") || !finding.is_object() {
                 continue;
             }
-            let fields = ["kind", "severity", "type", "state"].map(|field| text(finding, field));
+            let fields = ["kind", "severity", "type", "state"].map(|field| {
+                finding[field]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("-")
+            });
             match fields[1] {
                 "blocking" => metrics.plan_blocking += 1,
                 "note" => metrics.plan_notes += 1,

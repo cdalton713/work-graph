@@ -26,7 +26,7 @@ import argparse
 import base64
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import difflib
 import hashlib
 import json
@@ -428,7 +428,8 @@ def measure_timeout(root, command, env, cwd, index, ceiling):
                 if marker.exists():
                     pid, started = read(marker)
                     if ready := os.environ.get("WG_TRACE_READY_FILE"):
-                        Path(ready).touch()
+                        # The watchdog in probe_timeouts ends this process group if it must kill the probe.
+                        Path(ready).write_text(str(wg.pid))
                     break
                 assert wg.poll() is None, "wg exited before the selected Orca call"
                 time.sleep(.02)
@@ -887,6 +888,10 @@ def probe_timeouts(runs, expected):
                 stdout, stderr = process.communicate(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
+                # The measured wg runs in its own session (measure_timeout).
+                if measured := ready.exists() and ready.read_text().strip():
+                    with suppress(ProcessLookupError):
+                        os.killpg(int(measured), signal.SIGKILL)
                 try:
                     _, stderr = process.communicate(timeout=5)
                 except subprocess.TimeoutExpired as error:

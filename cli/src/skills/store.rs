@@ -146,9 +146,11 @@ impl Store {
             .collect::<Vec<_>>();
         let replace = match destination.symlink_metadata() {
             Ok(meta) if meta.is_dir() => {
-                if bundled
-                    .iter()
-                    .all(|r| destination.join(&r.name).join("SKILL.md").is_file())
+                // A checkout can change without changing the build's version.
+                if release.commit.is_some()
+                    && bundled
+                        .iter()
+                        .all(|r| destination.join(&r.name).join("SKILL.md").is_file())
                 {
                     fs::set_permissions(&destination, Permissions::from_mode(0o555))?;
                     return Ok(());
@@ -276,5 +278,54 @@ fn remove_tree(path: &Path) -> io::Result<()> {
         fs::remove_dir(path)
     } else {
         fs::remove_file(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reinstall_copies_changes_from_the_source_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("checkout/skills/work-graph");
+        let skill = folder.join("bundled/example");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.bundled.md"), "example skill").unwrap();
+        let edited = skill.join("reference.md");
+        fs::write(&edited, "initial contents").unwrap();
+        let store = Store {
+            home: temp.path().join("home"),
+            root: temp.path().join("home/work-graph"),
+            path: temp.path().join("home/work-graph/skills"),
+        };
+        let release = Release {
+            version: "0.1.0",
+            previous: None,
+            commit: None,
+            copy_from: folder.clone(),
+            folder,
+        };
+        let requirements = [Requirement {
+            name: "example".into(),
+            provider: Provider::Bundled,
+            path: Some("bundled/example".into()),
+            agents: vec![],
+            claude_plugin: None,
+        }];
+        let installed = store.path.join("bundled/0.1.0/example/reference.md");
+        let install = || {
+            store
+                .locked(|| store.bundle(&release, &requirements))
+                .unwrap()
+        };
+        install();
+        let initial = fs::read_to_string(&installed).unwrap();
+        fs::write(&edited, "edited contents").unwrap();
+        install();
+        let refreshed = fs::read_to_string(installed).unwrap();
+        store.locked(|| store.remove()).unwrap();
+        assert_eq!(initial, "initial contents");
+        assert_eq!(refreshed, "edited contents");
     }
 }

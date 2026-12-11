@@ -43,8 +43,58 @@ impl Home {
             stdout,
             stderr,
         } = self.command().args(args).output().unwrap();
-        assert!(status.success(), "{}", String::from_utf8_lossy(&stderr));
+        assert!(
+            status.success(),
+            "{args:?}: {status}\n{}\n{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
         String::from_utf8(stdout).unwrap()
+    }
+
+    fn doctor(&self, args: &[&str]) -> String {
+        // Use the same loopback HTTPS fixture as the doctor parity tests.
+        let out = Command::new("python3")
+            .args(["-I", "-c", r#"
+import hashlib, json, runpy, subprocess, sys
+from pathlib import Path
+from unittest.mock import patch
+
+wg, repo, home, *args = sys.argv[1:]
+home, repo = Path(home), Path(repo)
+fixture = runpy.run_path(str(repo / "tests/cli-parity/services.py"))
+config = home / "config.json"
+config.write_text(json.dumps({"page_url": "https://page.invalid", "tick_roots": []}))
+contract = hashlib.sha256((repo / "skills/work-graph/contract.json").read_bytes()).hexdigest()[:12]
+
+def get(handler):
+    handler.reply({"ok": True, "contract": contract})
+
+def post(handler):
+    handler.rfile.read(int(handler.headers["Content-Length"]))
+    handler.reply({"data": {"viewer": {"id": "me"}}})
+
+with patch.object(fixture["Handler"], "do_GET", get), patch.object(fixture["Handler"], "do_POST", post):
+    with fixture["fixture_service"]() as (tls, _):
+        env = dict(tls, HOME=str(home), PATH=str(home / "bin"), WG_CONFIG=str(config),
+                   ORCA_CLI_COMMAND=str(home / "bin/orca"), WG_LINK="off",
+                   WG_UPDATE="off", WG_TELEMETRY="off")
+        sys.exit(subprocess.run([wg, "doctor", *args], env=env, cwd=home, timeout=20).returncode)
+"#])
+            .arg(env!("CARGO_BIN_EXE_wg"))
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
+            .arg(self.temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "doctor {args:?}: {}\n{}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
     }
 
     fn link(&self, name: &str, target: &Path) -> PathBuf {
@@ -106,6 +156,20 @@ fn first_install_links_both_agents_and_copies_the_source_checkout() {
         }
         assert!(home.path(folder).join("work-graph/SKILL.md").is_file());
     }
+    let status = home.wg(&["skills"]);
+    for agent in ["claude", "codex"] {
+        assert!(status.contains(&format!(
+            "warn egm-* ({agent}): not installed; EGM download is not available in this version"
+        )));
+    }
+}
+
+#[test]
+fn egm_update_and_rollback_report_that_they_are_unavailable() {
+    let home = Home::new();
+    let expected = "EGM updates and rollback are not available in this version.\n";
+    assert_eq!(home.wg(&["skills", "--update"]), expected);
+    assert_eq!(home.wg(&["skills", "--rollback", "egm"]), expected);
 }
 
 #[test]
@@ -242,6 +306,12 @@ fn uninstall_keeps_entries_that_no_longer_match_the_ledger() {
 #[test]
 fn doctor_checks_only_installed_agents_and_adds_only_a_missing_server() {
     let home = Home::new();
+    for tool in ["gh", "st", "orca"] {
+        home.executable(
+            tool,
+            "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"result\":{}}'\n",
+        );
+    }
     home.executable("codex", r#"#!/bin/sh
 printf '%s\n' "$*" >> "$HOME/codex-calls"
 case "$*" in
@@ -256,9 +326,11 @@ case "$*" in
     *) exit 1 ;;
 esac
 "#);
-    let check = home.command().args(["doctor", "--fix"]).output().unwrap();
-    let output = String::from_utf8(check.stdout).unwrap();
+    let output = home.doctor(&["--fix"]);
     assert!(output.contains("ok code-review (codex): wg "), "{output}");
+    assert!(output.contains(
+        "warn egm-* (codex): not installed; EGM download is not available in this version"
+    ));
     assert!(output.contains("ok linear mcp (codex): added; run codex mcp login linear to sign in"));
     assert!(!output.contains("(claude)"));
     let calls = home.path("codex-calls");
@@ -266,8 +338,8 @@ esac
         fs::read_to_string(&calls).unwrap(),
         "mcp list --json\nmcp add linear --url https://mcp.linear.app/mcp\n"
     );
-    let check = home.command().args(["doctor", "--fix"]).output().unwrap();
-    let output = String::from_utf8(check.stdout).unwrap();
+    let output = home.doctor(&["--fix"]);
     assert!(output.contains("ok linear mcp (codex): mcp.linear.app"));
     assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 3);
+    assert!(home.doctor(&[]).contains("warn egm-* (codex):"));
 }

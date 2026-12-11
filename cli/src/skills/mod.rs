@@ -288,6 +288,10 @@ fn status_lines(agents: &[Agent]) -> Result<Lines> {
             match skill.provider {
                 Provider::Stax => external(user.as_deref(), "stax", "run st skills update"),
                 Provider::Orca => external(user.as_deref(), "Orca", "install or update Orca"),
+                Provider::Egm if skill.target.is_none() => (
+                    "warn",
+                    "not installed; EGM download is not available in this version".into(),
+                ),
                 provider => {
                     let label = if provider == Provider::Egm {
                         egm.as_deref().and_then(Path::file_name).map_or_else(
@@ -351,7 +355,7 @@ pub fn command(mut args: impl Iterator<Item = OsString>) -> Option<ExitCode> {
         (Some("--install"), None, None) => install(),
         (Some("--uninstall"), None, None) => uninstall(),
         (Some("--update"), None, None) | (Some("--rollback"), Some(_), None) => {
-            println!("needs P2");
+            println!("EGM updates and rollback are not available in this version.");
             return Some(ExitCode::SUCCESS);
         }
         _ => {

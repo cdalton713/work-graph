@@ -7,6 +7,7 @@ import type { Comment, GraphData, Issue, IssuePatch, IssueRef, Label, Milestone,
 import { serverSite } from "./site.ts";
 import { ANSWERED_LABEL, AUTONOMY_GROUP, type AutonomyLevel, autonomyOf, PAUSED_LABEL, pausedOf, SHARED_LABEL, sharedOf } from "../src/lib/autonomy.ts";
 import { REVIEW_GROUP, type ReviewEffort, reviewLabel, reviewOf } from "../src/lib/review.ts";
+import { PLAN_REVIEW_GROUP, PLAN_REVIEW_LABEL, planReviewOf } from "../src/lib/planReview.ts";
 import { HOLD_LABEL, type Hold, type HoldInput, holdBody, holdFromUpdates, holdOf } from "../src/lib/hold.ts";
 import { linearWorkspace, type Workspace } from "./workspaces.ts";
 import { LinearSignInRequired } from "./linearauth.ts";
@@ -656,7 +657,7 @@ export async function listProjects(teamKey: string): Promise<Project[]> {
     },
   );
   const listed: Project[] = projects
-    .map((p) => ({ id: p.id, name: p.name, url: p.url, status: p.status?.name ?? "", statusType: p.status?.type ?? "", initiative: initiativeOf(p.labels?.nodes), autonomy: autonomyOf(p.labels?.nodes), review: reviewOf(p.labels?.nodes), // The plain marks also come by name: a project can have more labels than the first 20.
+    .map((p) => ({ id: p.id, name: p.name, url: p.url, status: p.status?.name ?? "", statusType: p.status?.type ?? "", initiative: initiativeOf(p.labels?.nodes), autonomy: autonomyOf(p.labels?.nodes), review: reviewOf(p.labels?.nodes), planReview: planReviewOf(p.labels?.nodes), // The plain marks also come by name: a project can have more labels than the first 20.
       paused: pausedOf(p.labels?.nodes) || pausedOf(p.marks?.nodes), shared: sharedOf(p.labels?.nodes) || sharedOf(p.marks?.nodes),
       ...(holdOf(p.labels?.nodes) || holdOf(p.marks?.nodes) ? { hold: null } : {}) }))
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -697,8 +698,13 @@ export function setReviewEffort(projectId: string, level: ReviewEffort, teamKey:
     description: "work-graph: the review effort of each effort (thorough, standard, light). The coordinator follows it; change it on the work-graph page at any time." });
 }
 
-/** Give the project the child `child` of the single-select project label group `group`, and no other child of it. Group and child are made when missing. */
-async function setGroupLabel(projectId: string, teamKey: string, teamScoped: boolean, label: { group: string; child: string; noun: string; description: string }): Promise<void> {
+export function setPlanReview(projectId: string, on: boolean, teamKey: string, teamScoped: boolean): Promise<void> {
+  return setGroupLabel(projectId, teamKey, teamScoped, { group: PLAN_REVIEW_GROUP, child: on ? PLAN_REVIEW_LABEL : null, noun: "plan review label",
+    description: "work-graph: review the plan before worker dispatch." });
+}
+
+/** Set the sole assigned child of a group. A null child removes the group's assignment. */
+async function setGroupLabel(projectId: string, teamKey: string, teamScoped: boolean, label: { group: string; child: string | null; noun: string; description: string }): Promise<void> {
   type RawProjectLabel = { id: string; name: string; isGroup: boolean; retiredAt: string | null; parent: { id: string } | null };
   const info = await gql(`query($id:String!,$k:String!){ project(id:$id){ id teams(first:10){nodes{key}} labels(first:50){nodes{id parent{id}}} }
     teams(first:1,filter:{key:{eq:$k}}){ nodes{id} } }`, { id: projectId, k: teamKey });
@@ -714,18 +720,21 @@ async function setGroupLabel(projectId: string, teamKey: string, teamScoped: boo
   const create = async (input: Record<string, unknown>) =>
     (await gql(`mutation($i:ProjectLabelCreateInput!){ projectLabelCreate(input:$i){ projectLabel{id} } }`, { i: input })).projectLabelCreate.projectLabel.id as string;
   const found = labels.find((l) => l.isGroup && l.name.toLowerCase() === label.group);
-  if (found?.retiredAt) throw new LinearError(`the project label group ${label.group} is retired; restore it in Linear`, 409);
+  if (found?.retiredAt && label.child !== null) throw new LinearError(`the project label group ${label.group} is retired; restore it in Linear`, 409);
+  if (!found && label.child === null) return;
   const group = found?.id ?? await create({ name: label.group, ...owner, isGroup: true, groupType: "singleSelect", description: label.description });
   const child = labels.find((l) => l.parent?.id === group && l.name === label.child);
   if (child?.retiredAt) throw new LinearError(`the ${label.noun} ${label.child} is retired; restore it in Linear`, 409);
-  const childId = child?.id ?? await create({ name: label.child, ...owner, parentId: group });
+  const childId = label.child === null ? null : child?.id ?? await create({ name: label.child, ...owner, parentId: group });
   for (const label of project.labels.nodes) {
     if (label.parent?.id === group && label.id !== childId) {
-      await gql(`mutation($id:String!,$l:String!){ projectRemoveLabel(id:$id, labelId:$l){ success } }`, { id: projectId, l: label.id });
+      const removed = await gql(`mutation($id:String!,$l:String!){ projectRemoveLabel(id:$id, labelId:$l){ success } }`, { id: projectId, l: label.id });
+      if (removed.projectRemoveLabel?.success === false) throw new LinearError("Linear did not remove the project label", 502);
     }
   }
-  if (!project.labels.nodes.some((l) => l.id === childId)) {
-    await gql(`mutation($id:String!,$l:String!){ projectAddLabel(id:$id, labelId:$l){ success } }`, { id: projectId, l: childId });
+  if (childId && !project.labels.nodes.some((l) => l.id === childId)) {
+    const added = await gql(`mutation($id:String!,$l:String!){ projectAddLabel(id:$id, labelId:$l){ success } }`, { id: projectId, l: childId });
+    if (added.projectAddLabel?.success === false) throw new LinearError("Linear did not add the project label", 502);
   }
 }
 

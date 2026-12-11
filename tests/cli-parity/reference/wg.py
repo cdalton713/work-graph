@@ -126,7 +126,7 @@ def agent_setting_errors(settings, field, inherited):
     errors = []
     for role, values in settings.items():
         path = f"{field}.{role}"
-        if role not in AGENT_DEFAULTS:
+        if role not in AGENT_DEFAULTS and role != "reviewer":
             errors.append(f"{path}: unknown role")
         elif not isinstance(values, dict):
             errors.append(f"{path}: must be an object")
@@ -138,7 +138,7 @@ def agent_setting_errors(settings, field, inherited):
                     errors.append(f"{path}.agent: must be claude or codex")
                 elif key != "agent" and not safe_agent_value(value):
                     errors.append(f"{path}.{key}: must be nonempty text with no leading dash, spaces, or control characters")
-            resolved = merge_agent_settings(AGENT_DEFAULTS[role] | inherited.get(role, {}), values)
+            resolved = merge_agent_settings(AGENT_DEFAULTS.get(role, {}) | inherited.get(role, {}), values)
             if resolved.get("effort") and not resolved.get("model"):
                 errors.append(f"{path}.effort: needs a model")
     return errors
@@ -146,9 +146,9 @@ def agent_setting_errors(settings, field, inherited):
 
 def resolve_agent(plan, role, agent=None, model=None, effort=None, row=None):
     if row and any(row.get(field) for field in ("dispatch", *AGENT_FIELDS)):
-        settings = AGENT_DEFAULTS[role] | {field: row[field] for field in AGENT_FIELDS if field in row}
+        settings = AGENT_DEFAULTS.get(role, {}) | {field: row[field] for field in AGENT_FIELDS if field in row}
     else:
-        settings = AGENT_DEFAULTS[role] | CONFIG.get("agents", {}).get(role, {})
+        settings = AGENT_DEFAULTS.get(role, {}) | CONFIG.get("agents", {}).get(role, {})
         settings = merge_agent_settings(settings, plan.get("effort", {}).get("agents", {}).get(role, {}))
     flags = {field: value for field, value in zip(AGENT_FIELDS, (agent, model, effort)) if value is not None}
     settings = merge_agent_settings(settings, flags)
@@ -2023,7 +2023,8 @@ def setup_labels_contract():
         "workspace_issue_labels": [ANSWERED_LABEL],
         "workspace_label_groups": {"agent": list(AGENT_LABELS)},
         "project_label_groups": {INITIATIVE_GROUP: [], AUTONOMY_GROUP: list(AUTONOMY_LEVELS),
-                                 REVIEW_GROUP: [review_label(level) for level in REVIEW_LEVELS]},
+                                 REVIEW_GROUP: [review_label(level) for level in REVIEW_LEVELS],
+                                 "plan-review": ["plan-review:on"]},
         "project_labels": [PAUSED_LABEL, "shared"],
     }
 
@@ -2392,7 +2393,7 @@ CARD_FOOTER = "Generated from plan.json by `wg load`. Change plan.json, not this
 CARD_PLAN_FIELDS = ("key", "kind", "phase", "lane", "role")
 # `code_done` comes from `code_done_head`. `wave` and `next` are the last result of `wg next` (see `publish`).
 CARD_RUN_FIELDS = ("branch", "pr", "review", "merge_review", "state", "job", "started_at", "soak_until",
-                   "code_done", "wave", "next")
+                   "code_done", "wave", "next", "graph_review_state", "readiness_review_state")
 
 
 def card_data(n, row=None):
@@ -2796,6 +2797,184 @@ def review_effort_lines(plan_dir, plan):
     return [("note", f"review @effort -: {level}")]
 
 
+PLAN_REVIEW_PREFIXES = ("graph_seen", "graph_review_", "graph_phases", "graph_edges",
+                        "readiness_", "plan_finding_", "plan_review_", "reviewer_")
+
+
+def plan_review_labels(project_id):
+    return gql("query($id:String!){project(id:$id){labels(first:50){nodes{id name parent{name}}}}}",
+               {"id": project_id})["project"]["labels"]["nodes"]
+
+
+def plan_review_label(labels):
+    return next((label for label in labels if (label.get("parent") or {}).get("name", "").lower() == "plan-review"
+                 and label["name"] == "plan-review:on"), None)
+
+
+def set_plan_review_mode(effort, level):
+    effort["plan_review_seen"] = level
+    if level == "off":
+        for key in list(effort):
+            if key.startswith(("graph_review_", "readiness_review_", "readiness_text_")):
+                effort.pop(key)
+            elif key.startswith("plan_finding_") and plan_review_holds(effort[key]):
+                effort[key]["state"] = "disabled"
+
+
+def plan_review_command(plan_dir, plan, level):
+    with plan_lock(plan_dir):
+        km = load_keymap(plan_dir)
+        project = (km.get("project") or {}).get("id")
+        if not project:
+            die("keymap.json has no project; run wg load --apply first, then wg plan-review")
+        assigned = plan_review_label(plan_review_labels(project))
+        current = "on" if assigned else "off"
+        wanted = level or current
+        if wanted != current:
+            if wanted == "on":
+                sync_project_label("plan-review", "work-graph: review the plan before worker dispatch.",
+                                   "plan review", team_info(plan_team(plan))[0], project,
+                                   "plan-review:on", True, [], team_scoped=team_labels(plan))
+            else:
+                result = gql("mutation($id:String!,$l:String!){projectRemoveLabel(id:$id,labelId:$l){success}}",
+                             {"id": project, "l": assigned["id"]})
+                if not result["projectRemoveLabel"]["success"]:
+                    die("could not remove project label")
+        print(f"plan review {wanted}" + (f" (was {current})" if wanted != current else ""))
+        set_plan_review_mode(run_rows(km)["effort"], wanted)
+        save_keymap(plan_dir, km)
+    return 0
+
+
+def plan_review_lines(plan_dir):
+    with plan_lock(plan_dir):
+        km = load_keymap(plan_dir)
+        effort = run_rows(km)["effort"]
+        level = "on" if plan_review_label(plan_review_labels(km["project"]["id"])) else "off"
+        old = effort.get("plan_review_seen")
+        set_plan_review_mode(effort, level)
+        save_keymap(plan_dir, km)
+    lines = [("note", f"plan-review @effort -: {level}")]
+    if old and old != level:
+        lines.insert(0, ("do", f"plan-review @effort -: {HUMAN} set plan review to {level} (was {old}); "
+                               "report the change in the next status line and follow the review actions"))
+    return lines
+
+
+def plan_review_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def plan_review_digests(plan, km):
+    effort = run_rows(km)["effort"]
+    nodes = {n["key"]: n for n in plan["nodes"]}
+    for key, node in nodes.items():
+        if key not in km["nodes"]:
+            continue
+        structure = {f: node.get(f) for f in ("kind", "phase", "lane", "role", "by")}
+        structure["incoming"] = sorted({e["to"] for e in plan["edges"] if e["from"] == key})
+        structure["outgoing"] = sorted({e["from"] for e in plan["edges"] if e["to"] == key})
+        content = {"acceptance": node.get("acceptance"), "owns": sorted(set(node.get("owns", []))),
+                   "shares": sorted(set(node.get("shares", [])))}
+        km["nodes"][key]["digest"] = {"structure": plan_review_digest(structure), "text": plan_review_digest(content)}
+    phases = {}
+    for phase in plan["phases"]:
+        key = str(phase["key"])
+        points = {kind.replace("-", "_"): next((n["key"] for n in nodes.values()
+                  if str(n["phase"]) == key and n["kind"] == kind), None)
+                  for kind in ("merge-point", "ship-point")}
+        phases[key] = plan_review_digest({"target": phase.get("target"), "soak": phase.get("soak"), **points})
+    effort["graph_phases"] = ",".join(f"{key}:{phases[key]}" for key in sorted(phases))
+    effort["graph_edges"] = sorted({(e["from"], e["to"], str(nodes[e["from"]]["phase"]), str(nodes[e["to"]]["phase"]))
+                                    for e in plan["edges"] if str(nodes[e["from"]]["phase"]) != str(nodes[e["to"]]["phase"])})
+
+
+def plan_review_holds(finding):
+    return (finding.get("severity") == "blocking" and not finding.get("closed")
+            and finding.get("state") in ("open", "fix", "contest"))
+
+
+def plan_review_gate(plan, km, rows, key=None):
+    effort = run_rows(km)["effort"]
+    if effort.get("plan_review_seen") != "on":
+        return None
+    # Keymaps created by earlier versions have no digests until their first load.
+    current = copy.deepcopy(km)
+    plan_review_digests(plan, current)
+    loaded = run_rows(current)["effort"]
+    nodes = {node["key"]: node for node in plan["nodes"]}
+    findings = {f.removeprefix("plan_finding_"): value for f, value in effort.items()
+                if f.startswith("plan_finding_") and plan_review_holds(value)}
+
+    def changed(k, digest, field):
+        mapped = km["nodes"].get(k, {}).get("digest") or current["nodes"].get(k, {}).get("digest", {})
+        return not mapped or rows.get(k, {}).get(field) != mapped.get(digest)
+
+    for kind in ("graph", "readiness") if key is not None else ("graph",):
+        prefix = f"{kind}_review_"
+        state = effort.get(prefix + "state")
+        round_number = effort.get(prefix + "round", 1)
+        active = {i: f for i, f in findings.items() if f["kind"] == kind}
+        if effort.get(prefix + "cycle_state") == "running" and state != "reported":
+            if key is not None and key not in effort.get(prefix + "scope", []):
+                continue
+            detail = f"{kind} review round {round_number}"
+            waiting = None
+            for part in (prefix, "readiness_text_") if kind == "readiness" else (prefix,):
+                if effort.get(part + "part_reported"):
+                    continue
+                started = effort.get(part + "started_at")
+                if not started:
+                    return ("do", f"{kind}-review @effort: resume {detail}")
+                age = max(0, int((utc_now() - parse_utc(started)).total_seconds()))
+                if age >= CONFIG.get("plan_review_minutes", 30) * 60:
+                    attempt = effort.get(part + "attempt")
+                    if attempt == "fallback":
+                        return ("wait", f"human @effort: {detail} did not finish (3 workers)")
+                    if attempt == "retry" and effort.get("autonomy_seen") == "supervised":
+                        return ("wait", f"human @effort: {detail} did not finish (2 workers)")
+                    return ("do", f"plan-review-{'fallback' if attempt == 'retry' else 'retry'} @effort: {detail}")
+                waiting = waiting or ("wait", f"plan-reviewer @effort: {detail}, dispatch {effort[part + 'dispatch']}, {age // 60}m")
+            return waiting or ("wait", f"plan-reviewer @effort: {detail}, recording reports")
+        if state == "reported":
+            scope = ({k for f in active.values() for k in f["nodes"]}
+                     if round_number == 1 and all(f["state"] != "open" for f in active.values()) else set())
+            round_number = 2
+        elif kind == "graph":
+            round_number = 1
+            delta = {k for k in nodes if changed(k, "structure", "graph_seen")}
+            scope = set(delta)
+            for edge in plan["edges"]:
+                if edge["from"] in delta or edge["to"] in delta:
+                    scope.update((edge["from"], edge["to"]))
+            phases = {str(nodes[k]["phase"]) for k in scope if nodes[k]["kind"] in ("merge-point", "ship-point", "ops")}
+            phases.update(entry.split(":")[0] for entry in loaded["graph_phases"].split(",")
+                          if entry not in effort.get("graph_phases_seen", "").split(","))
+            edges = set(map(tuple, loaded["graph_edges"])) ^ set(map(tuple, effort.get("graph_edges_seen", [])))
+            phases.update(phase for edge in edges for phase in edge[2:])
+            scope.update(k for k, node in nodes.items() if str(node["phase"]) in phases)
+        else:
+            round_number = 1
+            scope = {k for k in effort.get("wave", "").split(",") if k in nodes
+                     and nodes[k]["kind"] in ("task", "spike") and not rows.get(k, {}).get("dispatch")
+                     and changed(k, "text", "readiness_seen")}
+        if scope and (key is None or key in scope):
+            reviewer = resolve_agent(plan, "reviewer").get("agent")
+            writer = resolve_agent(plan, "coordinator").get("agent", "codex")
+            agent = reviewer or writer
+            summary = f"{len(scope)} nodes" if kind == "graph" else ",".join(sorted(scope))
+            return ("do", f"{kind}-review @effort round {round_number}: {summary}, agent {agent}")
+        ids = [i for i, finding in active.items() if key in finding["nodes"]]
+        if ids:
+            return ("do", f"plan-finding {key} {km['nodes'][key]['identifier']}: {','.join(ids)}")
+    if key is not None and effort.get("autonomy_seen") == "supervised":
+        row = rows.get(key, {})
+        approval = plan_review_digest([row.get(k) for k in ("graph_seen", "readiness_seen", "readiness_description")])
+        if row.get("readiness_approved") != approval:
+            return ("wait", f"human {key} {km['nodes'][key]['identifier']}: approve the graph and readiness review before dispatch")
+    return None
+
+
 def project_entries(project_id, connection, fields):
     after = None
     while True:
@@ -3180,6 +3359,8 @@ def load(plan_dir, plan, apply, prune, adopt=False):
     if not collab:
         print("\n".join(changes) or "no changes to nodes")
     _sort(km, plan, nodes)
+    plan_review_digests(plan, km)
+    save_progress()
     if collab:
         if hashlib.sha256(raw).hexdigest() != plan_file_sha(plan_dir):
             raise ReadError("plan.json changed during wg load; check the change and run wg load --apply again")
@@ -3326,11 +3507,14 @@ def contract():
                            "autonomy_levels": list(AUTONOMY_LEVELS), "autonomy_default": AUTONOMY_DEFAULT,
                            "review_group": REVIEW_GROUP, "review_prefix": REVIEW_PREFIX,
                            "review_levels": list(REVIEW_LEVELS), "review_default": REVIEW_DEFAULT,
-                           "paused": PAUSED_LABEL},
+                           "paused": PAUSED_LABEL, "plan_review_group": "plan-review", "plan_review_prefix": "plan-review:",
+                           "plan_review_levels": ["on"], "plan_review_default": "off"},
         "card": {"prefix": "**work-graph node card**", "footers": [CARD_FOOTER, EMPTY_CARD],
                  "fields": [*CARD_PLAN_FIELDS, *CARD_RUN_FIELDS], "samples": cards},
         "status_doc": {"title": STATUS_DOC, "fields": ["status", "wave", "lines", "at", "ran", "wait_interval", "contract", "agents"],
-                       "note_verbs": {"metrics": list(METRICS_NOTE_FIELDS)}},
+                       "note_verbs": {"metrics": list(METRICS_NOTE_FIELDS), "plan-review": ["on", "off"]},
+                       "plan_review_verbs": ["plan-review", "graph-review", "readiness-review", "plan-reviewer",
+                                             "plan-finding", "plan-review-retry", "plan-review-fallback"]},
         "statuses": list(CONTRACT_STATUSES),
         "satisfied": edges,
         "link": {"version": LINK_VERSION, "path": "/api/link", "to_coordinator": list(LINK_TO_COORDINATOR),
@@ -3946,6 +4130,8 @@ def run_set(plan_dir, plan, key, assignments):
         row = copy.deepcopy(row)
     fields = parse_fields(assignments)
     for field in fields:
+        if field.startswith(PLAN_REVIEW_PREFIXES):
+            die(f"{field} is owned by wg plan-review", 1)
         if host != "orca" and field in ("host", "binding"):
             die(f"invalid run field: {field}")
     if fields.get("approved"):
@@ -4923,6 +5109,8 @@ def next_lines(plan_dir, plan, tolerant=False, *, inputs=None, triage=None, curr
     order = topo_order(plan)
     tasks = [k for k in order if nodes[k]["kind"] == "task"]
     lines, idle = [], []
+    if graph_review := plan_review_gate(plan, km, rows):
+        lines.append(graph_review)
     for k, row in rows.items():
         if row.get("soak_until"):
             soak_end(k, row["soak_until"])
@@ -4931,6 +5119,10 @@ def next_lines(plan_dir, plan, tolerant=False, *, inputs=None, triage=None, curr
         print(f"warn next: {text}", file=sys.stderr, flush=True)
 
     def add(level, verb, k, detail=""):
+        if verb == "dispatch" and (gate := plan_review_gate(plan, km, rows, k)):
+            if gate not in lines:
+                lines.append(gate)
+            return
         ident = km["nodes"].get(k, {}).get("identifier", "-")
         lines.append((level, f"{verb} {k} {ident}" + (f": {detail}" if detail else "")))
 
@@ -7112,6 +7304,13 @@ EXPLAIN = {
     "relay": "send the human's reply to the worker yourself",
     "replied": "wg next sent the human's reply to the worker",
     "autonomy": "the autonomy level, or a change of it",
+    "plan-review": "the plan-review level, or a change of it",
+    "graph-review": "start a fresh graph reviewer",
+    "readiness-review": "start fresh code and text reviewers for the wave",
+    "plan-reviewer": "wait for a plan reviewer",
+    "plan-finding": "settle a blocking plan finding",
+    "plan-review-retry": "retry a reviewer after its time limit",
+    "plan-review-fallback": "start a reviewer of the coordinator's agent",
     "paused": "the human paused the effort",
     "resumed": "the human resumed the effort",
     "agents": "the human set the agents of the effort on the page",
@@ -7198,6 +7397,7 @@ def next_command(plan_dir, plan, wait, interval, copy=False, everything=False):
                 extra = answers + [line for line in extra if not (line[0] == "do" and line[1].split(":", 1)[0] in marked)]
                 # Before next_lines: a new review effort applies to the lines of this same wg next.
                 reviews = review_effort_lines(plan_dir, plan)
+                plan_reviews = plan_review_lines(plan_dir)
                 options = {"current_claims": current} if current is not None else {}
                 head, lines = next_lines(plan_dir, plan, tolerant=wait, **options)
                 if head == CLAIMS_UNAVAILABLE:
@@ -7208,7 +7408,7 @@ def next_command(plan_dir, plan, wait, interval, copy=False, everything=False):
                          and line_key(line[1], held_keys)[0])]
                 lines = paused_lines(plan_dir, plan, extra + lines) + page_contract_note(plan_dir, plan) + health_lines(plan_dir)
                 if head != COMPLETE:
-                    lines = autonomy_lines(plan_dir, plan) + reviews + lines
+                    lines = autonomy_lines(plan_dir, plan) + reviews + plan_reviews + lines
                 done = not wait or head == COMPLETE or any(level == "do" for level, _ in lines)
                 if link:
                     flush_writes(plan_dir, plan, link)
@@ -7476,7 +7676,7 @@ HEALTH_KINDS = {"status": "offTrack", "connection": "offTrack", "stale-human": "
 HEALTH_STALE_HOURS = {"stale-human": HEALTH_STALE_HUMAN, "stale-review": HEALTH_STALE_REVIEW}
 # Run row fields of @effort that a check, the page contract cache, a notice, or a level read change: an entry
 # with only these fields is not a change of the effort.
-HEALTH_QUIET = re.compile(r"(health\w*|page_contract\w*|notified_\d+|notify_failed_\d+|paused_seen|autonomy_seen)")
+HEALTH_QUIET = re.compile(r"(health\w*|page_contract\w*|notified_\d+|notify_failed_\d+|paused_seen|autonomy_seen|plan_review_seen)")
 
 
 def health_rank(value):
@@ -11162,6 +11362,7 @@ def cli_parser():
     add(sub, "evidence").add_argument("key")
     add(sub, "autonomy").add_argument("level", nargs="?", choices=AUTONOMY_LEVELS)
     add(sub, "review-effort").add_argument("level", nargs="?", choices=REVIEW_LEVELS)
+    add(sub, "plan-review").add_argument("level", nargs="?", choices=("on", "off"))
     add(sub, "verify").add_argument("key")
     o = sub.add_parser("owns").add_subparsers(dest="mode", required=True)
     add(o, "overlap").add_argument("keys", nargs="+")
@@ -11295,6 +11496,8 @@ def run_command(ns, d, plan, given):
         return autonomy_command(d, plan, ns.level)
     if ns.cmd == "review-effort":
         return review_effort_command(d, plan, ns.level)
+    if ns.cmd == "plan-review":
+        return plan_review_command(d, plan, ns.level)
     if ns.cmd == "verify":
         return verify(d, plan, ns.key)
     if ns.mode == "overlap":

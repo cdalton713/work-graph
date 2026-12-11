@@ -67,6 +67,12 @@ elif sys.argv[1:3]==['worktree','rm']:
     key=sys.argv[4].removeprefix('id:')
     f.write_text(json.dumps([r for r in json.loads(f.read_text()) if r['id']!=key]))
     print('{"result":{}}')
+elif sys.argv[1:3]==['agent','installed']:
+    print('{"ok":true,"result":{"agents":[{"id":"claude"},{"id":"codex"}]}}')
+elif sys.argv[1:3]==['orchestration','worker-start']:
+    spec=Path(sys.argv[sys.argv.index('--spec-file')+1])
+    assert spec.read_text().startswith("WG-PLAN-REVIEW ")
+    print(json.dumps({'ok': True, 'result': {'dispatchId': spec.stem}}))
 else:
     sys.exit(1)
 """)
@@ -148,9 +154,13 @@ else:
             data = {"issues": page([dict(issues[uid], relations=page(
                 {"id": a+b, "type": "blocks", "relatedIssue": {"id": b}}
                 for a, b in links if a == uid)) for uid in v["ids"]])}
+        elif "issues(first:$limit," in q:
+            data = {"issues": page({"id": uid, "description": "Test the change."} for uid in v["ids"])}
         elif "commentCreate(" in q:
             comments.append(v["i"]["body"])
             data = {"commentCreate": {"success": True, "comment": {"id": str(len(comments))}}}
+        elif "commentUpdate(" in q:
+            data = {"commentUpdate": {"success": True, "comment": {"id": v["id"]}}}
         elif "issueRelationCreate(" in q:
             pair = (v["i"]["issueId"], v["i"]["relatedIssueId"])
             assert pair not in links
@@ -245,7 +255,8 @@ else:
         (wgd(work) / "keymap.json").write_text(json.dumps(km))
         for verb, default, levels in [
                 ("autonomy", "standard", ["full", "supervised", "standard"]),
-                ("review-effort", "thorough", ["light", "standard", "thorough"])]:
+                ("review-effort", "thorough", ["light", "standard", "thorough"]),
+                ("plan-review", "off", ["on", "off"])]:
             title = verb.replace("-", " ")
             assert run(verb) == f"{title} {default}\n"
             for level in levels:
@@ -305,6 +316,62 @@ else:
             assert "refused to archive EX-2" in warnings and "fixture archive interruption" in warnings
             (wgd(work) / "keymap.json").write_bytes(original)
             (wgd(work) / "journal.jsonl").write_bytes(saved_journal)
+            before = len(outcomes)
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                            "commit", "--no-verify", "--allow-empty", "-qm", "Fixture"], cwd=work, check=True)
+            subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=work, check=True)
+            (wgd(work) / "PLAN.md").write_text("# Fixture\n")
+            keymap_path = wgd(work) / "keymap.json"
+            km = json.loads(original)
+            km["run"]["effort"]["wave"] = "a"
+            km["run"]["nodes"]["a"].pop("dispatch", None)
+            keymap_path.write_text(json.dumps(km))
+            run("plan-review", "on")
+            run("plan-review", "start", "graph", "--run")
+            graph = json.loads(keymap_path.read_bytes())["run"]["effort"]
+            assert graph["graph_review_dispatch"] == "plan-review-graph-1"
+            assert graph["reviewer_jobs"] == 1
+            scope = graph["graph_review_scope"]
+            report = wgd(work) / "evidence" / "plan-review" / "graph-1.json"
+            content = {"kind": "graph", "part": "graph", "round": 1, "scope": scope, "covered": scope, "findings": []}
+            args = ("result", "graph", "--dispatch", graph["graph_review_dispatch"], "--report", str(report))
+            report.write_text(json.dumps(content))
+            run("plan-review", *args[:3], "wrong-dispatch", *args[4:], code=2)
+            assert "does not match a running dispatch" in outcomes[-1][2]
+            report.write_text(json.dumps(content | {"covered": scope[1:]}))
+            run("plan-review", *args, code=2)
+            assert "does not cover" in outcomes[-1][2]
+            report.write_text(json.dumps(content))
+            spec = wgd(work) / "specs" / "plan-review-graph-1.md"
+            body = spec.read_bytes()
+            spec.write_bytes(body + b"changed")
+            run("plan-review", *args, code=2)
+            assert "spec changed" in outcomes[-1][2]
+            spec.write_bytes(body)
+            changed = work / "extra"
+            changed.write_text("reviewer changed the checkout")
+            run("plan-review", *args, code=2)
+            assert "worktree or plan changed" in outcomes[-1][2]
+            changed.unlink()
+            run("plan-review", *args)
+            assert json.loads(keymap_path.read_bytes())["run"]["effort"]["graph_review_state"] == "clean"
+            run("plan-review", "start", "readiness", "--run")
+            for part, suffix in [("code", ""), ("text", "-text")]:
+                path = report.with_name(f"readiness-1{suffix}.json")
+                path.write_text(json.dumps({"kind": "readiness", "part": part, "round": 1,
+                                            "scope": ["a"], "covered": ["a"], "findings": []}))
+                run("plan-review", "result", "readiness", "--dispatch", f"plan-review-readiness-1{suffix}", "--report", str(path))
+                current = json.loads(keymap_path.read_bytes())["run"]
+                assert bool(current["nodes"]["a"].get("readiness_seen")) == (part == "text")
+            assert current["effort"]["readiness_review_state"] == "clean"
+            assert current["effort"]["reviewer_jobs"] == 3
+            run("plan-review", "off")
+            assert "readiness_review_state" not in json.loads(keymap_path.read_bytes())["run"]["effort"]
+            if (wgd(work) / "journal.1.jsonl").exists():
+                (wgd(work) / "journal.1.jsonl").unlink()
+            keymap_path.write_bytes(original)
+            (wgd(work) / "journal.jsonl").write_bytes(saved_journal)
+            del outcomes[before:]
     def stable(value):
         if isinstance(value, dict):
             return {k: stable(v) for k, v in value.items() if k != "time"}

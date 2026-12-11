@@ -112,7 +112,7 @@ def help_flags(help_text):
     return sorted(set(flags))
 
 
-NATIVE_ONLY = {"update", "mail", "host"}
+NATIVE_ONLY = {"update", "skills", "mail", "host"}
 
 
 def main():

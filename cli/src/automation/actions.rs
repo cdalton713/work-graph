@@ -88,11 +88,8 @@ fn pr_action(
     let level = effort["review_seen"].as_str().unwrap_or("thorough");
     let rounds = count(&row["review_round"]);
     let round = || {
-        let other = match text(&row["agent"]) {
-            "codex" => ", agent claude",
-            "claude" => ", agent codex",
-            _ => "",
-        };
+        let other = workflow::plan_review::reviewer_agent(text(&row["agent"]), |_| true)
+            .map_or_else(String::new, |(agent, _)| format!(", agent {agent}"));
         format!("{tag} round {}{other}", rounds + 1)
     };
     let review = || {
@@ -379,6 +376,17 @@ impl Actions {
         let status = |key: &str| snap.statuses.get(key).map(String::as_str).unwrap_or("");
         let km = crate::host::view(&e.km);
         let rows = &km["run"]["nodes"];
+        let config = e.install.config.settings();
+        let review_gate = workflow::plan_review::Gate::read(e.install, &e.plan, &km)?;
+        if let Some((level, line)) = review_gate
+            .as_ref()
+            .and_then(|gate| gate.graph_line(&km, config))
+        {
+            out.lines.push((level.into(), line));
+        }
+        let plan_findings = review_gate
+            .as_ref()
+            .map_or_else(BTreeMap::new, |gate| gate.finding_lines(&km));
         let role = out.current_claims.as_ref().and_then(|c| c["role"].as_str());
         let gates = claims_state.gates;
         let runners = claims_state.runners;
@@ -415,6 +423,9 @@ impl Actions {
                 .unwrap_or_default();
             let marked = labels.iter().any(|l| l["name"] == "reviewed");
             let ident = entry["identifier"].as_str().unwrap_or("-");
+            if let Some(line) = plan_findings.get(key) {
+                out.lines.push(("do".into(), line.clone()));
+            }
             if let Some((level, msg)) = gates.get(key) {
                 let runner = runners.get(key);
                 let wait_label = runner.map(|r| {
@@ -720,6 +731,23 @@ impl Actions {
                 continue;
             };
             let (level, verb, detail) = action;
+            if verb == "dispatch"
+                && let Some((level, line)) = review_gate
+                    .as_ref()
+                    .and_then(|gate| gate.line(&km, config, key, ident))
+                    .or_else(|| workflow::plan_review::approval_needed(&km, key).then(|| (
+                        "wait",
+                        format!("human {key} {ident}: approve the graph and readiness review before dispatch"),
+                    )))
+            {
+                if level == "wait" && line.starts_with("human ") {
+                    out.members.insert(text(&entry["id"]).into(), json!({"issue":ident,"reason":line}));
+                }
+                if !out.lines.iter().any(|(_, prior)| prior == &line) {
+                    out.lines.push((level.into(), line));
+                }
+                continue;
+            }
             if verb == "merge" {
                 out.members.remove(text(&entry["id"]));
             }

@@ -105,7 +105,7 @@ pub fn validate_agents(settings: &Value) -> io::Result<()> {
         .ok_or_else(|| invalid("agents: must be an object"))?
     {
         let path = format!("agents.{role}");
-        if !matches!(role.as_str(), "worker" | "coordinator") {
+        if !matches!(role.as_str(), "worker" | "coordinator" | "reviewer") {
             errors.push(format!("{path}: unknown role"));
             continue;
         }
@@ -148,7 +148,13 @@ fn has_value(v: &Value) -> bool {
 
 fn resolved_agents(config: &Value, plan: &Value) -> io::Result<Value> {
     let mut roles = json!({"coordinator":{},"worker":{"agent":"codex"}});
-    for role in ["coordinator", "worker"] {
+    for role in ["coordinator", "worker", "reviewer"] {
+        if role == "reviewer" && config.get(role).is_none() && plan.get(role).is_none() {
+            continue;
+        }
+        if role == "reviewer" {
+            roles[role] = json!({});
+        }
         let result = &mut roles[role];
         if let Some(settings) = config.get(role) {
             overlay(result, settings)?;
@@ -203,6 +209,12 @@ fn parse_skill_settings(skills: &Value) -> io::Result<SkillSettings> {
 }
 
 fn validate(config: &Value) -> io::Result<()> {
+    if config.get("plan_review_minutes").is_some_and(|v| {
+        !v.as_u64()
+            .is_some_and(|n| (1..=i64::MAX as u64 / 60).contains(&n))
+    }) {
+        return Err(invalid("plan_review_minutes must be a positive integer"));
+    }
     for (field, source) in std::iter::once(("page_url".to_owned(), config)).chain(
         config["workspaces"]
             .as_array()
@@ -399,6 +411,10 @@ impl Config {
 
     pub fn settings(&self) -> &Value {
         &self.values
+    }
+
+    pub(crate) fn agents(&self, plan: &Value) -> io::Result<Value> {
+        resolved_agents(&self.values["agents"], &plan["effort"]["agents"])
     }
 
     pub fn discover() -> io::Result<Self> {

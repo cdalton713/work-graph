@@ -29,6 +29,8 @@ usage effort --json --all
 evidence effort missing
 autonomy effort
 review-effort effort
+plan-review effort
+run set effort a graph_seen=value
 verify effort missing
 owns overlap effort a merge
 owns diff effort missing main

@@ -99,6 +99,20 @@ fn show(p: &Value, run: &Value, args: &[String]) -> Result<u8> {
     }
     Ok(0)
 }
+const OWNED_FIELDS: &[(&str, &[&str])] = &[(
+    "plan-review",
+    &[
+        "graph_seen",
+        "graph_review_",
+        "graph_phases",
+        "graph_edges",
+        "readiness_",
+        "plan_finding_",
+        "plan_review_",
+        "reviewer_",
+    ],
+)];
+
 fn set(
     row: &mut Value,
     dir: &Path,
@@ -111,6 +125,12 @@ fn set(
     let mut fields = json!({});
     for a in args {
         let (f, v) = a.split_once('=').unwrap_or((a, ""));
+        if let Some((verb, _)) = OWNED_FIELDS
+            .iter()
+            .find(|(_, prefixes)| prefixes.iter().any(|prefix| f.starts_with(prefix)))
+        {
+            return Err(failed(format!("{f} is owned by wg {verb}")));
+        }
         if !a.contains('=')
             || (host != "orca" && matches!(f, "host" | "binding"))
             || !f.starts_with(|c: char| c.is_ascii_lowercase())

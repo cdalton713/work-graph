@@ -7,7 +7,7 @@ pub trait CardWriter {
     fn write(&mut self, issue: &str, previous_id: Option<&str>, body: &str) -> io::Result<String>;
 }
 pub(super) const PLAN_FIELDS: [&str; 5] = ["key", "kind", "phase", "lane", "role"];
-pub(super) const RUN_FIELDS: [&str; 11] = [
+pub(super) const RUN_FIELDS: [&str; 13] = [
     "branch",
     "pr",
     "review",
@@ -19,6 +19,8 @@ pub(super) const RUN_FIELDS: [&str; 11] = [
     "code_done",
     "wave",
     "next",
+    "graph_review_state",
+    "readiness_review_state",
 ];
 pub(super) const PREFIX: &str = "**work-graph node card**";
 pub(super) const FOOTER: &str =

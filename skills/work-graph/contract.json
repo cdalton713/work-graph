@@ -99,6 +99,9 @@
         "review:thorough",
         "review:standard",
         "review:light"
+      ],
+      "plan-review": [
+        "plan-review:on"
       ]
     },
     "project_labels": [
@@ -143,7 +146,13 @@
       "light"
     ],
     "review_default": "thorough",
-    "paused": "paused"
+    "paused": "paused",
+    "plan_review_group": "plan-review",
+    "plan_review_prefix": "plan-review:",
+    "plan_review_levels": [
+      "on"
+    ],
+    "plan_review_default": "off"
   },
   "card": {
     "prefix": "**work-graph node card**",
@@ -167,7 +176,9 @@
       "soak_until",
       "code_done",
       "wave",
-      "next"
+      "next",
+      "graph_review_state",
+      "readiness_review_state"
     ],
     "samples": [
       {
@@ -273,8 +284,21 @@
         "reviewer_jobs",
         "reviewer_minutes",
         "reviewer_tokens"
+      ],
+      "plan-review": [
+        "on",
+        "off"
       ]
-    }
+    },
+    "plan_review_verbs": [
+      "plan-review",
+      "graph-review",
+      "readiness-review",
+      "plan-reviewer",
+      "plan-finding",
+      "plan-review-retry",
+      "plan-review-fallback"
+    ]
   },
   "statuses": [
     "Todo",

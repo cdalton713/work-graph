@@ -1142,6 +1142,17 @@ the [Vercel settings table](#vercel).
 Checks of a viewer: `GET /healthz` gives `{"ok":true}`; `GET /api/config` gives `"readOnly":true,"auth":true`;
 `GET /api/projects` without a session gives 401; a `POST` to any API path gives 405.
 
+## Plan review
+
+The project owner can turn on **Plan review** from the page or run
+`wg plan-review <plan-dir> on`. It is off by default.
+Graph review checks plan structure after a load. Readiness review checks
+wave nodes before dispatch. Follow the actions from `wg next` and see the
+[plan review reference](skills/work-graph/references/plan-review.md) for
+recording results, settling findings, and recovering a reviewer.
+The optional config field `plan_review_minutes` sets the time limit per
+reviewer job. The default is 30 minutes.
+
 ## The contract between `wg` and the page
 
 `skills/work-graph/contract.json` holds the status names, the node card format, the link protocol, and the rule

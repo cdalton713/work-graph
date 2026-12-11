@@ -657,6 +657,9 @@ pub(super) fn load(
             }
         }
         println!("sort order: {moved} issue(s) updated");
+        super::plan_review::store_digests(plan, &mut km);
+        super::plan_review::record_load(dir, &mut km)?;
+        save(&km)?;
         if let Some(sha) = sha {
             if plan_sha()? != sha {
                 return Err("plan.json changed during wg load; check the change and run wg load --apply again".into());

@@ -142,7 +142,8 @@ fn shared(keymap: &Value) -> bool {
     keymap["collab"].as_object().is_some_and(|m| !m.is_empty())
 }
 
-mod levels;
+pub(crate) mod levels;
+pub(crate) mod plan_review;
 
 pub(crate) use settings::agent as write_agent_settings;
 pub(crate) use transition::{Workflow, move_node};

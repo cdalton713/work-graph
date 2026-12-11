@@ -6,50 +6,70 @@ use crate::state::{PlanLock, load_keymap};
 use std::path::Path;
 
 #[derive(Clone, Copy)]
-pub(super) enum Level {
+pub(crate) enum Level {
     Autonomy,
     Review,
+    PlanReview,
 }
 
 impl Level {
-    fn group(self) -> &'static str {
+    pub(crate) fn group(self) -> &'static str {
         match self {
             Self::Autonomy => "autonomy",
             Self::Review => "review",
+            Self::PlanReview => "plan-review",
         }
     }
     fn noun(self) -> &'static str {
         match self {
             Self::Autonomy => "autonomy",
             Self::Review => "review effort",
+            Self::PlanReview => "plan review",
         }
     }
-    fn verb(self) -> &'static str {
+    pub(crate) fn verb(self) -> &'static str {
         match self {
             Self::Autonomy => "autonomy",
             Self::Review => "review-effort",
+            Self::PlanReview => "plan-review",
         }
     }
-    fn default(self) -> &'static str {
+    pub(crate) fn default(self) -> &'static str {
         match self {
             Self::Autonomy => "standard",
             Self::Review => "thorough",
+            Self::PlanReview => "off",
         }
     }
     fn label(self, level: &str) -> String {
         match self {
             Self::Autonomy => level.into(),
             Self::Review => format!("review:{level}"),
+            Self::PlanReview => format!("plan-review:{level}"),
         }
     }
-    fn parse_label(self, name: &str) -> Option<&str> {
+    pub(crate) fn parse_label(self, name: &str) -> Option<&str> {
         match self {
             Self::Autonomy => matches!(name, "full" | "standard" | "supervised").then_some(name),
             Self::Review => {
                 let value = name.strip_prefix("review:").unwrap_or(name);
                 matches!(value, "thorough" | "standard" | "light").then_some(value)
             }
+            Self::PlanReview => (name == "plan-review:on").then_some("on"),
         }
+    }
+
+    pub(crate) fn read(self, labels: &[Value]) -> &str {
+        labels
+            .iter()
+            .filter(|label| {
+                label["parent"]["name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(self.group()))
+            })
+            .filter_map(|label| self.parse_label(label["name"].as_str()?))
+            .next()
+            .unwrap_or(self.default())
     }
 
     fn set(
@@ -60,6 +80,27 @@ impl Level {
         scoped: bool,
         level: &str,
     ) -> Result<(), String> {
+        if matches!(self, Self::PlanReview) && level == "off" {
+            let labels = linear.request(
+                "query($id:String!){project(id:$id){labels(first:50){nodes{id name parent{name}}}}}",
+                json!({"id":id}),
+            )?;
+            for label in labels["project"]["labels"]["nodes"]
+                .as_array()
+                .ok_or("missing project labels")?
+            {
+                if self.read(std::slice::from_ref(label)) == "on" {
+                    let result = linear.request(
+                        "mutation($id:String!,$l:String!){projectRemoveLabel(id:$id,labelId:$l){success}}",
+                        json!({"id":id,"l":label["id"]}),
+                    )?;
+                    if result["projectRemoveLabel"]["success"] != true {
+                        return Err("could not remove project label".into());
+                    }
+                }
+            }
+            return Ok(());
+        }
         let teams = linear.request(
             "query($k:String!){teams(filter:{key:{eq:$k}}){nodes{id}}}",
             json!({"k":plan["effort"]["team"]}),
@@ -74,6 +115,7 @@ impl Level {
             Self::Review => {
                 "work-graph: the review effort of each effort (thorough, standard, light). The coordinator follows it."
             }
+            Self::PlanReview => "work-graph: review the plan before worker dispatch.",
         };
         sync_label(
             linear,
@@ -163,7 +205,11 @@ impl Level {
             .and_then(|s| self.parse_label(s))
             .unwrap_or(self.default());
         let level = wanted.unwrap_or(current);
-        if wanted.is_some() && label.as_deref() != Some(&self.label(level)) {
+        if wanted.is_some()
+            && (current != level
+                || (label.as_deref() != Some(&self.label(level))
+                    && !matches!(self, Self::PlanReview)))
+        {
             self.set(&mut linear, plan, &id, scoped, level)?;
         }
         println!(
@@ -176,7 +222,11 @@ impl Level {
             }
         );
         let before = km.clone();
-        km["run"]["effort"][format!("{}_seen", self.group())] = level.into();
+        if matches!(self, Self::PlanReview) {
+            super::plan_review::set_mode(&mut km, level);
+        } else {
+            km["run"]["effort"][format!("{}_seen", self.group())] = level.into();
+        }
         save(&mut km, &before)
     }
 }

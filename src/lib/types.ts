@@ -45,6 +45,7 @@ export interface Project {
   autonomy?: AutonomyLevel | null;
   /** The child of the project label group `review` on the project; null: none, so the review effort is `thorough`. */
   review?: ReviewEffort | null;
+  planReview?: boolean;
   /** The project has the plain label `paused`: the coordinator holds each action until Resume. */
   paused?: boolean;
   /** The project has the plain label `shared`: the viewer shows it. */
@@ -99,6 +100,8 @@ export interface Card {
   wave?: string;
   /** What `wg next` last said about the node, for example `do ask-merge: #7` or `wait human: …`: one line for each thing said. */
   next?: string;
+  graph_review_state?: string;
+  readiness_review_state?: string;
 }
 
 /** `GET /api/config`: what the page needs before its first render, and what a deploy check compares. */

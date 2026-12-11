@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../api";
 import { CARD_PREFIX, ageText, cardText, type GNode, type Graph, isProtectedLabel, moveWarnings, reviewMark, reviewOf, runTime, satisfied, signalOf, sortStates, statusName, yourMove } from "../lib/graph";
+import { planReviewStates } from "../lib/graph";
 import type { Comment, GraphData, IssuePatch, Issue, State } from "../lib/types";
 import { Hint, Lamp, Picker, PrLinks, Rich, Sheet } from "./ui";
 import { type AgentRow, type Ask, type Progress, agentHostName, agentNeeds, agentState, liveJob } from "../lib/link";
@@ -241,6 +242,7 @@ export function Panel({ node, claim, onRelease, now, graph, data, onPatch, onGo,
         ) : titleField}
 
         {/* What wg next says about this node comes first: it is the action. */}
+        {planReviewStates(card).map((state) => <p key={state}>{state}</p>)}
         {card?.next && (
           <div className={`next-action${!node.waitsOnOther && yourMove(card.next) ? " is-you" : ""}`}>
             <span className="next-mark">wg next</span>

@@ -5,9 +5,19 @@ import { describe, expect, it } from "vitest";
 import contract from "../../skills/work-graph/contract.json";
 import { ANSWERED_LABEL, AUTONOMY_DEFAULT, AUTONOMY_GROUP, AUTONOMY_LEVELS, autonomyOf, PAUSED_LABEL, pausedOf } from "./autonomy";
 import { REVIEW_DEFAULT, REVIEW_GROUP, REVIEW_LEVELS, REVIEW_PREFIX, reviewOf } from "./review";
+import { PLAN_REVIEW_DEFAULT, PLAN_REVIEW_GROUP, PLAN_REVIEW_LEVELS, PLAN_REVIEW_PREFIX, planReviewOf } from "./planReview";
 import { type Agents, type CoordinatorPresence, AGENT_REPLY_STATUSES, HOSTED_AGENTS, LINK_COMMANDS, LINK_FROM_COORDINATOR, LINK_TO_COORDINATOR, LINK_VERSION, RECYCLE_CODE, RESTART_CODE, agentState, agentsShown, liveJob, presenceText, canCommandCoordinator, pageLinkPath, plannedReconnect, plannedRetryAfterFailure, reconnectImmediately } from "./link";
 
 const now = Date.parse("2026-11-20T12:00:00Z");
+it("agrees with the plan review label contract and ignores unrelated groups", () => {
+  expect(contract.project_labels).toMatchObject({
+    plan_review_group: PLAN_REVIEW_GROUP, plan_review_prefix: PLAN_REVIEW_PREFIX,
+    plan_review_levels: PLAN_REVIEW_LEVELS, plan_review_default: PLAN_REVIEW_DEFAULT,
+  });
+  expect(planReviewOf([{ name: "plan-review:on", parent: { name: "PLAN-REVIEW" } }])).toBe(true);
+  expect(planReviewOf([{ name: "plan-review:on", parent: { name: "review" } }])).toBe(false);
+  expect(planReviewOf()).toBe(false);
+});
 it("keeps short retries during the planned reconnect window", () => {
   expect(plannedRetryAfterFailure(0, 15_000, 1000)).toBe(1000);
   expect(plannedRetryAfterFailure(1000, 15_000, 2000)).toBe(2000);

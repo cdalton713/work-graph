@@ -42,7 +42,7 @@ import { isAutonomy } from "../src/lib/autonomy.ts";
 import { validateAgents } from "../src/lib/agents.ts";
 import { HOLD_EVERY_DEFAULT } from "../src/lib/hold.ts";
 import { isReviewEffort } from "../src/lib/review.ts";
-import { boardRead, NeedsLinearAccess, sharedLinear, LinearReadLimited, LinearError, LinearKeyRequired, LinearReconnectRequired, addComment, gql, linearBudget, linearCache, createLinearCache, changedProjects, changedSince, closeProject, listComments, listProjects, waitingIssues, loadGraph, markAnswered, readProject, readLinearTeams, setAutonomy, setHold, setPaused, setReviewEffort, setShared, updateIssue } from "./linear.ts";
+import { boardRead, NeedsLinearAccess, sharedLinear, LinearReadLimited, LinearError, LinearKeyRequired, LinearReconnectRequired, addComment, gql, linearBudget, linearCache, createLinearCache, changedProjects, changedSince, closeProject, listComments, listProjects, waitingIssues, loadGraph, markAnswered, readProject, readLinearTeams, setAutonomy, setHold, setPaused, setPlanReview, setReviewEffort, setShared, updateIssue } from "./linear.ts";
 import { type Connection, type LinkMember, LinkHub, LinkRoomFull, QUEUE_MAX, RECONNECT_GRACE_MS, RESTART_CODE, realTimers as realLinkTimers, reportLinkError, type Timers } from "./link.ts";
 import type { LinkBus } from "./linkbus.ts";
 import { redisLinkBus } from "./linkbus-redis.ts";
@@ -1537,6 +1537,18 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     const { queued } = await notify(() => enqueueLink(ref, "command", { name: "next", key: null, issue: null },
       undefined, noticeId(c.req.header("Idempotency-Key"), "review-effort")), { queued: 0 });
     return c.json({ ok: true, level, queued });
+  });
+  api.post("/projects/:id/plan-review", async (c) => {
+    const { on } = await json(c.req.json<{ on?: unknown }>());
+    if (typeof on !== "boolean") throw new LinearError("on must be true or false", 400);
+    const workspace = linearWorkspace.getStore()!;
+    const ref = { workspace: workspace.id, id: c.req.param("id") };
+    await setPlanReview(ref.id, on, workspace.team, workspace.teamLabels);
+    scope().state.names.at = 0;
+    await wrote(null, ref.id);
+    const { queued } = await notify(() => enqueueLink(ref, "command", { name: "next", key: null, issue: null },
+      undefined, noticeId(c.req.header("Idempotency-Key"), "plan-review")), { queued: 0 });
+    return c.json({ ok: true, on, queued });
   });
   // Share a project with the read-only viewer, or stop that. The project label `shared` is the record: the viewer
   // reads it from Linear. No coordinator acts on it.

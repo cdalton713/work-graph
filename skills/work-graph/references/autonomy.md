@@ -23,4 +23,13 @@ Level `full`:
 - Report each choice in the status line, so the human can undo it.
 
 Level `supervised`: show the gate's content (the flowchart and phase table, the wave keys with each node's acceptance, or the PR) and wait (coordinator.md "Wait"). Record their approval with `wg approve` when they give words to keep.
+
+With plan review on, the coordinator settles findings at every autonomy
+level. At `full`, it can resolve reversible decision nodes. At
+`standard` and `supervised`, the human resolves decision nodes.
+At `supervised`, load the graph and complete its review before you ask for
+graph approval. Show the findings and their resolutions. Ask for wave
+approval after the readiness review. Before dispatch, record the human's
+words with `wg approve <plan-dir> <wave keys> --quote "<words>"`.
+If a reviewer retry times out, wait for the human.
 <!-- /explain -->

@@ -250,7 +250,8 @@ class Services:
                                 + effort.get("review_seen", "thorough"),
                                 "parent": {"name": "review"},
                             },
-                        ]
+                        ] + ([{"name": "plan-review:on", "parent": {"name": "plan-review"}}]
+                             if effort.get("plan_review_seen") == "on" else [])
                     )
                 }
             }
@@ -694,6 +695,17 @@ def collaboration(f):
     assert f.claim_events == [("DELETE", "mine"), ("DELETE", "done")], f.claim_events
 
 
+def plan_review_decisions(f):
+    f.reset()
+    f.node("a", "Ready")
+    f.node("ship", "Todo", "ship-point")
+    f.edge("ship", "a")
+    f.plan["effort"]["agents"] = {"reviewer": {"agent": "claude"}}
+    f.km["run"]["effort"].update(plan_review_seen="on", wave="a")
+    actual, _ = f.compare(expected=["do graph-review @effort round 1: 2 nodes, agent claude"])
+    assert "do dispatch a" not in actual.stdout
+
+
 with (
     tempfile.TemporaryDirectory() as tmp,
     fixture_service() as (settings, _),
@@ -715,3 +727,4 @@ with (
     scheduled(f)
     publication(f)
     collaboration(f)
+    plan_review_decisions(f)

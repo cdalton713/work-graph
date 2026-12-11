@@ -209,7 +209,7 @@ pub(crate) fn findings(p: &Value, cfg: &Value) -> Vec<String> {
         if let Some(roles) = settings.as_object() {
             for (role, values) in roles {
                 let path = format!("effort.agents.{role}");
-                if !matches!(role.as_str(), "worker" | "coordinator") {
+                if !matches!(role.as_str(), "worker" | "coordinator" | "reviewer") {
                     errors.push(format!("{path}: unknown role"));
                     continue;
                 }

@@ -171,8 +171,8 @@ describe("api", () => {
     expect(await response.json()).toEqual({
       workspaces: [{ id: "work", name: "Work" }],
       projects: [
-        { id: "p1", name: "A", url: "u", status: "Started", statusType: "started", initiative: "Tooling", autonomy: "full", review: "light", paused: true, shared: false, workspace: "work", workspaceName: "Work" },
-        { id: "p2", name: "B", url: "u", status: "", statusType: "", initiative: null, autonomy: null, review: null, paused: false, shared: false, workspace: "work", workspaceName: "Work" },
+        { id: "p1", name: "A", url: "u", status: "Started", statusType: "started", initiative: "Tooling", autonomy: "full", review: "light", planReview: false, paused: true, shared: false, workspace: "work", workspaceName: "Work" },
+        { id: "p2", name: "B", url: "u", status: "", statusType: "", initiative: null, autonomy: null, review: null, planReview: false, paused: false, shared: false, workspace: "work", workspaceName: "Work" },
       ],
     });
   });
@@ -265,7 +265,7 @@ describe("api", () => {
         { id: "work", name: "Work" },
         { id: "home", name: "Home", error: "Home is unavailable. Reload to try again." },
       ],
-      projects: [{ id: "work-project", name: "Work", url: "u", status: "", statusType: "", initiative: null, autonomy: null, review: null, paused: false, shared: false, workspace: "work", workspaceName: "Work" }],
+      projects: [{ id: "work-project", name: "Work", url: "u", status: "", statusType: "", initiative: null, autonomy: null, review: null, planReview: false, paused: false, shared: false, workspace: "work", workspaceName: "Work" }],
     });
   });
   it("loads project issues across pages without mixing workspace graph caches", async () => {
@@ -729,6 +729,48 @@ describe("review effort", () => {
     const response = await post(app(), "full");
     expect(response.status).toBe(400);
     expect(calls).toEqual([]);
+  });
+});
+
+describe("plan review", () => {
+  it("sets and clears the label and wakes the coordinator", async () => {
+    const mutations: string[] = [];
+    let assigned = false;
+    vi.stubEnv("LINEAR_API_KEY", "test-key");
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      const { query, variables } = JSON.parse(init.body as string);
+      let data: unknown;
+      if (query.includes("project(id")) {
+        data = { project: { id: "p1", teams: { nodes: [{ key: "CD" }] }, labels: { nodes: assigned ? [{ id: "on", parent: { id: "group" } }] : [] } }, teams: { nodes: [{ id: "team" }] } };
+      } else if (query.includes("projectLabels(")) {
+        data = { projectLabels: { nodes: [{ id: "group", name: "Plan-review", isGroup: true },
+          { id: "on", name: "plan-review:on", parent: { id: "group" } }] } };
+      } else {
+        expect(variables).toEqual({ id: "p1", l: "on" });
+        assigned = query.includes("projectAddLabel");
+        const mutation = assigned ? "projectAddLabel" : "projectRemoveLabel";
+        mutations.push(mutation);
+        data = { [mutation]: { success: true } };
+      }
+      return { ok: true, json: async () => ({ data }) };
+    }));
+    const a = app();
+    try {
+      const post = (on: unknown) => a.request("/api/projects/p1/plan-review", { method: "POST", headers: write, body: JSON.stringify({ on }) });
+      expect((await post("on")).status).toBe(400);
+      for (const on of [true, false]) {
+        const result = await post(on);
+        expect(result.status).toBe(200);
+        expect(await result.json()).toMatchObject({ ok: true, on });
+      }
+      expect(mutations).toEqual(["projectAddLabel", "projectRemoveLabel"]);
+      const sent: string[] = [];
+      const connection = await a.link.hub.joinCoordinator({ send: (text) => sent.push(text), close: () => {} }, { workspace: "work", id: "p1" });
+      await connection.receive(JSON.stringify({ v: 1, type: "hello", payload: { session: "s" } }));
+      expect(JSON.parse(sent[0])).toMatchObject({ type: "command", payload: { name: "next" } });
+    } finally {
+      a.link.stop();
+    }
   });
 });
 

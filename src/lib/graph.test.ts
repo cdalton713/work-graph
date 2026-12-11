@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
+import { planReviewStates } from "./graph";
 import { CARD_PREFIX, agentStep, ageText, boardGroups, boardOrder, startNode, buildGraph, cardText, flowEdges, isCanceled, isClaim, isClosed, moveWarnings, parseCard, parseStatus, projectGroups, reach, reduceEdges, reviewMark, reviewOf, runTime, satisfied, shapeKey, soakLeft, statusName, statusTiming, toggleReviewed, trace, yourMove } from "./graph";
 import type { GraphData, Issue, IssueRef, State } from "./types";
 import { METRICS_NOTE_PREFIX, statusViewLines } from "./types";
@@ -7,6 +8,10 @@ import { DEFAULT_HUMAN, configureSite, createSite, site } from "./site";
 
 const state = (name: string, type: State["type"] = "unstarted"): State => ({ id: name, name, type, color: "#000" });
 const DONE = state("Done", "completed");
+it("reads the graph and readiness states from a node card", () => {
+  const parsed = parseCard(card({ graph_review_state: "clean", readiness_review_state: "resolved (degraded)" }).body);
+  expect(planReviewStates(parsed)).toEqual(["Graph review: clean", "Readiness review: resolved (degraded)"]);
+});
 const card = (data: object) => ({
   id: "c", body: `**work-graph node card** \`k\` · kind \`task\` · phase \`1\`\n\n**Acceptance**\n\nPass.\n\n\`\`\`json\n${JSON.stringify({ wg: 1, ...data })}\n\`\`\`\n\nGenerated from plan.json by \`wg load\`. Change plan.json, not this comment.`,
 });

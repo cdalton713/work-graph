@@ -20,6 +20,13 @@ enum Verb {
         #[arg(value_parser=["thorough","standard","light"])]
         level: Option<String>,
     },
+    PlanReview {
+        dir: PathBuf,
+        #[arg(value_parser=["on","off"])]
+        level: Option<String>,
+        #[command(subcommand)]
+        action: Option<super::plan_review::Action>,
+    },
     Move {
         dir: PathBuf,
         key: String,
@@ -102,6 +109,7 @@ fn execute(verb: Verb) -> Result<u8, String> {
     let dir = match &verb {
         Verb::Autonomy { dir, .. }
         | Verb::ReviewEffort { dir, .. }
+        | Verb::PlanReview { dir, .. }
         | Verb::Move { dir, .. }
         | Verb::Approve { dir, .. }
         | Verb::Load { dir, .. }
@@ -140,6 +148,16 @@ fn execute(verb: Verb) -> Result<u8, String> {
         }
         Verb::ReviewEffort { ref dir, level } => {
             super::levels::Level::Review.run(dir, &installation, &plan, level.as_deref())
+        }
+        Verb::PlanReview {
+            ref dir,
+            level,
+            action,
+        } => {
+            if let Some(action) = action {
+                return super::plan_review::run(dir, &installation, &plan, action);
+            }
+            super::levels::Level::PlanReview.run(dir, &installation, &plan, level.as_deref())
         }
         Verb::Move {
             ref dir,
@@ -343,6 +361,19 @@ fn print_status(
 ) -> Result<(), String> {
     let view = crate::host::view(km);
     let km = view.as_ref();
+    let effort = &km["run"]["effort"];
+    if effort["plan_review_seen"] == "on" {
+        for kind in ["graph", "readiness"] {
+            if let Some(state) = effort[format!("{kind}_review_cycle_state")].as_str() {
+                let degraded = if effort[format!("{kind}_review_degraded")] == true {
+                    " (degraded)"
+                } else {
+                    ""
+                };
+                println!("{kind} review: {state}{degraded}");
+            }
+        }
+    }
     for n in ordered(plan)? {
         let ph = display(&n["phase"]);
         if phase.is_some_and(|p| p != ph) {

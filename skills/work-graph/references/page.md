@@ -15,6 +15,11 @@ The page reads Linear. It needs no plan directory. It groups the projects by con
 
 ## Edits
 
+The project owner can toggle **Plan review** beside Autonomy and Review.
+On a narrow screen it is in Project controls. When the label is on and
+the status document has yet to confirm it, the button says
+**on, waiting for wg**.
+
 The human can edit the description, status, priority, assignee, and labels, or add a comment. They can add or remove the `reviewed` label for the wave review and merge review. `plan.json` defines the graph and node titles. The graph, issue titles, claim labels, kind labels, and ENG nodes are read-only. The page requires a note to set an `ops` or `decision` node to `Done`.
 
 ### After an edit

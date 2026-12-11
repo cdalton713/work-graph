@@ -421,6 +421,10 @@ fn configured_pin_stops_the_update() {
     assert!(output.status.success(), "{output:?}");
     home.assert_current("v1");
     assert_eq!(home.source()["result"], "up to date");
+    let status = home.serve(BTreeMap::new(), &["skills"]);
+    assert!(stdout(&status).contains("ok egm v1: pinned to v1"));
+    let status = home.serve(BTreeMap::new(), &["update", "status"]);
+    assert!(stdout(&status).contains("egm v1: pinned to v1"));
 }
 
 #[test]
@@ -518,6 +522,42 @@ fn rollback_keeps_current_when_it_cannot_write_the_pin() {
     home.assert_current("v2");
     assert_eq!(home.source(), former);
     assert_eq!(fs::read_link(home.config()).unwrap(), missing);
+}
+
+#[test]
+fn unpin_reuses_the_retained_latest_release_without_a_download() {
+    let home = Home::new();
+    home.install_tag("v1");
+    home.install_tag("v2");
+    let output = home.serve(BTreeMap::new(), &["skills", "--rollback", "egm"]);
+    assert!(output.status.success(), "{output:?}");
+    home.assert_current("v1");
+    let status = home.serve(BTreeMap::new(), &["update", "status"]);
+    assert!(stdout(&status).contains("egm v1: pinned to v1"));
+
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(home.config()).unwrap()).unwrap();
+    config["skills"]["pin"]
+        .as_object_mut()
+        .unwrap()
+        .remove("egm");
+    fs::write(home.config(), config.to_string()).unwrap();
+    let status = home.serve(BTreeMap::new(), &["update", "status"]);
+    assert!(!stdout(&status).contains("pinned to"));
+
+    let output = home.serve(
+        BTreeMap::from([(
+            LATEST.into(),
+            br#"{"tag_name":"v2","assets":[{"name":"egm-claude-2.zip"}]}"#.to_vec(),
+        )]),
+        &["skills", "--update"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    home.assert_current("v2");
+    assert_eq!(
+        fs::read_link(home.store().join("egm/previous")).unwrap(),
+        Path::new("v1")
+    );
 }
 
 #[test]

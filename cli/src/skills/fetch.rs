@@ -81,13 +81,25 @@ impl Record {
 
 pub(super) fn status(store: &Store) -> Result<Option<(&'static str, String)>> {
     let record = Record::read(&store.read("sources.json")?)?;
-    let Some(result) = record.result else {
-        return Ok(None);
-    };
-    let level = if result.starts_with("offline") || result.starts_with("error:") {
+    // Keep displaying the last check if the config cannot be read.
+    let config = Config::discover().ok();
+    let pin = config
+        .as_ref()
+        .and_then(|config| config.skill_settings().pin.egm.as_deref());
+    let failed = record
+        .result
+        .as_deref()
+        .is_some_and(|result| result.starts_with("offline") || result.starts_with("error:"));
+    let level = if failed || pin.is_some_and(|tag| record.version.as_deref() != Some(tag)) {
         "warn"
     } else {
         "ok"
+    };
+    let result = match (pin, record.result) {
+        (Some(tag), Some(result)) if failed => format!("{result}; pinned to {tag}"),
+        (Some(tag), _) => format!("pinned to {tag}"),
+        (None, Some(result)) => result,
+        (None, None) => return Ok(None),
     };
     let version = record.version.unwrap_or_else(|| "not installed".into());
     Ok(Some((level, format!("egm {version}: {result}"))))
@@ -428,26 +440,20 @@ fn install_candidate(
     finish: impl FnOnce() -> Result<Lines>,
 ) -> Result<Lines> {
     let destination = root.join(tag);
-    let retained = previous.previous.as_deref() == Some(tag);
     let result = (|| {
-        if retained {
-            // A tag retained as previous is already installed and verified.
-            fs::remove_dir_all(stage)?;
-        } else {
-            match destination.symlink_metadata() {
-                Ok(meta) if meta.is_dir() => remove_tree(&destination)?,
-                Ok(_) => return Err("EGM tag path must be a folder".into()),
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-            make_read_only(stage)?;
-            fs::rename(stage, &destination)?;
+        match destination.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => remove_tree(&destination)?,
+            Ok(_) => return Err("EGM tag path must be a folder".into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
+        make_read_only(stage)?;
+        fs::rename(stage, &destination)?;
         previous.switch(root, scratch.path(), tag, finish)
     })();
     if stage.exists() {
         remove_tree(stage)?;
-    } else if !retained && result.is_err() && pointer(root, "current")?.as_deref() != Some(tag) {
+    } else if result.is_err() && pointer(root, "current")?.as_deref() != Some(tag) {
         remove_tree(&destination)?;
     }
     result
@@ -473,10 +479,8 @@ pub(super) fn update(
         let (tag, stage) =
             if let Some(tag) = pin.filter(|tag| Some(*tag) == former.previous.as_deref()) {
                 (tag.to_owned(), None)
-            } else if let Some((tag, stage)) =
-                stage_release(&root, scratch.path(), former.current.as_deref(), pin)?
-            {
-                (tag, Some(stage))
+            } else if let Some(candidate) = stage_release(&root, scratch.path(), &former, pin)? {
+                candidate
             } else {
                 record.write(store, &mut sources, "up to date".into())?;
                 return Ok(vec![]);
@@ -523,9 +527,9 @@ pub(super) fn update(
 fn stage_release(
     root: &Path,
     scratch: &Path,
-    current: Option<&str>,
+    former: &Selection,
     pin: Option<&str>,
-) -> Result<Option<(String, TempDir)>> {
+) -> Result<Option<(String, Option<TempDir>)>> {
     let requirement = serde_json::from_str::<Vec<Requirement>>(REQUIREMENTS)?
         .into_iter()
         .find(|r| r.provider == Provider::Egm)
@@ -557,8 +561,11 @@ fn stage_release(
     if !valid_tag(tag) || pin.is_some_and(|pin| pin != tag) {
         return Err("unexpected EGM release tag".into());
     }
-    if current == Some(tag) {
+    if former.current.as_deref() == Some(tag) {
         return Ok(None);
+    }
+    if former.previous.as_deref() == Some(tag) {
+        return Ok(Some((release.tag_name, None)));
     }
     // Rename within one parent so the read-only package does not need
     // write access to change its parent directory.
@@ -574,7 +581,7 @@ fn stage_release(
         stage.path(),
     )?;
     validate(stage.path(), &requirement)?;
-    Ok(Some((release.tag_name, stage)))
+    Ok(Some((release.tag_name, Some(stage))))
 }
 
 pub(super) fn rollback(

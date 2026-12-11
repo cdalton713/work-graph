@@ -2,7 +2,7 @@
 
 Status: resolved
 
-**Target:** `docs/designs/plan-review-mode.md` (full file; review version 1-1144)
+**Target:** `docs/designs/plan-review-mode.md` (full file). Line numbers in the stage reports refer to the reviewed draft (1-1144), not the final doc.
 **Inputs:** `consolidated_review_report.md` and the five stage reports in this folder.
 **Resolution date:** 2026-12-10. The owner's answers came through the coordinator.
 
@@ -50,7 +50,7 @@ The author resolved one detail of E2 inside the decision: the bundled skill file
 
 | Findings | Reason |
 | --- | --- |
-| C3 (Stage 5), early readiness review | The owner chose a per-node gate over early review (concepts brief, decision A). Kept as a future improvement. |
+| C3 (Stage 5), early readiness review | The owner chose a per-node gate over early review at the design draft's Technical Plan gate (Alternative E of the design doc). Kept as a future improvement. |
 | C4 (Stage 5), mechanical checks in `wg check` | Kept as a future improvement; the owner chose both LLM reviews for version 1. |
 | I10, doctor should only warn about MCP | The owner approved `wg doctor --fix` adding the server (Technical Plan gate); it adds one only when none exists and never signs in. |
 

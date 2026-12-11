@@ -1,6 +1,6 @@
 # Consolidated Review Report (EGM, uninterrupted full flow)
 
-**Target:** `docs/designs/plan-review-mode.md` (review version: lines 1-1144; FeatureRange 1-842, DetailedRange 843-1144)
+**Target:** `docs/designs/plan-review-mode.md` (the reviewed draft: lines 1-1144; FeatureRange 1-842, DetailedRange 843-1144; the final doc's line numbers differ)
 **Date:** 2026-12-10
 
 ## Stage status

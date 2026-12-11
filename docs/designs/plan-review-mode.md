@@ -24,9 +24,7 @@ This design adds two linked features to work-graph.
     `wg next` and `wg dispatch` hold each node that a review covers until no
     open blocking finding names it. The coordinator settles the findings
     itself. A finding that needs an architecture choice becomes a `decision`
-    node. A `decision` node goes to the human, except at autonomy `full`, where
-    `references/autonomy.md` lets the coordinator answer a decision that is not
-    hard to reverse.
+    node (who answers it: A9).
 2.  **Required skills and MCP servers for every user.** `wg` installs, links,
     checks, and updates the skills that the work-graph flow loads, for Claude
     Code (`~/.claude/skills`) and Codex (`~/.agents/skills`), and checks the
@@ -53,13 +51,10 @@ review mode needs part 2.
     run field, `@effort` row, `keymap.json`, node card, journal, the
     `work-graph status` document, claim) are defined in
     `skills/work-graph/references/terms.md` and
-    `skills/work-graph/references/setup.md`. In short: an effort is one
-    multi-PR project; a node is one Linear issue of its graph; a wave is the
-    set of nodes the coordinator dispatches together; a run row is the
-    per-node record that `wg` keeps in `keymap.json` (the `@effort` row is the
-    one for the whole effort); the journal (`.wg/journal.jsonl`) records each
-    change of a status, a claim, or a run field; `Needs <human>` is the Linear
-    status for "waits on the human", with the configured human's name.
+    `skills/work-graph/references/setup.md`. Two that those files do not
+    define: an **effort** is one multi-PR project with its own Linear project;
+    `Needs <human>` is the Linear status for "waits on the human", with the
+    configured human's name.
 
 ## The Problem
 
@@ -85,10 +80,10 @@ four and adds counters to find out.
 
 ### Other users cannot run the flow as written
 
-The flow loads nine skills by name (`work-graph`, `orchestration`,
-`orca-cli`, `stax`, `code-review`, `resolving-merge-conflicts`,
-`diagnosing-bugs`, `grilling`, `gh-close-review-loop`) and uses the Linear MCP
-server. Plan-review mode adds EGM. Today:
+The flow loads the skills that `references/setup.md` "Worker sessions" names
+(`work-graph`, `orchestration`, `orca-cli`, `stax`, `code-review`,
+`resolving-merge-conflicts`, `diagnosing-bugs`), plus `grilling` and
+`gh-close-review-loop`, and uses the Linear MCP server. Plan-review mode adds EGM. Today:
 
 *   `wg install` installs only the `work-graph` skill, and the README tells the
     user to link it by hand;
@@ -117,8 +112,7 @@ do not have, and no command tells them so.
     their findings and resolutions.
 *   **G4.** Gate state is durable: it survives a coordinator restart, refuses a
     stale or foreign reviewer report, and a reviewer that hangs holds its
-    nodes for at most three time limits (reviewer, retry, fallback) before the
-    gate waits for the human.
+    nodes for a bounded time (A8).
 *   **G5.** Each effort records, with the mode on or off: worker asks, PR-review
     rounds, blocking PR-review findings, plan-review findings by type and
     resolution, and reviewer jobs, minutes and tokens. After a trial, the
@@ -167,8 +161,8 @@ and `docs/designs/plan-review-mode/goldfish_review_report.md`).
     page open on its project.
 *   **When**: the human clicks the **Plan review** button in the top bar.
 *   **Then**: the project gets the label `plan-review:on`. The coordinator's
-    next `wg next` prints `do plan-review @effort -: <human> turned plan review
-    on (was off)`. Every node not yet dispatched has no `graph_seen`, so the
+    next `wg next` prints `do plan-review @effort -: <human> set plan review to
+    on (was off); <rule>`. Every node not yet dispatched has no `graph_seen`, so the
     same `wg next` also prints `do graph-review @effort round 1: <n> nodes,
     agent <reviewer>`. Running nodes keep running.
 
@@ -265,11 +259,14 @@ no migration.
 *   CLI: `wg plan-review <plan-dir>` prints `on` or `off`;
     `wg plan-review <plan-dir> on|off` sets it. `Level` gets a third variant,
     `PlanReview`. `Level::set` gets a remove path for `off`.
-*   `wg next` reads the label with the other levels and keeps
-    `plan_review_seen` on the `@effort` row. It prints
-    `note plan-review @effort -: on|off`, or, when the label changed since the
-    last `wg next`, `do plan-review @effort -: <human> turned plan review on
-    (was off)`. The coordinator's only action for this line is to say the
+*   `wg next` reads the label as a third row of the level table of
+    `levels()` in `cli/src/automation/live_loop.rs` (`plan-review`,
+    `plan_review_seen`, `plan-review`, default `off`), so it prints the shared
+    level line: `note plan-review @effort -: on|off`, or, when the label
+    changed since the last `wg next`, `do plan-review @effort -: <human> set
+    plan review to on (was off); <rule>`. The table's `label()` strips each
+    level's own prefix through `Level::parse_label`, not a fixed `review:`,
+    and the table marks which `*_seen` fields are quiet for the status check. The coordinator's only action for this line is to say the
     change in its next status line; the review lines that follow say what to
     do. `wg wake` starts a coordinator for it, as for an autonomy change.
 *   A failed read of the labels is an error line, never "off".
@@ -316,10 +313,13 @@ It also stores a **phase digest** for each phase (target, merge point, ship
 point, soak) in the `@effort` field `graph_phases` (`<phase>:<digest>`,
 comma-separated).
 
-Each digest is the SHA-256 of a canonical JSON value: object keys sorted, no
-whitespace, UTF-8, and unordered lists (edges, `owns`, `shares`) sorted
-(Rust: `serde_json` with sorted maps; Python oracle:
-`json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`).
+Each digest is the SHA-256 of the canonical JSON form that `wg` already uses
+for the `load_attempt` fingerprint (`json_text(v, true)` in
+`cli/src/page/collaboration.rs`; Python oracle `json.dumps(v,
+sort_keys=True)`), with unordered lists (edges, `owns`, `shares`) sorted
+first. The existing `card.sha` of each entry hashes the rendered node card,
+which also changes with run-row state, so the text digest covers only the plan
+fields.
 
 A node is **graph-reviewed** when its run field `graph_seen` equals its
 structure digest. The scope of a new graph review (round 1) is:
@@ -334,10 +334,8 @@ A load that changes no structure digest and no phase digest starts no graph
 review. Text changes never start a graph review; they start a readiness
 review.
 
-Why not review the whole graph each time: the graph reviewer would read the
-whole plan anyway, but the gate would then hold every undispatched node of
-every phase after each small replan. The scope decides which nodes are held,
-and the reviewer still reads the whole plan for context.
+The scope decides which nodes are held; the reviewer still reads the whole
+plan for context (a whole-graph scope: Alternative N).
 
 #### A4. Readiness state
 
@@ -350,7 +348,9 @@ A wave node is **ready-reviewed** when both hold:
     already).
 
 The description hash is the SHA-256 of the description after `wg` removes the
-block that `wg load` writes into it, converts `\r\n` to `\n`, and trims
+Agent-notes block that `wg load` writes into it (with the regex that `spec()`
+in `cli/src/jobs/launch.rs` already uses for the worker spec, moved into one
+shared helper), converts `\r\n` to `\n`, and trims
 trailing whitespace. When the hash differs, `wg dispatch` refuses: `FAIL <key>:
 the description changed after the readiness review; wg plan-review <plan-dir>
 start readiness`.
@@ -376,11 +376,13 @@ a wave node. The readiness gate is **per node**: a node dispatches as soon as
 no open blocking finding names it, and a finding that names several nodes
 holds each of them. `wg dispatch` checks the same conditions and refuses with
 the same reason, so a coordinator that skips `wg next` cannot pass the gate.
+It reads the project labels in the same Linear request as the description
+(`issue{description project{labels…}}`), so the check adds no request.
 
-`wg run set` refuses to write the gate fields (`graph_seen`,
-`readiness_seen`, `readiness_description`, and each `graph_review_*`,
-`readiness_review_*`, `plan_finding_*` field): only `wg plan-review` writes
-them.
+`cli/src/local/rows.rs` gets one table of field prefixes that a `wg` verb
+owns (verb → prefixes), and `wg run set` refuses each of them and names the
+owner verb. Plan review adds `graph_seen`, `readiness_`, `graph_review_` and
+`plan_finding_`, owned by `wg plan-review`.
 
 #### A6. Starting a reviewer
 
@@ -395,7 +397,10 @@ dispatch` does; with `--run`, it starts the worker.
 
 1.  It computes the scope (A3, or the wave keys that are not ready-reviewed),
     assigns the round, and records for each scope node the digest it reviews
-    (`<kind>_review_digests`, key → digest).
+    (`<kind>_review_digests`, key → digest). A readiness start reads the
+    descriptions of all scope nodes in one Linear query
+    (`issues(filter:{id:{in:[…]}})`); a retry or fallback reuses the spec and
+    the hashes of the first start.
 2.  It writes `.wg/specs/plan-review-<kind>-<round>[-retry|-fallback].md` from
     a template embedded in `wg` (`include_str!` of
     `skills/work-graph/references/plan-review-spec.md`, as the worker spec is
@@ -406,21 +411,27 @@ dispatch` does; with `--run`, it starts the worker.
     review. For `@effort`, `launch()` writes the `<kind>_review_*` fields of
     the `@effort` row, adds no claim label, moves no status, and keeps the
     same unknown-outcome reconcile path (`pending`, `retry_request`). The
-    worker runs in the coordinator worktree, read-only. The PR reviewer is
-    still started by hand today; plan reviewers differ on purpose, so that
-    scope, spec, dispatch id and result check cannot drift. A separate effort
+    worker runs in the coordinator worktree, read-only. (The PR reviewer is
+    still started by hand; why `wg` starts this one: Alternative F.) A
+    separate effort
     designs an agent-host abstraction (Orca or another host) for work-graph:
     plan reviews add no Orca call outside `launch()`, so they move with it.
-4.  It records on the `@effort` row, for the kind: `_round`, `_dispatch`
-    (for readiness also `_text_dispatch`), `_started`, `_spec` (hash), `_agent`,
-    `_attempt` (`first`, `retry`, `fallback`), and the hashes of `PLAN.md` and
-    `plan.json` at start.
+4.  On the `@effort` row, `launch()` writes its usual job fields (`state`,
+    `step`, `job`, `agent`, `dispatch`, `started_at`, `retry_request`) with
+    the prefix `<kind>_review_` (for the readiness text worker,
+    `readiness_text_`); `pending()` and the reconcile path take the prefix as
+    an argument. Plan review adds only `_round`, `_spec` (hash), `_attempt`
+    (`first`, `retry`, `fallback`), and the values at start that `result`
+    compares: the hashes of `PLAN.md` and `plan.json`, the worktree's `HEAD`,
+    and the SHA-256 of `git status --porcelain=v1 -z`.
 
-**Reviewer agent.** `effort.agents` gets an optional third role, `reviewer`
-(same fields as `worker`). Without it, the reviewer is the agent that is not
-the coordinator's agent, when Orca lists it as installed (`orca agent
-installed`). Otherwise it is a new worker of the coordinator's agent, and the
-result is recorded as `degraded`. The coordinator's agent is the `coordinator`
+**Reviewer agent.** One helper, `reviewer_agent(writer)`, picks it:
+`effort.agents.reviewer` (a new optional role with the fields of `worker`)
+when set, else the other agent when Orca lists it as installed (`orca agent
+installed`), else a new worker of the writer's agent, recorded as `degraded`.
+Plan review calls it with the coordinator's agent as the writer. The PR-review
+line in `actions.rs`, which picks the other agent today, calls the same helper
+with the node's agent and keeps its present output. The coordinator's agent is the `coordinator`
 role of `effort.agents` or the config, else the agent of the calling Orca
 session (`launch()` already needs that session).
 
@@ -497,10 +508,10 @@ wg plan-review <plan-dir> settle <finding id> fix|contest|escalate --note "<text
     rule, now in code);
 *   a spec hash that changed;
 *   a report whose `covered` list misses a scope key;
-*   a run where `PLAN.md`, `plan.json`, or the tracked files of the coordinator
-    worktree changed between start and result in a way that `wg load` did not
-    record (the reviewer is read-only by instruction; this check finds a
-    write).
+*   a run where `PLAN.md`, `plan.json`, the worktree's `HEAD`, or the hash of
+    `git status --porcelain=v1 -z` changed between start and result, other
+    than by a `wg load` that the journal records (the reviewer is read-only by
+    instruction; this check finds a write without hashing the tree).
 
 It then stores the findings in the `@effort` row (`plan_finding_<id>` with
 kind, nodes, severity, type, state), posts one summary comment on the issue of
@@ -589,7 +600,10 @@ are the proxy.
 `wg next` publishes the block to the `work-graph status` document as one line,
 `note metrics @effort -: nodes=<n> asks=<n> pr_rounds=<n> pr_blocking=<n>
 plan_blocking=<n> plan_notes=<n> reviewer_jobs=<n> reviewer_minutes=<n>
-reviewer_tokens=<n>`, which the page shows.
+reviewer_tokens=<n>`, which the page shows. `wg next` takes
+`reviewer_tokens` from the `@effort` row, where `wg plan-review result` stores
+the reviewer session's tokens (from `wg usage`); only `wg status --metrics`
+reads transcripts.
 
 **Trial rule.** After 2 to 3 efforts with the mode on and 2 to 3 with it off,
 the coordinator reports the numbers and a recommendation. It recommends the
@@ -698,8 +712,11 @@ is **user-managed**, and `wg` never changes or removes it:
     list --json` shows it, makes that family user-managed for Claude Code.
 *   Codex reads `~/.agents/skills` and `~/.codex/skills`.
 
-For a user-managed name, `wg` makes no link in that agent and prints `skip
-<name> (<agent>): user-managed at <path>`. So a skill never loads twice in one
+This is the rule that `wg install` already applies to `~/.local/bin/wg`: it
+never replaces a launcher it did not make (README "Migrate a source
+installation"). For a user-managed name, `wg` makes no link in that agent and
+prints `skip <name> (<agent>): user-managed at <path>. Keep it if you still
+use it.` So a skill never loads twice in one
 agent, and `wg` never overwrites a user copy.
 
 One adoption: a symlink whose target is exactly
@@ -714,9 +731,11 @@ every `wg`-owned link and the store, and leaves user-managed entries alone.
 
 Commands:
 
-*   `wg skills` prints one line per required skill and agent: `ok`, `warn` or
-    `FAIL`, the provider (`wg <version>`, `egm <tag>`, `user-managed <path>`,
-    `stax`, `Orca`), and the fix.
+*   `wg skills` prints one doctor line per required skill and agent, from
+    `skills::status()`, which returns doctor findings: level `ok|warn|FAIL`,
+    name `<skill> (<agent>)`, detail `<provider>; <fix>` (provider `wg
+    <version>`, `egm <tag>`, `user-managed <path>`, `stax`, `Orca`). `wg
+    doctor` prints the same lines.
 *   `wg skills --install` copies the bundled skills, downloads EGM when it is
     missing, and reconciles the links. `wg install` runs it as its last step
     (a failure prints the fix and does not fail the `wg` install), and `wg
@@ -725,12 +744,14 @@ Commands:
 *   `wg skills --rollback egm` switches `current` to `previous` and pins EGM
     to that tag until the user removes the pin.
 
-**Daily check.** After the daily `wg` update check (`update::on_start`, which
-`WG_UPDATE=off` and an `update-hold` file stop), `wg` starts a separate
-detached process, `wg --wg-skills-update`, from the current `wg`. It has its
-own stamp (`skills-check`, once a day), its own lock (`skills/.lock`) and a
-5-minute limit, so it is not stopped by the 60-second limit of the `wg`
-update process. It reads `requires.json` of the current `wg` version. After
+**Daily check.** `due`, `claim` and `schedule` in `cli/src/update/mod.rs`
+change to take a daily-job value (`flag`, `stamp`, `lock`, `limit`). The
+release check is one job (`--wg-background-update`, `update-check`, 60 s);
+the skill check is a second (`--wg-skills-update`, `skills-check`,
+`skills/.lock`, 5 minutes). As for the release check, the calling `wg` reads
+the stamp and the `WG_UPDATE=off` and `update-hold` rules, and starts the
+detached process only when a check is due; the 60-second limit of the release
+process does not apply to it. It reads `requires.json` of the current `wg` version. After
 `wg` activates a new version or rolls back, the same process copies the
 bundled skills of that version and reconciles the links.
 
@@ -790,7 +811,9 @@ write issues and comments through it (`references/worker-spec.md`,
     that adds it.
 *   `wg doctor --fix` runs `claude mcp add --scope user --transport http
     linear https://mcp.linear.app/mcp` and `codex mcp add linear --url
-    https://mcp.linear.app/mcp`, only when no server on that host exists. The
+    https://mcp.linear.app/mcp`, only for an agent whose doctor check found no
+    server on that host; it uses that result and does not list the servers
+    again. The
     user signs in at first use, or with `codex mcp login linear`; `wg` prints
     that step and never handles the sign-in.
 
@@ -928,7 +951,7 @@ belongs to that repository; this design only names it as a follow-up issue.
 | --- | --- |
 | An upstream EGM change (or a compromise of its releases) reaches every machine at the next daily check. | `wg` records the tag, keeps `previous`, and supports a pin, `auto_update: false`, and `wg skills --rollback egm`. The `SHA256SUMS` check only finds broken downloads. Plan reviewers are read-only workers whose output `wg` checks. |
 | A reviewer writes to the coordinator worktree. | `result` refuses a run where `PLAN.md`, `plan.json`, or tracked files changed outside `wg load`. |
-| The gate holds work too long. | Per-node holds, a 30-minute time limit with one retry and one fallback, then `wait human`; turning the mode off releases every node at once. |
+| The gate holds work too long. | Per-node holds and the time limits of A8; turning the mode off releases every node at once. |
 | Reviewer findings are noise, and the coordinator settles them with no second view. | Round 2 checks fixes and contests; a contest that round 2 rejects must become a fix or a decision. The counters show notes against blocking findings. |
 | EGM moves or renames a persona file. | The EGM update check (B4 step 4) fails, and `current` stays on the last good tag. |
 | Page and `wg` versions differ. | The page shows "on, waiting for wg" until `wg` publishes the `plan-review` line. |
@@ -945,7 +968,7 @@ belongs to that repository; this design only names it as a follow-up issue.
     reviewer job, and each wave two. A graph reviewer reads two files; a
     readiness code worker reads each node's text and its `owns`/`shares`
     files. Their token cost is measured by A10, not assumed. Dispatch waits
-    for the review, at most three time limits per gate.
+    for the review, within the limits of A8.
 *   **Rollout and rollback.**
     *   Order: a `wg` release with the mode, the counters and `wg skills`;
         then `wg contract --write` and the page deploy.
@@ -958,7 +981,7 @@ belongs to that repository; this design only names it as a follow-up issue.
     *   `wg skills --rollback egm` restores the previous EGM tree; `wg
         skills --uninstall` removes every `wg` link.
 
-### Additional Resources
+## Additional Resources
 
 *   `docs/designs/plan-review-mode/concepts_brief.md`: the brainstorm brief and
     the owner's decisions.
@@ -967,11 +990,11 @@ belongs to that repository; this design only names it as a follow-up issue.
 *   `skills/work-graph/SKILL.md`, `references/review-and-merge.md`,
     `references/autonomy.md`, `references/setup.md`, `references/terms.md`.
 
-### Future Improvements
+## Future Improvements
 
-*   **Shadow level** `plan-review:shadow`.
+*   **Shadow level** `plan-review:shadow` (Alternative D).
 *   **Rule checks**: move mechanical graph checks into `wg check` warn rules.
-*   **Early readiness review** of wave N+1 while wave N runs.
+*   **Early readiness review** of wave N+1 while wave N runs (Alternative E).
 *   **One review gate for all kinds**: one state machine for the PR review,
     the graph review and the readiness review.
 
@@ -979,10 +1002,8 @@ belongs to that repository; this design only names it as a follow-up issue.
 
 ## Detailed Implementation Plan
 
-Four PRs, in this order. Each passes the checks of AGENTS.md "Before each
-push": `pnpm test`, `pnpm build`, `python3 -m unittest test_wg` in
-`tests/cli-parity/reference`, `cargo test --locked --manifest-path
-cli/Cargo.toml`, and `wg contract --write` after a contract change.
+Four PRs, in this order. Each passes AGENTS.md "Before each push" and the
+checks of `.github/workflows/`.
 
 1.  **P1, bundled skills and links:** the five skills move in; `wg skills`
     with bundled skills, links, ownership, and the doctor checks.
@@ -1090,7 +1111,8 @@ command that a later PR adds.
 *   **Proposed Changes**: "Install the skill": `wg install` links the skills;
     list the required skills and providers, `wg skills`, `st skills update`,
     Orca, and the Linear MCP step; the licenses of the bundled skills. setup.md
-    "Run wg" names `wg skills`.
+    "Run wg" names `wg skills`, and "Worker sessions" points to
+    `requires.json` as the one list of required skills.
 
 #### P2. EGM store
 
@@ -1108,8 +1130,8 @@ command that a later PR adds.
 
 *   **Type / Scope**: Rust.
 *   **Proposed Changes**: The `--wg-skills-update` entry point: `skills-check`
-    stamp, `skills/.lock`, a 5-minute limit, the same `WG_UPDATE=off` and
-    `update-hold` rules; started after the daily `wg` check. `wg update
+    stamp, `skills/.lock`, a 5-minute limit; `due`, `claim` and `schedule`
+    take the daily-job value of B4. `wg update
     status` prints the EGM line of `sources.json`.
 
 ##### 13. `cli/src/state/config.rs`, `cli/src/state/defaults.json` (Modify)
@@ -1195,11 +1217,11 @@ command that a later PR adds.
 ##### 23. `cli/src/automation/actions.rs`, `cli/src/automation/live_loop.rs`, `cli/src/automation/findings.rs` (Modify)
 
 *   **Type / Scope**: Rust.
-*   **Proposed Changes**: The gate of A5; the `plan-review` level line with
-    `plan_review_seen` (the mode comes from the project label read with the
-    other levels in `refresh_effort`, also for `wg wake` and `wg tick`); the
-    notes filter of `live_loop.rs` adds `plan-review` and `metrics`;
-    `plan_review_seen` is a quiet field.
+*   **Proposed Changes**: The gate of A5; the third row of the `levels()`
+    table (A1), read in `refresh_effort`, also for `wg wake` and `wg tick`;
+    `label()` through `Level::parse_label`; the notes filter of `live_loop.rs`
+    adds `plan-review` and `metrics`; `changes_effort` in `findings.rs` reads
+    the quiet mark of the level table instead of a hard-coded list.
 
 ##### 24. `cli/src/jobs/launch.rs`, `cli/src/state/config.rs` (Modify)
 
@@ -1213,8 +1235,9 @@ command that a later PR adds.
 ##### 25. `cli/src/local/rows.rs`, `cli/src/local/card.rs` (Modify)
 
 *   **Type / Scope**: Rust.
-*   **Proposed Changes**: `wg run set` refuses the gate fields of A5. `wg run
-    rebuild` restores them from the journal like the other fields. The node
+*   **Proposed Changes**: The owned-prefix table of A5, and `wg run set`
+    refuses its fields. `wg run rebuild` restores them from the journal like
+    the other fields. The node
     card shows the graph and readiness state.
 
 ##### 26. `cli/src/local/contract.rs`, `skills/work-graph/contract.json` (Modify)
@@ -1280,18 +1303,12 @@ command that a later PR adds.
 
 ### Verification Plan
 
-*   **Build**: `cargo build --release --locked --manifest-path
-    cli/Cargo.toml`; `pnpm build`.
-*   **Tests**: `cargo test --locked --manifest-path cli/Cargo.toml`; `pnpm
-    test`; `pnpm test:e2e` for the page toggle; `python3 -m unittest test_wg`
-    in `tests/cli-parity/reference`; the parity suite of
-    `.github/workflows/cli-parity.yml`; `python3 -m unittest` for
-    `packaging/releases/test_release.py` and the bundled
-    `test_pr_threads.py`.
-*   **Static analysis**: `cargo clippy --all-targets --locked --manifest-path
-    cli/Cargo.toml -- -D warnings` and `cargo fmt --check`, as
-    `.github/workflows/rust-ci.yml` runs them.
-*   **Contract**: `wg contract --write` leaves no diff.
+*   **Repository checks**: AGENTS.md "Before each push", and the workflows
+    `ci.yml`, `rust-ci.yml` (clippy and fmt) and `cli-parity.yml`.
+*   **Added by this design**: `pnpm test:e2e` for the page toggle;
+    `python3 -m unittest` for `packaging/releases/test_release.py` and the
+    bundled `test_pr_threads.py` (item 9 adds it to `ci.yml`); `wg contract
+    --write` leaves no diff.
 *   **End to end**:
     *   P1/P2: with a temporary `HOME`, `wg install` from a local release,
         then `wg skills` shows every skill `ok` with its version; a second run

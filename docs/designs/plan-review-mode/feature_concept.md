@@ -2,6 +2,9 @@
 
 Author: work-graph maintainers. Date: 2026-12-10. Repository root: the folder that holds this `docs/` folder.
 
+
+Status: superseded input. See `concepts_brief.md` (the owner's decisions) and `../plan-review-mode.md`.
+
 ## Background (facts from the code)
 
 - work-graph plans a multi-PR effort as a graph (`plan.json`, `PLAN.md`), syncs it to Linear with `wg load --apply`,
@@ -58,7 +61,7 @@ not a wg link is never overwritten or linked twice: install skips it and says so
 user-managed. Orca's orca-cli and orchestration are not bundled; doctor checks them and names Orca as the fix.
 Updates ride wg's existing signed self-update.
 
-## Open questions (owner has not answered)
+## Open questions at concept time (answered 2026-12-10)
 
 1. Which failure type hurts most (worker asks, wrong edges, missing ops nodes, bad verification commands)? No data.
 2. gh-close-review-loop: license it for bundling, or leave it out and have doctor warn.

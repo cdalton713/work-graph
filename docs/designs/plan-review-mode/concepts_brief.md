@@ -3,6 +3,9 @@
 * **Author:** work-graph maintainers
 * **Date:** 2026-12-10
 
+
+> **Historical.** This brief records the brainstorm. Where it differs from `../plan-review-mode.md`, the design doc wins. Replaced later: Resolved item 6 and Owner decisions 2–3 (the moved skills are bundled in the signed release; no default-branch rule; see `goldfish_review_report.md` E2), the single digest of item 4 (now a structure digest and a text digest), `degraded` as a terminal state (now a flag), and Suggested staging (now P1–P4).
+
 ## Overview
 
 The concept has two parts.
@@ -88,7 +91,7 @@ The gate is almost always already open when a wave becomes ready, so the human s
 The owner answered the open questions after the reviewers ran. Two answers change part (B); the reviewer findings below were written against the first concept and are read in that light.
 
 1. **Failure types.** Target all four: worker Needs-human asks, wrong or missing edges, missing `ops` nodes, and verification commands that prove nothing. This is no longer an open question. The counters (decision 9) show which ones the mode catches.
-2. **gh-close-review-loop and the owner's other skills.** gh-close-review-loop is shared under MIT. Every skill and MCP server that the flow needs must be available to other users. The owner's private skills repository repository is private, so it cannot be the source. The public work-graph repository becomes the source of truth for the owner's skills and forks that the flow loads: `skills/<name>/` next to `skills/work-graph/` (gh-close-review-loop, code-review, grilling, diagnosing-bugs, resolving-merge-conflicts, and the stax skill, which is the owner's own text with a copy of upstream `skills.md`). The owner's private skills repository then links or syncs them from there, so one copy exists. That change belongs to `~/.agents` (owned by another agent setup) and is a follow-up step, not part of this design.
+2. **gh-close-review-loop and the owner's other skills.** gh-close-review-loop is shared under MIT. Every skill and MCP server that the flow needs must be available to other users. The owner's private skills repository is private, so it cannot be the source. The public work-graph repository becomes the source of truth for the owner's skills and forks that the flow loads: `skills/<name>/` next to `skills/work-graph/` (gh-close-review-loop, code-review, grilling, diagnosing-bugs, resolving-merge-conflicts, and the stax skill, which is the owner's own text with a copy of upstream `skills.md`). The owner's private skills repository then links or syncs them from there, so one copy exists. That change belongs to `~/.agents` (owned by another agent setup) and is a follow-up step, not part of this design.
 3. **Install and update from upstream (replaces "bundled, offline").** `wg` installs each required skill from its upstream source and keeps it updated by itself: on `wg install`, on `wg doctor --fix`, and on `wg`'s existing daily background update check. Upstream is the skill's own repository, at its latest release tag where one exists (EGM: tags `v0.x`; stax: release tags; work-graph: `wg-v*` release tags), else the default branch at a recorded commit. An update downloads into a new versioned folder, switches a symlink, keeps the last good copy, and rolls back when a check fails. Offline, `wg` keeps the installed copy and says so. A user turns auto-update off, or pins one skill, in the config. `wg` records the source and the commit of each install so that `wg doctor` can show it. The install stays simple: no trust ceremony beyond what a release install already has.
 4. **MCP servers.** The only MCP server the flow needs is the Linear MCP server (workers and the coordinator read and write issues and comments through it: `references/worker-spec.md`, `references/recovery.md`, `references/coordinator.md`). `wg doctor` checks that Claude Code and Codex each have it, and `wg doctor --fix` adds it (`claude mcp add` at user scope; `[mcp_servers.linear]` in `~/.codex/config.toml`). Sign-in stays with the user.
 5. **Orca's skills.** `orca-cli` and `orchestration` still come with Orca. `wg doctor` checks them and names Orca as the fix.
@@ -114,7 +117,7 @@ Effect on the reviewer findings: Blocker 2 (the release verifier refuses new arc
 - Managing the user's own skills: install never overwrites or removes a skill it does not own.
 - Installing Orca's `orca-cli` and `orchestration`.
 - A general package manager: `wg` installs only the fixed list of skills that the flow needs (several lenses warn that (B) drifts toward this).
-- The change in the owner's private skills repository repository (a follow-up step for its owner).
+- The change in the owner's private skills repository (a follow-up step for its owner).
 
 ## Alternatives Weighed
 

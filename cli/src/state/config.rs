@@ -578,8 +578,16 @@ impl Config {
             .map(|d| self.load_plan(d))
             .transpose()?
             .unwrap_or(Value::Null);
+        let mut agents = self.agents(&plan)?;
+        if agents["reviewer"]
+            .get("agent")
+            .is_some_and(|agent| !matches!(agent.as_str(), Some("codex" | "claude")))
+        {
+            // Old plans could carry arbitrary settings for a role that wg ignored.
+            agents.as_object_mut().unwrap().shift_remove("reviewer");
+        }
         Ok(
-            json!({"path":self.path,"exists":self.path.exists(),"rules":rules,"rules_exist":rules.exists(),"wait_status":format!("Needs {human}"),"wait_label":format!("needs-{slug}"),"config":self.values,"agents":resolved_agents(&self.values["agents"], &plan["effort"]["agents"])?}),
+            json!({"path":self.path,"exists":self.path.exists(),"rules":rules,"rules_exist":rules.exists(),"wait_status":format!("Needs {human}"),"wait_label":format!("needs-{slug}"),"config":self.values,"agents":agents}),
         )
     }
 }

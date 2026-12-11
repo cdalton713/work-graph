@@ -262,10 +262,14 @@ def show_config(plan=None):
     """`wg config`: the config that wg uses, with where it came from, and whether the rules file exists.
     A key is never in the config, so nothing secret prints."""
     rules = Path(CONFIG["rules"]).expanduser()
+    agents = {role: resolve_agent(plan or {}, role) for role in AGENT_DEFAULTS}
+    if "reviewer" in CONFIG.get("agents", {}) or "reviewer" in (plan or {}).get("effort", {}).get("agents", {}):
+        reviewer = resolve_agent(plan or {}, "reviewer")
+        if "agent" not in reviewer or reviewer["agent"] in ("claude", "codex"):
+            agents["reviewer"] = reviewer
     print(json.dumps({"path": str(CONFIG_PATH), "exists": CONFIG_PATH.exists(), "rules": str(rules),
                       "rules_exist": rules.exists(), "wait_status": WAIT_STATUS, "wait_label": WAIT_LABEL,
-                      "config": CONFIG,
-                      "agents": {role: resolve_agent(plan or {}, role) for role in AGENT_DEFAULTS}}, indent=2))
+                      "config": CONFIG, "agents": agents}, indent=2))
     return 0
 
 

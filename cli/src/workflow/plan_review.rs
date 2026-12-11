@@ -426,6 +426,12 @@ fn reviewer(
         return Ok((json!({"agent":writer}), true));
     }
     let mut settings = roles.get("reviewer").cloned().unwrap_or(json!({}));
+    if settings
+        .get("agent")
+        .is_some_and(|agent| !matches!(agent.as_str(), Some("codex" | "claude")))
+    {
+        return Err("agents.reviewer.agent: must be claude or codex".into());
+    }
     let mut degraded = false;
     if !settings["agent"].is_string() {
         let (agent, is_degraded) = reviewer_agent(writer, launch::agent_installed)

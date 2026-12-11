@@ -9,7 +9,7 @@ use std::{
 };
 use wg::{
     automation::precheck::{Decision, wake},
-    host::{HOSTS, Outcome, Scope, for_row},
+    host::{HOSTS, Outcome, Scope, WorkspaceParent, WorkspaceRequest, for_row},
 };
 
 #[test]
@@ -71,15 +71,20 @@ impl Fixture {
     }
 
     fn command(&self, scenario: &str, test: &str, worktree: &Path) -> Command {
+        let mut command = self.command_for(&env::current_exe().unwrap(), scenario, worktree);
+        command.args(["--exact", test, "--nocapture"]);
+        command
+    }
+
+    fn command_for(&self, program: &Path, scenario: &str, worktree: &Path) -> Command {
         let dir = self.home.path();
-        let mut command = Command::new(env::current_exe().unwrap());
+        let mut command = Command::new(program);
         let path = env::join_paths(
             std::iter::once(dir.to_path_buf())
                 .chain(env::split_paths(&env::var_os("PATH").unwrap())),
         )
         .unwrap();
         command
-            .args(["--exact", test, "--nocapture"])
             .env("HERDR_FIXTURE", scenario)
             .env("HOME", dir)
             .env("PATH", path)
@@ -87,7 +92,8 @@ impl Fixture {
             .env("ORCA_CLI_COMMAND", dir.join("orca"))
             .env("CLAUDE_CONFIG_DIR", dir)
             .env("FIXTURE_WORKTREE", worktree)
-            .env_remove("HERDR_ENV");
+            .env_remove("HERDR_ENV")
+            .env("HERDR_SESSION", "wg-fixture");
         command
     }
 
@@ -111,11 +117,144 @@ impl Fixture {
     }
 }
 
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(cwd)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn linked_core(root: &Path, core: &Path) -> PathBuf {
+    let repo = root.join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["commit", "--allow-empty", "-m", "main"]);
+    git(
+        &repo,
+        &["worktree", "add", "-b", "core", core.to_str().unwrap()],
+    );
+    git(core, &["commit", "--allow-empty", "-m", "core"]);
+    repo
+}
+
+#[test]
+fn herdr_creates_worktrees_from_linked_core_and_lane_parents() {
+    let fixture = Fixture::new();
+    let root = fixture.home.path().canonicalize().unwrap();
+    let core = root.join("efforts/core");
+    let repo = linked_core(&root, &core);
+    fixture.run("worktree-parents", "herdr_workspace_fixture", &core);
+    let lane = root.join("efforts/lane");
+    let child = root.join("efforts/child");
+    assert_eq!(
+        git(&lane, &["rev-parse", "HEAD"]),
+        git(&core, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        git(&child, &["rev-parse", "HEAD"]),
+        git(&lane, &["rev-parse", "HEAD"])
+    );
+    assert!(
+        fixture
+            .calls()
+            .iter()
+            .filter(|args| args[2..4] == ["worktree", "create"])
+            .all(|args| args[4] == "--cwd" && Path::new(&args[5]) == repo)
+    );
+}
+
+#[test]
+fn herdr_health_install_creates_a_sibling_of_the_linked_core_at_its_head() {
+    let fixture = Fixture::new();
+    let root = fixture.home.path().canonicalize().unwrap();
+    let efforts = root.join("efforts");
+    let core = efforts.join("sample-core");
+    linked_core(&root, &core);
+    fs::create_dir(core.join(".wg")).unwrap();
+    fs::write(
+        core.join(".wg/plan.json"),
+        r#"{"effort":{"name":"Sample","team":"EX"}}"#,
+    )
+    .unwrap();
+    fs::write(core.join(".wg/keymap.json"), "{}").unwrap();
+    let config = root.join("config.json");
+    fs::write(&config, json!({"tick_roots": [efforts]}).to_string()).unwrap();
+    let output = fixture
+        .command_for(
+            Path::new(env!("CARGO_BIN_EXE_wg")),
+            "worktree-health",
+            &core,
+        )
+        .env("WG_CONFIG", config)
+        .env("HERDR_ENV", "1")
+        .env_remove("ORCA_AGENT_SESSION_ID")
+        .args(["health", core.to_str().unwrap(), "--install"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let health = efforts.join("sample-health");
+    assert_eq!(
+        git(&health, &["rev-parse", "HEAD"]),
+        git(&core, &["rev-parse", "HEAD"])
+    );
+    let keymap = wg::state::load_keymap(&core).unwrap();
+    assert_eq!(keymap["run"]["effort"]["health_worktree"], json!(health));
+}
+
+#[test]
+fn herdr_workspace_fixture() {
+    if env::var("HERDR_FIXTURE").as_deref() != Ok("worktree-parents") {
+        return;
+    }
+    let core = PathBuf::from(env::var_os("FIXTURE_WORKTREE").unwrap());
+    let host = for_row(&json!({"host": "herdr"})).unwrap();
+    let lane = host
+        .create_workspace(&WorkspaceRequest {
+            name: "lane",
+            branch: "lane",
+            base: "HEAD",
+            parent: WorkspaceParent::Core {
+                repo: &core,
+                selector: "",
+            },
+            setup: "skip",
+        })
+        .into_result()
+        .unwrap();
+    let child = host
+        .create_workspace(&WorkspaceRequest {
+            name: "child",
+            branch: "child",
+            base: "lane",
+            parent: WorkspaceParent::Child(&lane.details),
+            setup: "skip",
+        })
+        .into_result()
+        .unwrap();
+    assert_eq!(child.details["parentWorktreeId"], lane.details["id"]);
+}
+
 #[test]
 fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
     for (scenario, launches, cancel) in [
         ("lost", 1, 0),
         ("trust", 2, 1),
+        ("coordinator-name-lost", 3, 2),
+        ("coordinator-timeout", 3, 2),
+        ("coordinator-repeat-loss", 3, 2),
+        ("coordinator-not-ready", 2, 1),
+        ("coordinator-record-error", 2, 1),
+        ("coordinator-stale-row", 2, 1),
+        ("coordinator-busy", 1, 0),
         ("trust-overwritten", 1, 0),
         ("other-dialog", 1, 0),
         ("codex", 1, 0),
@@ -186,6 +325,7 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
         };
         assert_eq!(calls_to("agent", "start"), launches, "{scenario}");
         assert_eq!(calls_to("agent", "send-keys"), cancel, "{scenario}");
+        assert_eq!(calls_to("agent", "rename"), 0, "{scenario}");
         assert!(calls_to("tab", "create") <= 1, "{scenario}");
         if scenario == "malformed-config" {
             assert_eq!(calls_to("tab", "create"), 0);
@@ -213,6 +353,78 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
 }
 
 #[test]
+fn coordinator_recovery_requires_the_original_launch_across_invocations() {
+    for (change, value) in [
+        ("", Value::Null),
+        ("terminal_id", json!("term_other")),
+        ("cwd", json!("/fixture/other")),
+        ("tab_id", json!("w5:t9")),
+        ("agent", json!("codex")),
+        ("group", json!(16000)),
+        ("at", json!(0)),
+        ("unrecorded", Value::Null),
+    ] {
+        let fixture = Fixture::new();
+        let worktree = fixture.home.path().canonicalize().unwrap();
+        fixture.run("coordinator-resume", "herdr_start_fixture", &worktree);
+        let state_file = worktree.join("fixture-state.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+        let agent = state["agent"].as_object_mut().unwrap();
+        agent.remove("name");
+        agent.remove("launch_pending");
+        agent.insert("agent_status".into(), json!("idle"));
+        match change {
+            "group" => state["group"] = value,
+            "at" | "unrecorded" => {
+                let file = fs::read_dir(worktree.join(".local/state/work-graph/herdr-start"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+                    .unwrap();
+                if change == "unrecorded" {
+                    fs::remove_file(file).unwrap();
+                } else {
+                    let mut record: Value =
+                        serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                    record["launch"]["at"] = value;
+                    fs::write(file, record.to_string()).unwrap();
+                }
+            }
+            "" => {}
+            _ => state["agent"][change] = value,
+        }
+        fs::write(state_file, state.to_string()).unwrap();
+        let before = fixture.calls().len();
+        let output = fixture
+            .command("coordinator-resume", "herdr_start_fixture", &worktree)
+            .env(
+                "RECOVERY_EXPECTATION",
+                if change.is_empty() {
+                    "ready"
+                } else {
+                    "occupied"
+                },
+            )
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{change}: {output:?}");
+        let calls = fixture.calls();
+        let mutations: Vec<_> = calls[before..]
+            .iter()
+            .filter(|args| {
+                args[2] == "agent" && matches!(args[3].as_str(), "start" | "send-keys" | "rename")
+            })
+            .map(|args| args[3].as_str())
+            .collect();
+        if change.is_empty() {
+            assert_eq!(mutations, ["send-keys", "start"]);
+        } else {
+            assert!(mutations.is_empty(), "{change}: {mutations:?}");
+        }
+    }
+}
+
+#[test]
 fn herdr_start_fixture() {
     let Ok(scenario) = env::var("HERDR_FIXTURE") else {
         return;
@@ -234,13 +446,81 @@ fn herdr_start_fixture() {
         "host": "herdr", "herdr_session": "wg-fixture",
         "herdr_machine": (scenario == "remote").then_some("remote"),
         "ssh_alias": (scenario == "remote").then_some("example-remote"),
-        "agent_name": if scenario == "codex-dialog" { "wg-fedcba987654" } else { "wg-13579bdf0246" },
+        "agent_name": match scenario.as_str() {
+            "codex-dialog" => "wg-fedcba987654",
+            name if name.starts_with("coordinator-") => "wgc-13579bdf02",
+            _ => "wg-13579bdf0246",
+        },
         "workspace": "w5", "tab": null, "pane": null,
         "path": path, "agent": if scenario.starts_with("codex") { "codex" } else { "claude" },
         "prompt": "first prompt", "setup": "run"
     });
     let result = host.start_agent(&request);
+    if scenario == "coordinator-resume" {
+        let expectation = env::var("RECOVERY_EXPECTATION");
+        if expectation.as_deref() != Ok("ready") {
+            let expected = if expectation.as_deref() == Ok("occupied") {
+                "pane w5:p2 already contains an agent"
+            } else {
+                "Allow the proposed command?"
+            };
+            assert!(
+                matches!(result, Outcome::Refused(ref reason) if reason.contains(expected)),
+                "{result:?}"
+            );
+            return;
+        }
+    }
     match scenario.as_str() {
+        "coordinator-name-lost" | "coordinator-timeout" | "coordinator-repeat-loss" => {
+            let expected = if scenario == "coordinator-timeout" {
+                "timed out waiting for agent startup"
+            } else {
+                "coordinator started without herdr readiness"
+            };
+            assert!(
+                matches!(result, Outcome::Unconfirmed(ref text, _) if text.contains(expected)),
+                "{result:?}"
+            );
+            assert_doctor_coordinator_failure(expected);
+
+            let state_file = PathBuf::from(env::var_os("HOME").unwrap()).join("fixture-state.json");
+            let mut state: Value = serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+            assert_eq!(state["agent"]["agent_status"], "working");
+            state["agent"]["agent_status"] = json!("done");
+            fs::write(state_file, state.to_string()).unwrap();
+
+            let retry = host.start_agent(&request);
+            if scenario == "coordinator-repeat-loss" {
+                assert!(matches!(retry, Outcome::Unconfirmed(..)), "{retry:?}");
+                let repeated = host.start_agent(&request);
+                assert!(
+                    matches!(repeated, Outcome::Refused(ref text) if text.contains("recovery already attempted")),
+                    "{repeated:?}"
+                );
+                assert_doctor_coordinator_failure("recovery already attempted");
+            } else {
+                let binding = retry.into_result().unwrap();
+                assert!(host.ready_for_input(&binding));
+                assert!(doctor_coordinator_failures().is_empty());
+            }
+        }
+        "coordinator-busy" => {
+            for result in [result, host.start_agent(&request)] {
+                assert!(
+                    matches!(result, Outcome::Refused(ref text) if text.contains("pane w5:p2 already contains an agent")),
+                    "{result:?}"
+                );
+            }
+        }
+        "coordinator-not-ready" => {
+            let reason = "coordinator started without herdr readiness; wg cannot prompt it";
+            assert!(
+                matches!(result, Outcome::Unconfirmed(ref text, _) if text.contains(reason)),
+                "{result:?}"
+            );
+            assert_doctor_coordinator_failure(reason);
+        }
         "other-dialog" => {
             for result in [result, host.start_agent(&request)] {
                 assert!(
@@ -283,6 +563,35 @@ fn herdr_start_fixture() {
             assert_eq!(host.start_agent(&request).into_result().unwrap(), binding);
         }
     }
+}
+
+fn assert_doctor_coordinator_failure(reason: &str) {
+    let failures = doctor_coordinator_failures();
+    assert!(
+        failures.iter().any(|line| line.contains(reason)),
+        "{failures:?}"
+    );
+}
+
+fn doctor_coordinator_failures() -> Vec<String> {
+    let home = PathBuf::from(env::var_os("HOME").unwrap());
+    fs::write(
+        home.join(".local/state/work-graph/hosts.json"),
+        r#"{"version":1,"hosts":{"herdr":{"sessions":{},"plans":[]}}}"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_wg"))
+        .args(["doctor"])
+        .env("WG_CONFIG", home.join("config.json"))
+        .env("WG_UI_URL", "http://127.0.0.1:1")
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with("FAIL herdr coordinator"))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn marked_home(fixture: &Fixture) -> PathBuf {

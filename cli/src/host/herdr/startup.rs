@@ -2,7 +2,9 @@ use super::*;
 use crate::host::fill::trust;
 use std::time::Instant;
 
+pub(super) mod coordinator;
 pub(super) mod setup;
+use coordinator::Coordinator;
 
 /// The saved binding is filled with the tab and pane after herdr confirms them.
 /// The request adds a worktree path, agent kind, arguments, and optional first prompt.
@@ -39,13 +41,11 @@ pub(super) fn start(request: &Value) -> Result<Value> {
                 .map_err(Error::unavailable)?
         )
     );
-    let lock = machine::state_lock(
-        &machine::home()
-            .map_err(Error::unavailable)?
-            .join(".local/state/work-graph/herdr-start")
-            .join(lock_key),
-    )
-    .map_err(Error::unavailable)?;
+    let record = coordinator::records_dir()
+        .map_err(Error::unavailable)?
+        .join(lock_key)
+        .with_extension("json");
+    let lock = machine::state_lock(&record).map_err(Error::unavailable)?;
     lock.lock().map_err(Error::unavailable)?;
 
     let prepare_trust = || trust::arguments(kind, &path, ssh_alias).map_err(Error::Refused);
@@ -86,58 +86,95 @@ pub(super) fn start(request: &Value) -> Result<Value> {
     }
     binding.tab = Some(tab);
     binding.pane = Some(pane.clone());
-    if let Some(agent) = target.agent(&binding.name)? {
-        return existing(&target, &binding, &agent);
-    }
-    confirm_empty(&target, &pane)?;
-    wait_shell(&target, &pane, cwd, Duration::from_secs(30))?;
-    if let Some(agent) = target.agent(&binding.name)? {
-        return existing(&target, &binding, &agent);
-    }
-    confirm_empty(&target, &pane)?;
-    let args: Vec<String> = match request.get("args") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(args) => serde_json::from_value(args.clone()).map_err(Error::unavailable)?,
-    };
-    // A running Claude can overwrite its config while the setup script or tab starts.
-    let trust_args = trust_args
-        .filter(|_| kind != "claude" || binding.machine.is_some())
-        .map_or_else(prepare_trust, Ok)?;
-    let launch = |trust_args: &[String]| {
-        let mut command = vec![
-            "agent",
-            "start",
-            &binding.name,
-            "--kind",
-            kind,
-            "--pane",
-            &pane,
-            "--timeout",
-            "60000",
-            "--",
-        ];
-        command.extend(args.iter().map(String::as_str));
-        command.extend(trust_args.iter().map(String::as_str));
-        if let Some(prompt) = request["prompt"].as_str() {
-            command.push(prompt);
+    let coordinator = Coordinator::new(&target, &binding, kind, cwd, &record);
+    let mut recovered = false;
+    let result = (|| {
+        if let Some(agent) = target.agent(&binding.name)? {
+            return existing(&target, &binding, &agent);
         }
-        let reply = target.json(&command, Duration::from_secs(65), true)?;
-        existing(&target, &binding, &reply["result"]["agent"])
-    };
-    match launch(&trust_args) {
-        Err(error) if error.code("agent_not_ready") => {
-            retry_trust(&target, &binding, kind, &pane, cwd, || {
-                launch(&prepare_trust()?)
-            })
+        if let Some(coordinator) = &coordinator {
+            recovered = coordinator.recover()?;
         }
-        Err(Error::Unconfirmed(reason, _)) => {
-            if let Some(agent) = target.agent(&binding.name)? {
-                return existing(&target, &binding, &agent);
+        confirm_empty(&target, &pane)?;
+        wait_shell(&target, &pane, cwd, Duration::from_secs(30))?;
+        if let Some(agent) = target.agent(&binding.name)? {
+            return existing(&target, &binding, &agent);
+        }
+        let args: Vec<String> = match request.get("args") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(args) => serde_json::from_value(args.clone()).map_err(Error::unavailable)?,
+        };
+        // A running Claude can overwrite its config while the setup script or tab starts.
+        let trust_args = trust_args
+            .filter(|_| kind != "claude" || binding.machine.is_some())
+            .map_or_else(prepare_trust, Ok)?;
+        let launch = |trust_args: &[String], recovered| {
+            let mut command = vec![
+                "agent",
+                "start",
+                &binding.name,
+                "--kind",
+                kind,
+                "--pane",
+                &pane,
+                "--timeout",
+                "60000",
+                "--",
+            ];
+            command.extend(args.iter().map(String::as_str));
+            command.extend(trust_args.iter().map(String::as_str));
+            if let Some(prompt) = request["prompt"].as_str() {
+                command.push(prompt);
             }
             confirm_empty(&target, &pane)?;
-            Err(Error::Unconfirmed(reason, Some(binding.name)))
+            let reply = target.json(&command, Duration::from_secs(65), true);
+            if let Some(coordinator) = &coordinator {
+                let busy = reply
+                    .as_ref()
+                    .is_err_and(|error| error.code("agent_pane_busy"));
+                coordinator.observe_launch(recovered, busy);
+            }
+            existing(&target, &binding, &reply?["result"]["agent"])
+        };
+        let result = match launch(&trust_args, recovered) {
+            Err(error) if !recovered && error.code("agent_not_ready") => {
+                retry_trust(&target, &binding, kind, &pane, cwd, || {
+                    launch(&prepare_trust()?, false)
+                })
+            }
+            result => result,
+        };
+        if !recovered
+            && result.is_err()
+            && let Some(coordinator) = &coordinator
+            && coordinator.recover()?
+        {
+            recovered = true;
+            return launch(&prepare_trust()?, true);
         }
-        result => result,
+        match result {
+            Err(Error::Unconfirmed(reason, _)) => {
+                if let Some(agent) = target.agent(&binding.name)? {
+                    return existing(&target, &binding, &agent);
+                }
+                if coordinator.is_none() {
+                    confirm_empty(&target, &pane)?;
+                }
+                Err(Error::Unconfirmed(reason, Some(binding.name.clone())))
+            }
+            Err(error) if error.code("agent_pane_busy") => {
+                confirm_empty(&target, &pane)?;
+                Err(error)
+            }
+            result => result,
+        }
+    })();
+    let lost_name = result
+        .as_ref()
+        .is_err_and(|error| error.code("agent_name_not_found"));
+    match coordinator {
+        Some(coordinator) => coordinator.finish(result, recovered || lost_name),
+        None => result,
     }
 }
 
@@ -192,10 +229,14 @@ fn create_tab(target: &Target, workspace: &str, cwd: &str, name: &str) -> Result
     }
 }
 
+fn process_info(target: &Target, pane: &str, timeout: Duration) -> Result<Value> {
+    let mut reply = target.json(&["pane", "process-info", "--pane", pane], timeout, false)?;
+    Ok(reply["result"]["process_info"].take())
+}
+
 fn shell(target: &Target, pane: &str, cwd: &str, timeout: Duration) -> Result<bool> {
-    let reply = target.json(&["pane", "process-info", "--pane", pane], timeout, false)?;
-    let info = &reply["result"]["process_info"];
-    let foreground = array(info, "foreground_processes")?;
+    let info = process_info(target, pane, timeout)?;
+    let foreground = array(&info, "foreground_processes")?;
     let shell = info["shell_pid"]
         .as_u64()
         .ok_or_else(|| Error::unavailable("herdr pane has no shell pid"))?;
@@ -226,12 +267,15 @@ fn wait_shell(target: &Target, pane: &str, cwd: &str, wait: Duration) -> Result<
     }
 }
 
-fn confirm_empty(target: &Target, pane: &str) -> Result<()> {
-    if target
+fn pane_has_agent(target: &Target, pane: &str) -> Result<bool> {
+    Ok(target
         .agent_list()?
         .iter()
-        .any(|agent| agent["pane_id"] == pane)
-    {
+        .any(|agent| agent["pane_id"] == pane))
+}
+
+fn confirm_empty(target: &Target, pane: &str) -> Result<()> {
+    if pane_has_agent(target, pane)? {
         return Err(Error::Refused(format!(
             "agent step: pane {pane} already contains an agent"
         )));
@@ -285,6 +329,10 @@ fn retry_trust(
             "the blocked herdr agent is in a different pane".into(),
         ));
     }
+    let coordinator = kind == "claude" && binding.name.starts_with("wgc-");
+    if coordinator && ready(&agent) {
+        return existing(target, binding, &agent);
+    }
     let screen = target.tail(&binding.name, "detection")?;
     let trusted_dialog = match kind {
         "claude" => screen.contains("Is this a project you created or one you trust"),
@@ -312,12 +360,26 @@ fn retry_trust(
         }
         let at_shell = shell(target, pane, cwd, wait.min(READ_TIMEOUT))?;
         let agent = target.agent(&binding.name)?;
-        if at_shell && agent.is_none() {
-            confirm_empty(target, pane)?;
-            return match launch() {
-                Err(error) if error.code("agent_not_ready") => Err(blocked(target, binding)),
-                result => result,
-            };
+        if !at_shell
+            && coordinator
+            && let Some(agent) = &agent
+            && binding.matches(agent)
+            && ready(agent)
+        {
+            return existing(target, binding, agent);
+        }
+        if agent.is_none() {
+            if at_shell && !pane_has_agent(target, pane)? {
+                return match launch() {
+                    Err(error) if error.code("agent_not_ready") => Err(blocked(target, binding)),
+                    result => result,
+                };
+            }
+            if !at_shell && coordinator && pane_has_agent(target, pane)? {
+                return Err(Error::Refused(format!(
+                    "agent step: pane {pane} already contains an agent"
+                )));
+            }
         }
         if exit_center
             && !at_shell

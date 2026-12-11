@@ -661,6 +661,9 @@ pub(crate) fn diagnostics(config: &crate::state::Config) -> crate::diagnostics::
         Ok(SenderHealth::SessionListFailed(error)) => ("FAIL".into(), format!("sender: {error}")),
         Err(error) => ("FAIL".into(), format!("sender: {error}")),
     });
+    lines.extend(startup::coordinator::diagnostics().unwrap_or_else(|error| {
+        vec![("FAIL".into(), format!("herdr coordinator state: {error}"))]
+    }));
     let mut open_work = false;
     let mut worker_kinds = BTreeSet::new();
     for path in marker["plans"]
@@ -787,20 +790,29 @@ fn check_wg_versions(settings: &Value) -> crate::diagnostics::Lines {
 }
 
 fn version_parts(text: &str) -> Option<[u64; 3]> {
-    let version = text.split_whitespace().last()?.trim_start_matches('v');
-    let mut parts = version.split('.');
-    let triple = [
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-    ];
-    parts.next().is_none().then_some(triple)
+    text.split_whitespace().find_map(|token| {
+        let mut parts = token.trim_start_matches('v').split('.');
+        let triple = [
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        ];
+        parts.next().is_none().then_some(triple)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn rollback_guard_reads_wg_version_before_target() {
+        assert_eq!(
+            version_parts("wg 0.9.1 aarch64-apple-darwin\n"),
+            Some([0, 9, 1])
+        );
+    }
 
     #[test]
     fn herdr_waits_for_the_last_orca_row_to_close_before_taking_over() {

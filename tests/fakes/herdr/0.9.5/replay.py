@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 
@@ -17,7 +18,11 @@ TARGET = ARGS[:2]
 COMMAND = ARGS[2:4]
 TAIL = ARGS[4:]
 CODEX_DIALOG = SCENARIO == "codex-dialog"
-WORKER = "wg-fedcba987654" if CODEX_DIALOG else "wg-13579bdf0246"
+COORDINATOR = SCENARIO.startswith("coordinator-")
+if COORDINATOR:
+    WORKER = "wgc-13579bdf02"
+else:
+    WORKER = "wg-fedcba987654" if CODEX_DIALOG else "wg-13579bdf0246"
 AGENT_KIND = "codex" if CODEX_DIALOG else "claude"
 TAB_CREATE = "tab-create-codex" if CODEX_DIALOG else "tab-create"
 PANE = "w5:p3" if CODEX_DIALOG else "w5:p2"
@@ -38,11 +43,57 @@ def save():
     STATE.write_text(json.dumps(state))
 
 
+def reject(code, message):
+    print(json.dumps({"error": {"code": code, "message": message}}), file=sys.stderr)
+    raise SystemExit(1)
+
+
+def option(name):
+    return TAIL[TAIL.index(name) + 1]
+
+
+def git(cwd, *args):
+    return subprocess.check_output(["git", "-C", cwd, *args], text=True, stderr=subprocess.PIPE).strip()
+
+
+if ARGS == ["--version"]:
+    print("herdr 0.9.5")
+    raise SystemExit(0)
+
 with TRAIL.open("a") as file:
     file.write(json.dumps(ARGS) + "\n")
 
 state = json.loads(STATE.read_text()) if STATE.exists() else {}
 agent = state.get("agent")
+
+if COMMAND[0] == "worktree":
+    verb = COMMAND[1]
+    if verb in ("create", "open", "list"):
+        cwd = option("--cwd")
+        try:
+            repo = Path(git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")).parent
+        except subprocess.CalledProcessError:
+            reject("not_git_repository", "The source directory is not a Git repository")
+        if verb in ("create", "open") and repo != Path(cwd):
+            reject("linked_worktree_source", "New and open worktree actions start from the repo parent workspace")
+        if verb == "list":
+            def listed(reply):
+                result = reply["result"]
+                result["source"]["repo_key"] = str(repo / ".git")
+                result["worktrees"] = state.get("worktrees", [])
+            respond("worktrees", listed)
+        if verb == "create":
+            path, branch = option("--path"), option("--branch")
+            git(repo, "worktree", "add", "-b", branch, path, option("--base"))
+
+            def created(reply):
+                result = reply["result"]
+                tree = result["worktree"]
+                tree.update(path=path, branch=branch)
+                result["workspace"]["worktree"]["repo_key"] = str(repo / ".git")
+                state.setdefault("worktrees", []).append(tree)
+                save()
+            respond("worktree-create", created)
 
 if COMMAND == ["session", "list"]:
     if SCENARIO.startswith("wake-unreadable"):
@@ -58,6 +109,9 @@ if COMMAND == ["agent", "list"]:
             items = [dict(example, name="manual", cwd=CWD, agent_status="unknown")]
         else:
             items = [agent] if agent else []
+        if state.pop("stale_row", False):
+            del state["agent"]
+            save()
         reply["result"]["agents"] = items
 
     if SCENARIO == "malformed":
@@ -102,21 +156,27 @@ if COMMAND == ["tab", "create"]:
     respond(TAB_CREATE)
 
 if COMMAND == ["pane", "process-info"]:
+    if state.get("fail_process_info"):
+        reject("fixture_read_error", "process info unavailable")
     def pane_cwd(reply):
-        reply["result"]["process_info"]["foreground_processes"][0]["cwd"] = CWD
+        info = reply["result"]["process_info"]
+        info["foreground_processes"][0]["cwd"] = CWD
+        if COORDINATOR and agent and "group" in state and not state.get("stale_row"):
+            info["foreground_process_group_id"] = state["group"]
+            info["foreground_processes"][0]["pid"] = state["group"]
     if CODEX_DIALOG:
         respond("codex-busy" if agent else "codex-shell", pane_cwd)
-    respond("claude-exiting" if agent else "claude-shell", pane_cwd)
+    respond("claude-exiting" if agent and not state.get("stale_row") else "claude-shell", pane_cwd)
 
 if COMMAND == ["agent", "get"]:
-    if agent:
+    if agent and (not COORDINATOR or TAIL[0] in (agent.get("name"), PANE)):
         def get(reply):
             reply["result"]["agent"] = agent
         respond("agent-get", get)
     respond(f"{AGENT_KIND}-name-released")
 
 if COMMAND == ["agent", "read"]:
-    if SCENARIO == "other-dialog":
+    if SCENARIO in ("other-dialog", "coordinator-resume"):
         print("Allow the proposed command?")
         raise SystemExit(0)
     if CODEX_DIALOG and state.get("escaped"):
@@ -124,6 +184,20 @@ if COMMAND == ["agent", "read"]:
     respond(f"{AGENT_KIND}-dialog")
 
 if COMMAND == ["agent", "send-keys"]:
+    if COORDINATOR:
+        if TAIL == [PANE, "ctrl+c"]:
+            assert "name" not in agent
+            del state["agent"]
+            save()
+            respond("claude-escape")
+        assert TAIL == [WORKER, "esc"]
+        if SCENARIO == "coordinator-stale-row":
+            state["agent"].pop("name")
+            state["stale_row"] = True
+        else:
+            del state["agent"]
+        save()
+        respond("claude-escape")
     if CODEX_DIALOG and TAIL == [WORKER, "esc"]:
         assert not state.get("escaped")
         state["escaped"] = True
@@ -156,6 +230,46 @@ if COMMAND == ["agent", "start"]:
         state["agent"] = CAPTURES[f"{AGENT_KIND}-blocked-get"]["output"]["result"]["agent"]
         save()
         respond(f"{AGENT_KIND}-blocked")
+    if COORDINATOR and not state.get("retried"):
+        if SCENARIO == "coordinator-busy":
+            state["agent"] = dict(CAPTURES["claude-retry"]["output"]["result"]["agent"], cwd=CWD)
+            del state["agent"]["name"]
+            del state["agent"]["interactive_ready"]
+            save()
+            reject("agent_pane_busy", "pane has a foreground process")
+        state["retried"] = True
+        state["group"] = 15856
+        state["agent"] = dict(
+            CAPTURES["claude-blocked-get"]["output"]["result"]["agent"],
+            name=WORKER, cwd=CWD,
+        )
+        save()
+        respond("claude-blocked")
+    if COORDINATOR:
+        state["group"] = state.get("group", 15856) + 1
+        if SCENARIO in ("coordinator-name-lost", "coordinator-timeout", "coordinator-repeat-loss"):
+            first_failure = not state.get("relaunch_failed")
+            if first_failure or SCENARIO == "coordinator-repeat-loss":
+                state["relaunch_failed"] = True
+                replacement = dict(CAPTURES["claude-retry"]["output"]["result"]["agent"], cwd=CWD)
+                replacement.pop("name")
+                replacement.pop("interactive_ready")
+                replacement["agent_status"] = "working" if first_failure else "done"
+                state["agent"] = replacement
+                save()
+                if SCENARIO == "coordinator-timeout":
+                    reject("timeout", "timed out waiting for agent startup")
+                reject("agent_name_not_found", "named agent no longer owns the target terminal")
+        def relaunched(reply):
+            agent = reply["result"]["agent"]
+            agent.update(cwd=CWD, name=WORKER)
+            if SCENARIO == "coordinator-not-ready":
+                del agent["interactive_ready"]
+            if SCENARIO == "coordinator-record-error":
+                state["fail_process_info"] = True
+            state["agent"] = agent
+            save()
+        respond("claude-retry", relaunched)
     state["agent"] = CAPTURES[f"{AGENT_KIND}-retry"]["output"]["result"]["agent"]
     save()
     if SCENARIO == "lost":

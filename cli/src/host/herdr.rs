@@ -300,6 +300,15 @@ fn workspaces(target: &Target, repo: &Path) -> Result<Vec<Workspace>> {
         .collect()
 }
 
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let output = machine::output(
+        Command::new("git").current_dir(dir).args(args),
+        READ_TIMEOUT,
+    )
+    .map_err(Error::unavailable)?;
+    Ok(output.trim_end_matches('\n').into())
+}
+
 pub(super) fn session_inventory() -> Result<Vec<(String, bool)>> {
     let reply = Target::caller().read(&["session", "list", "--json"])?;
     array(&reply, "sessions")?
@@ -373,28 +382,42 @@ impl Host for Herdr {
             ) {
                 return Err(Error::Refused("invalid herdr worktree name".into()));
             }
-            let (cwd, parent) = match &request.parent {
+            let (parent_checkout, parent) = match &request.parent {
                 WorkspaceParent::Child(parent) => {
                     (PathBuf::from(field(parent, "path")?), parent["id"].as_str())
                 }
                 WorkspaceParent::Core { repo, .. } => (repo.to_path_buf(), None),
             };
-            let cwd = cwd.canonicalize().map_err(Error::unavailable)?;
-            let path = cwd
+            let parent_checkout = parent_checkout.canonicalize().map_err(Error::unavailable)?;
+            let path = parent_checkout
                 .parent()
                 .ok_or_else(|| Error::Refused("worktree must have a parent directory".into()))?
                 .join(request.name);
+            // Herdr accepts create from the main checkout only. Keep the
+            // placement and any checkout-relative HEAD on the requested parent.
+            let common = git(
+                &parent_checkout,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?;
+            let source = Path::new(&common)
+                .parent()
+                .ok_or_else(|| Error::Refused("Git common directory has no parent".into()))?;
+            let base = if request.base == "HEAD" && parent_checkout != source {
+                &git(&parent_checkout, &["rev-parse", "HEAD"])?
+            } else {
+                request.base
+            };
             let target = Target::caller();
             let reply = target.json(
                 &[
                     "worktree",
                     "create",
                     "--cwd",
-                    &cwd.to_string_lossy(),
+                    &source.to_string_lossy(),
                     "--branch",
                     request.branch,
                     "--base",
-                    request.base,
+                    base,
                     "--path",
                     &path.to_string_lossy(),
                     "--no-focus",

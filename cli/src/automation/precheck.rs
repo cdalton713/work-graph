@@ -2,6 +2,7 @@
 use super::machine::*;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::Path};
 
 pub enum Decision {
@@ -51,8 +52,9 @@ fn seconds(value: &Value) -> Option<f64> {
 }
 
 /// Record the Orca session that runs `wg next` in the plan worktree as the effort's coordinator.
-/// Reviewers and other workers in that worktree never run `wg next`, and the status check runs
-/// it from its own worktree.
+/// The status check runs `wg next` from its own worktree with `--no-publish`. A session takes
+/// over the record only while the recorded one does not work, so a reviewer that runs `wg next`
+/// in the core worktree cannot take it from a working coordinator.
 pub fn record_coordinator(dir: &Path, now: DateTime<Utc>) -> Result<()> {
     let Some(session) = std::env::var("ORCA_AGENT_SESSION_ID")
         .ok()
@@ -64,10 +66,15 @@ pub fn record_coordinator(dir: &Path, now: DateTime<Utc>) -> Result<()> {
     if !std::env::current_dir()?.canonicalize()?.starts_with(&here) {
         return Ok(());
     }
-    // A wait loop refreshes often; one write a minute keeps `coordinator_seen` fresh enough.
-    let row = &crate::state::load_keymap(dir)?["run"]["effort"];
-    if row["coordinator_session"] == session.as_str()
-        && seconds(&row["coordinator_seen"]).is_some_and(|t| now.timestamp() as f64 - t < 60.)
+    let km = crate::state::load_keymap(dir)?;
+    let row = &km["run"]["effort"];
+    if row["coordinator_session"] == session.as_str() {
+        // A wait loop refreshes often; one write a minute keeps `coordinator_seen` fresh enough.
+        if seconds(&row["coordinator_seen"]).is_some_and(|t| now.timestamp() as f64 - t < 60.) {
+            return Ok(());
+        }
+    } else if row["coordinator_session"].is_string()
+        && coordinator(&km, &agents(false)?).is_some_and(|a| a["state"] == "working")
     {
         return Ok(());
     }
@@ -89,22 +96,54 @@ fn coordinator<'a>(km: &Value, alive: &'a [Value]) -> Option<&'a Value> {
     alive.iter().find(|a| a["orcaSessionId"] == session)
 }
 
-/// An effort with no recorded coordinator keeps the old rule until its first `wg next`:
-/// any agent that runs in the plan worktree counts as its coordinator.
-fn runs_coordinator(path: &Path, km: &Value, alive: &[Value]) -> bool {
-    if km["run"]["effort"]["coordinator_session"].is_string() {
-        coordinator(km, alive).is_some_and(|a| a["state"] != "done")
-    } else {
-        alive
-            .iter()
-            .any(|a| a["state"] != "done" && Path::new(text(&a["path"])) == path)
-    }
-}
-
-/// Whether the recorded coordinator of the effort works now (a stall alarm waits for it).
+/// Whether the recorded coordinator of the effort works now.
 pub(super) fn coordinator_working(km: &Value) -> Result<bool> {
     let alive = agents(false)?;
     Ok(coordinator(km, &alive).is_some_and(|a| a["state"] == "working"))
+}
+
+/// Wake an idle coordinator: Orca delivers the message as its next turn. A chat agent takes its
+/// session id; a terminal agent takes the handle of its pane.
+pub fn nudge(agent: &Value) -> Result<()> {
+    let to = if agent["kind"] == "terminal" {
+        let reply = orca(&["terminal", "list", "--environment", "local"])?;
+        reply["terminals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| {
+                t["worktreeId"] == agent["worktreeId"]
+                    && format!("{}:{}", text(&t["tabId"]), text(&t["leafId"]))
+                        == text(&agent["paneKey"])
+            })
+            .and_then(|t| t["handle"].as_str())
+            .ok_or("the terminal of the coordinator is not found")?
+            .to_owned()
+    } else {
+        format!("orca_session_id:{}", text(&agent["orcaSessionId"]))
+    };
+    orca(&[
+        "orchestration",
+        "send",
+        "--to",
+        &to,
+        "--type",
+        "handoff",
+        "--subject",
+        "wg wake: run wg next",
+        "--body",
+        "wg next has do lines and you are idle. Run wg next for your plan directory now and act on its lines, as references/coordinator.md \"Loop\" says.",
+    ])?;
+    Ok(())
+}
+
+/// Change wake.json under its lock, so wakes of other efforts keep their entries.
+fn update(path: &Path, change: impl FnOnce(&mut Value)) -> Result<()> {
+    let lock = state_lock(path)?;
+    lock.lock()?;
+    let mut state = read_state(path)?;
+    change(&mut state);
+    save_state(path, &state)
 }
 
 pub fn wake(
@@ -112,30 +151,31 @@ pub fn wake(
     km: &Value,
     now: f64,
     remote: impl FnOnce() -> Result<Decision>,
-    nudge: impl FnOnce(&str) -> Result<()>,
+    nudge: impl FnOnce(&Value) -> Result<()>,
 ) -> Result<Decision> {
     if unloaded(km) {
         return Ok(Decision::Skip("the plan is not loaded".into()));
     }
     let here = dir.canonicalize()?;
+    let here_text = here.display().to_string();
+    let path = home()?.join(".local/state/work-graph/wake.json");
     let alive = match agents(false) {
         Ok(alive) => alive,
         Err(e) => return Ok(unavailable(e)),
     };
-    let row = &km["run"]["effort"];
-    if !row["coordinator_session"].is_string()
-        && alive
-            .iter()
-            .any(|a| a["state"] != "done" && Path::new(text(&a["path"])) == here)
-    {
-        return Ok(Decision::Skip(
-            "an agent runs in this worktree, and no coordinator session is recorded yet".into(),
-        ));
+    // One wake at a time for each effort: a second one would decide on the same old state.
+    let hash = format!("{:x}", Sha256::digest(here_text.as_bytes()));
+    let guard = state_lock(&path.with_file_name(format!("wake-{}.json", &hash[..12])))?;
+    match guard.try_lock() {
+        Ok(()) => (),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Ok(Decision::Skip("another wake runs for this effort".into()));
+        }
+        Err(e) => return Err(e.into()),
     }
-    let here_text = here.display().to_string();
-    let path = home()?.join(".local/state/work-graph/wake.json");
-    let mut state = read_state(&path)?;
+    let state = read_state(&path)?;
     let nudge_key = format!("{here_text}#nudge");
+    let row = &km["run"]["effort"];
     let seen = seconds(&row["coordinator_seen"]);
     let current = coordinator(km, &alive);
     let mut nudged_at = None;
@@ -144,6 +184,10 @@ pub fn wake(
         let id = text(&agent["orcaSessionId"]);
         match text(&agent["state"]) {
             "working" => {
+                // A coordinator can work for hours on the same lines: the read sends the alarm.
+                if stall_due(dir, row)? {
+                    remote()?;
+                }
                 return Ok(Decision::Skip(format!("the coordinator {id} is working")));
             }
             "waiting" | "blocked" => {
@@ -175,13 +219,25 @@ pub fn wake(
     let reason = match remote()? {
         Decision::Skip(reason) => {
             if state.get(&nudge_key).is_some() {
-                state.as_object_mut().map(|s| s.remove(&nudge_key));
-                save_state(&path, &state)?;
+                update(&path, |s| {
+                    s.as_object_mut().map(|s| s.remove(&nudge_key));
+                })?;
             }
             return Ok(Decision::Skip(reason));
         }
         Decision::Start(reason) => reason,
     };
+    // The read takes time: a coordinator that ran wg next meanwhile made progress.
+    if let Some(agent) = current {
+        let fresh = crate::state::load_keymap(dir)?;
+        if fresh["run"]["effort"]["coordinator_session"] != agent["orcaSessionId"]
+            || seconds(&fresh["run"]["effort"]["coordinator_seen"]) != seen
+        {
+            return Ok(Decision::Skip(
+                "the coordinator ran wg next during this check".into(),
+            ));
+        }
+    }
     let reason = match (current, nudged_at) {
         (None, _) => reason,
         (Some(agent), Some(at)) => format!(
@@ -191,10 +247,11 @@ pub fn wake(
         ),
         (Some(agent), None) => {
             let id = text(&agent["orcaSessionId"]);
-            match nudge(id) {
+            match nudge(agent) {
                 Ok(()) => {
-                    state[&nudge_key] = json!({"session": id, "at": now});
-                    save_state(&path, &state)?;
+                    update(&path, |s| {
+                        s[&nudge_key] = json!({"session": id, "at": now});
+                    })?;
                     return Ok(Decision::Skip(format!(
                         "nudged the idle coordinator {id}: {reason}"
                     )));
@@ -206,7 +263,20 @@ pub fn wake(
             }
         }
     };
-    start(&here_text, km, &alive, now, &path, &mut state, reason)
+    start(&here_text, km, &alive, now, &path, &state, reason)
+}
+
+/// Whether the journal has no change for the stall time and that stall got no alarm yet.
+fn stall_due(dir: &Path, row: &Value) -> Result<bool> {
+    let Some(last) = super::findings::last_change(dir)? else {
+        return Ok(false);
+    };
+    let stamp = DateTime::from_timestamp(last, 0)
+        .ok_or("invalid journal time")?
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    Ok(Utc::now().timestamp() - last >= super::notices::STALL_AFTER
+        && row["stall_alarm"] != stamp.as_str())
 }
 
 fn start(
@@ -215,7 +285,7 @@ fn start(
     alive: &[Value],
     now: f64,
     path: &Path,
-    state: &mut Value,
+    state: &Value,
     reason: String,
 ) -> Result<Decision> {
     let coordinators = alive
@@ -223,16 +293,17 @@ fn start(
         .filter(|a| a["state"] != "done")
         .map(|a| Path::new(text(&a["path"])))
         .filter(|p| p.as_os_str() != here)
+        .collect::<HashSet<_>>()
+        .into_iter()
         .filter(|p| {
-            let files = crate::state::files(p);
-            files.join("plan.json").is_file()
-                && crate::state::load_keymap(p).is_ok_and(|km| runs_coordinator(p, &km, alive))
+            crate::state::files(p).join("plan.json").is_file()
+                && crate::state::load_keymap(p)
+                    .is_ok_and(|km| coordinator(&km, alive).is_some_and(|a| a["state"] != "done"))
         })
-        .collect::<HashSet<_>>();
-    if coordinators.len() >= 2 {
+        .count();
+    if coordinators >= 2 {
         return Ok(Decision::Skip(format!(
-            "{} coordinator agents run on this machine (limit 2)",
-            coordinators.len()
+            "{coordinators} coordinator agents run on this machine (limit 2)"
         )));
     }
     let mut starts: Vec<f64> =
@@ -253,9 +324,10 @@ fn start(
         )));
     }
     starts.push(now);
-    state[here] = json!(starts);
-    state[format!("{here}#last")] = json!({"at": now, "reason": reason});
-    save_state(path, state)?;
+    update(path, |s| {
+        s[here] = json!(starts);
+        s[format!("{here}#last")] = json!({"at": now, "reason": reason});
+    })?;
     Ok(Decision::Start(reason))
 }
 

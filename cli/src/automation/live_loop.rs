@@ -654,28 +654,11 @@ pub(super) fn wake_command(dir: &Path) -> Result<u8> {
                 None => Decision::Skip(format!("nothing to do: {}", a.head)),
             })
         },
-        nudge,
+        precheck::nudge,
     )?;
     let (code, msg) = decision.result();
     println!("{msg}");
     Ok(code)
-}
-
-/// Wake an idle coordinator session: Orca delivers the mail as its next turn.
-fn nudge(session: &str) -> Result<()> {
-    orca(&[
-        "orchestration",
-        "send",
-        "--to",
-        &format!("orca_session_id:{session}"),
-        "--type",
-        "handoff",
-        "--subject",
-        "wg wake: run wg next",
-        "--body",
-        "wg next has do lines and you are idle. Run wg next for your plan directory now and act on its lines, as references/coordinator.md \"Loop\" says.",
-    ])?;
-    Ok(())
 }
 
 struct Tick<'a>(&'a Installation);

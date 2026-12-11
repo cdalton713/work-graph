@@ -1,6 +1,7 @@
 //! Age and agent liveness of the `wait worker|reviewer|review` lines.
 use super::{machine::*, precheck::duration};
 use serde_json::Value;
+use std::time::{Duration, Instant};
 
 /// The time limit of each wait kind, in seconds. An older wait becomes a `do stalled` line.
 const LIMITS: [(&str, i64); 3] = [
@@ -42,10 +43,16 @@ enum Agent {
     Unknown(String),
 }
 
-fn agent(dispatch: Option<&str>, probe: &mut Probe) -> Agent {
+/// All Orca reads of one scan together get this long; later waits show an unknown state.
+const PROBE_BUDGET: Duration = Duration::from_secs(20);
+
+fn agent(dispatch: Option<&str>, probe: &mut Probe, deadline: Instant) -> Agent {
     let Some(id) = dispatch else {
         return Agent::Unknown("no agent recorded".into());
     };
+    if Instant::now() >= deadline {
+        return Agent::Unknown("agent state unknown (no time left to read Orca)".into());
+    }
     match probe(id) {
         Ok(None) => Agent::Ended(format!("dispatch {id} is missing in Orca")),
         Ok(Some(w)) => {
@@ -56,8 +63,14 @@ fn agent(dispatch: Option<&str>, probe: &mut Probe) -> Agent {
                 );
             if ended {
                 Agent::Ended(format!("dispatch {id} {}", text(&w["state"])))
-            } else if w["liveness"].as_str().is_some_and(|l| l != "live") {
-                Agent::Ended(format!("dispatch {id} is {}", text(&w["liveness"])))
+            } else if w["liveness"] == "exited" {
+                Agent::Ended(format!("dispatch {id} is exited"))
+            } else if w["liveness"] != "live" {
+                // Orca could not prove the agent alive or gone: the job can still run.
+                Agent::Unknown(format!(
+                    "agent liveness {}",
+                    w["liveness"].as_str().unwrap_or("unknown")
+                ))
             } else {
                 Agent::Live(format!(
                     "agent live{}",
@@ -85,6 +98,7 @@ pub(crate) fn check(
     now: i64,
     probe: &mut Probe,
 ) {
+    let deadline = Instant::now() + PROBE_BUDGET;
     let mut journal = Some(journal);
     let mut entries = Vec::new();
     for (level, line) in lines.iter_mut() {
@@ -104,22 +118,29 @@ pub(crate) fn check(
         {
             entries = read();
         }
-        let (dispatch, since) = match kind {
-            "worker" => (row["dispatch"].as_str(), epoch(&row["started_at"])),
-            "reviewer" => {
-                let id = row["review_dispatch"].as_str();
-                (id, set_at(&entries, key, "review_dispatch", id))
-            }
-            _ => (
-                row["merge_review_dispatch"].as_str(),
-                set_at(&entries, key, "merge_review", Some("requested")),
-            ),
-        };
+        let (dispatch, since) =
+            match kind {
+                "worker" => (row["dispatch"].as_str(), epoch(&row["started_at"])),
+                "reviewer" => {
+                    let id = row["review_dispatch"].as_str();
+                    (id, set_at(&entries, key, "review_dispatch", id))
+                }
+                _ => {
+                    // A new request records `merge_review` or counts `thorough_count` again; a
+                    // dispatch counts only when it was recorded for the current request.
+                    let since = set_at(&entries, key, "merge_review", Some("requested"))
+                        .max(set_at(&entries, key, "thorough_count", None));
+                    let id = row["merge_review_dispatch"].as_str();
+                    let current = set_at(&entries, key, "merge_review_dispatch", id)
+                        .is_some_and(|at| since.is_none_or(|since| at >= since));
+                    (id.filter(|_| current), since)
+                }
+            };
         let age = since.map(|t| (now - t).max(0));
         let shown = age.map_or("age unknown".into(), |a| format!("age {}", duration(a)));
         let head = line.split_once(':').map_or(line.as_str(), |(head, _)| head);
         let rest = head.split_once(' ').map_or("", |(_, rest)| rest).to_owned();
-        match (agent(dispatch, probe), age.filter(|a| *a > limit)) {
+        match (agent(dispatch, probe, deadline), age.filter(|a| *a > limit)) {
             (Agent::Ended(ended), _) => {
                 *level = "do".into();
                 *line = format!(
@@ -208,6 +229,49 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn an_unverifiable_agent_keeps_its_wait() {
+        let km =
+            json!({"run":{"nodes":{"a":{"dispatch":"ctx_a","started_at":"2026-12-10T10:00:00Z"}}}});
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-10T10:10:00Z")
+            .unwrap()
+            .timestamp();
+        let mut found = lines(&[("wait", "worker a EX-1: job=work")]);
+        check(&mut found, &km, Vec::new, now, &mut |_| {
+            Ok(Some(json!({"state":"ready","liveness":"unverifiable"})))
+        });
+        assert_eq!(
+            found[0],
+            (
+                "wait".into(),
+                "worker a EX-1: job=work (age 10m, agent liveness unverifiable)".into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_new_review_request_does_not_take_the_old_reviewer() {
+        let km = json!({"run":{"nodes":{"a":{"merge_review":"requested","merge_review_dispatch":"ctx_old"}}}});
+        let journal = [
+            json!({"key":"a","time":"2026-12-10T08:00:00Z","changes":{"merge_review_dispatch":[null,"ctx_old"]}}),
+            json!({"key":"a","time":"2026-12-10T09:00:00Z","changes":{"thorough_count":["1","2"]}}),
+        ];
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-10T09:30:00Z")
+            .unwrap()
+            .timestamp();
+        let mut found = lines(&[(
+            "wait",
+            "review a EX-1: #7: the thorough review is requested",
+        )]);
+        check(&mut found, &km, || journal.to_vec(), now, &mut |_| {
+            panic!("the old dispatch is not read")
+        });
+        assert_eq!(
+            found[0].1,
+            "review a EX-1: #7: the thorough review is requested (age 30m, no agent recorded)"
+        );
     }
 
     #[test]

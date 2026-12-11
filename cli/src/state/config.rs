@@ -233,7 +233,9 @@ fn validate(config: &Value) -> io::Result<()> {
             "context_limit must be 0 (off) or a token count of 100000 or more",
         ));
     }
-    if let Some(hours) = config.get("quiet_hours").filter(|v| !v.is_null())
+    if let Some(hours) = config
+        .get("quiet_hours")
+        .filter(|v| !v.is_null() && **v != Value::Bool(false))
         && !(hours.is_object()
             && minute(&hours["from"]).is_some()
             && minute(&hours["to"]).is_some()

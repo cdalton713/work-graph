@@ -367,7 +367,7 @@ pub(super) fn notify(e: &Effort, lines: &[(String, String)], asks: &[Value]) -> 
         }
         guard.save_keymap(&km)?;
     }
-    remind(e, channels, &entries, now)
+    remind(e, channels, &entries, asks, now)
 }
 
 /// A move of the human that waits this long gets one reminder through every channel.
@@ -436,9 +436,14 @@ fn broadcast<'c>(
     sent
 }
 
-/// Whether `now` is in the quiet hours of the config (`quiet_hours`).
+/// Whether `now` is in the quiet hours: `quiet_hours` of the config, else 21:00 to 07:00 in the
+/// machine's local time. `"quiet_hours": false` turns them off.
 pub(super) fn quiet(settings: &Value, now: DateTime<Utc>) -> bool {
-    let hours = &settings["quiet_hours"];
+    let default = json!({"from": "21:00", "to": "07:00"});
+    let hours = match settings.get("quiet_hours") {
+        None | Some(Value::Null) => &default,
+        Some(hours) => hours,
+    };
     let (Some(from), Some(to)) = (minute(&hours["from"]), minute(&hours["to"])) else {
         return false;
     };
@@ -476,35 +481,55 @@ fn zone_minute(zone: &str, now: DateTime<Utc>) -> Option<u32> {
     minute(&json!(out.trim()))
 }
 
-/// Record when each move was first seen (`human_since` of `@effort`), and return the moves that
-/// waited [`REMIND_AFTER`] with no reminder yet, outside the quiet hours. The returned moves are
-/// recorded in `reminded` before they are sent, so two runs do not both send them.
+/// A move to remind: its line, its issue, its page notice kind, and when it began, if known.
+pub(super) type Reminders = BTreeMap<String, (String, String, &'static str, Option<String>)>;
+
+/// The moves of `human_entries`, keyed by their issue and kind (a merge stays one move when its
+/// line changes from `ask-merge` to `wait human`), or by the worker question.
+pub(super) fn reminders(entries: &Entries, asks: &[Value]) -> Reminders {
+    let mut out = Reminders::new();
+    for (id, (msg, issue, kind)) in entries {
+        let ask = asks
+            .iter()
+            .find(|a| *id == signature(&format!("ask:{}", text(&a["id"]))));
+        let key = match ask {
+            Some(_) => id.clone(),
+            None => signature(&format!("{issue}:{kind}")),
+        };
+        let onset = ask.and_then(|a| a["at"].as_str()).map(str::to_owned);
+        out.entry(key)
+            .or_insert_with(|| (msg.clone(), issue.clone(), kind, onset));
+    }
+    out
+}
+
+/// Record when each move began (`human_since` of `@effort`) and, for each channel `n`, the moves
+/// that waited [`REMIND_AFTER`] with no reminder on that channel yet (`reminded_<n>`), outside
+/// the quiet hours. The returned moves are recorded before they are sent, so two runs do not
+/// both send them.
 pub(super) fn due_reminders(
     row: &mut Value,
-    entries: &Entries,
+    moves: &Reminders,
+    channels: usize,
     settings: &Value,
     now: DateTime<Utc>,
-) -> Vec<String> {
+) -> Vec<(usize, Vec<String>)> {
     let stamp = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let mut since = serde_json::Map::new();
-    for id in entries.keys() {
-        since.insert(
-            id.clone(),
-            row["human_since"]
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| json!(stamp)),
-        );
+    for (id, (.., onset)) in moves {
+        let at = row["human_since"]
+            .get(id)
+            .cloned()
+            .or_else(|| onset.clone().map(Value::from))
+            .unwrap_or_else(|| json!(stamp));
+        since.insert(id.clone(), at);
     }
-    let mut reminded = saved(row, "reminded");
-    reminded.retain(|k| entries.contains_key(k));
     let mut hold = None;
-    let due = since
+    let ready = since
         .iter()
         .filter(|(id, at)| {
-            !reminded.contains(*id)
-                && epoch(at).is_some_and(|t| now.timestamp() - t >= REMIND_AFTER)
-                && (urgent(&entries[*id].0) || !*hold.get_or_insert_with(|| quiet(settings, now)))
+            epoch(at).is_some_and(|t| now.timestamp() - t >= REMIND_AFTER)
+                && (urgent(&moves[*id].0) || !*hold.get_or_insert_with(|| quiet(settings, now)))
         })
         .map(|(id, _)| id.clone())
         .collect::<Vec<_>>();
@@ -515,69 +540,103 @@ pub(super) fn due_reminders(
     } else {
         row["human_since"] = Value::Object(since);
     }
-    reminded.extend(due.iter().cloned());
-    store(row, "reminded", reminded);
+    let mut due = vec![];
+    for n in 0..channels {
+        let key = format!("reminded_{n}");
+        let mut reminded = saved(row, &key);
+        reminded.retain(|k| moves.contains_key(k));
+        let new = ready
+            .iter()
+            .filter(|id| !reminded.contains(*id))
+            .cloned()
+            .collect::<Vec<_>>();
+        reminded.extend(new.iter().cloned());
+        store(row, &key, reminded);
+        if !new.is_empty() {
+            due.push((n, new));
+        }
+    }
     due
 }
 
-/// Send the one reminder of each move that waits on the human, through every channel.
-fn remind(e: &Effort, channels: &[Value], entries: &Entries, now: DateTime<Utc>) -> Result<()> {
+/// Send the one reminder of each move that waits on the human, through each channel: a page
+/// notice, or one message for each move with its own key.
+fn remind(
+    e: &Effort,
+    channels: &[Value],
+    entries: &Entries,
+    asks: &[Value],
+    now: DateTime<Utc>,
+) -> Result<()> {
     let settings = e.install.config.settings();
+    let moves = reminders(entries, asks);
     let due = {
         let guard = state::PlanLock::acquire(e.dir, None)?;
         let mut km = state::load_keymap(e.dir)?;
         let before = km.clone();
-        let due = due_reminders(&mut km["run"]["effort"], entries, settings, now);
+        let due = due_reminders(
+            &mut km["run"]["effort"],
+            &moves,
+            channels.len(),
+            settings,
+            now,
+        );
         if km != before {
             guard.save_keymap(&km)?;
         }
         due
     };
-    if due.is_empty() {
-        return Ok(());
-    }
-    let title = format!(
-        "work-graph: {} move(s) wait on {} for 15 minutes or more in {}",
-        due.len(),
-        text(&settings["human"]),
-        text(&e.plan["effort"]["name"])
-    );
-    let body = due
-        .iter()
-        .map(|id| entries[id].0.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let human = text(&settings["human"]);
+    let effort = text(&e.plan["effort"]["name"]);
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut sent = broadcast(
-        e,
-        channels.iter().filter(|c| c["type"] != "page"),
-        &title,
-        &body,
-        &format!("wg-remind-{}", due.join("-")),
-    );
-    for channel in channels.iter().filter(|c| c["type"] == "page") {
-        match page_notices(e, channel, &due, entries, deadline, &mut 0) {
-            Ok(()) => sent = true,
-            Err(err) => eprintln!("warn notify: page: {err}"),
+    for (n, ids) in due {
+        let channel = &channels[n];
+        let mut done = 0;
+        let result = if channel["type"] == "page" {
+            let page = ids
+                .iter()
+                .map(|id| {
+                    (
+                        id.clone(),
+                        (moves[id].0.clone(), moves[id].1.clone(), moves[id].2),
+                    )
+                })
+                .collect::<Entries>();
+            page_notices(e, channel, &ids, &page, deadline, &mut done)
+        } else {
+            ids.iter().try_for_each(|id| {
+                send(
+                    channel,
+                    &format!("work-graph: a move waits on {human} for 15 minutes in {effort}"),
+                    &moves[id].0,
+                    &publish::url(e)?,
+                    &format!("wg-remind-{id}"),
+                    remaining(deadline)?,
+                )?;
+                done += 1;
+                Ok(())
+            })
+        };
+        if let Err(err) = result {
+            eprintln!("warn notify: {}: {err}", text(&channel["type"]));
+            // The moves that were not sent are tried again at a later run.
+            let guard = state::PlanLock::acquire(e.dir, None)?;
+            let mut km = state::load_keymap(e.dir)?;
+            let row = &mut km["run"]["effort"];
+            let key = format!("reminded_{n}");
+            let mut reminded = saved(row, &key);
+            for id in &ids[done..] {
+                reminded.remove(id);
+            }
+            store(row, &key, reminded);
+            guard.save_keymap(&km)?;
         }
-    }
-    if !sent {
-        // No channel took it: a later run tries again.
-        let guard = state::PlanLock::acquire(e.dir, None)?;
-        let mut km = state::load_keymap(e.dir)?;
-        let row = &mut km["run"]["effort"];
-        let mut reminded = saved(row, "reminded");
-        for id in &due {
-            reminded.remove(id);
-        }
-        store(row, "reminded", reminded);
-        guard.save_keymap(&km)?;
     }
     Ok(())
 }
 
 /// With no state change for this long while the effort has `do` lines, the effort is stalled.
-const STALL_AFTER: i64 = 30 * 60;
+pub(super) const STALL_AFTER: i64 = 30 * 60;
 
 /// Send one stall alarm for each stall: `stall_alarm` of `@effort` holds the time of the last
 /// state change that was reported. It is recorded before the send, so two runs send it once.
@@ -605,14 +664,14 @@ pub(super) fn stall(e: &Effort, lines: &[(String, String)], now: DateTime<Utc>) 
         "wg-stall-{}",
         signature(&format!("{}{changed}", e.dir.display()))
     );
-    let channels = settings["notify"].as_array().into_iter().flatten();
-    if !broadcast(
-        e,
-        channels.filter(|c| c["type"] != "page"),
-        &title,
-        &summary,
-        &key,
-    ) {
+    let mut channels = settings["notify"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["type"] != "page")
+        .peekable();
+    // With no channel but the page, the warning line above is the one report.
+    if channels.peek().is_some() && !broadcast(e, channels, &title, &summary, &key) {
         save_fields(e.dir, &[("stall_alarm", Value::Null)])?;
     }
     Ok(())

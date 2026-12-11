@@ -10,6 +10,9 @@
 @media (min-width: 1280px) and (max-width: 1599px) {
   .project-bar { gap: 8px; }
   .project-bar > .brand { display: none; }
+  .project-bar > .picker:first-of-type { min-width: 84px; }
+  .app:not(.service-app) .project-bar:has(.bar-plan-review) > .station-fill { min-inline-size: 24px; }
+  .project-bar .bar-plan-review b { max-inline-size: 7ch; overflow: hidden; text-overflow: ellipsis; }
 }
 .brand { font: 600 11px var(--mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-3); white-space: nowrap; }
 .bar-project { font-weight: 600; color: var(--ink-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

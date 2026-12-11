@@ -924,7 +924,8 @@ export function App({ createProjects, openSettings, overviewWorkspace = site.def
   else if (planReviewWaiting) planReviewState = "on, waiting for wg";
   const planReviewControl = !sharedRole && !viewer && activeProject && (
     <button type="button" className={`toggle bar-plan-review${planReviewOn ? " is-on" : ""}`}
-      aria-pressed={planReviewOn} disabled={planReviewBusy} title={PLAN_REVIEW_HELP}
+      aria-pressed={planReviewOn} disabled={planReviewBusy}
+      title={planReviewWaiting ? `Plan review ${planReviewState}. ${PLAN_REVIEW_HELP}` : PLAN_REVIEW_HELP}
       onClick={() => void togglePlanReview()}>
       Plan review <b>{planReviewState}</b>
     </button>

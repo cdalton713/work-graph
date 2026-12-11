@@ -26,7 +26,7 @@
         "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "lookup": "orca-override",
         "body_file_sha256": "efe8cc5dc4cb4dbc0fb2893776cfdffe052500bcaa83ecc3a81613c26929304b",
-        "timeout_class": "unbounded"
+        "timeout_class": "none below 125s"
       }
     ],
     "processes": [

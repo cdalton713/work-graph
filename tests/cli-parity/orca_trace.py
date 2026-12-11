@@ -8,7 +8,8 @@ automation.py. Use a release-enabled build for the managed rollback case.
 To re-record, copy this driver and its golden directory into a checkout of
 BASE, build both binaries there, and pass --update. On Linux, add --strace.
 CI supplies BASE binaries to capture the Linux system calls on the runner
-that compares them. The other fields still use the checked-in snapshots.
+that compares them. Standalone --strace runs use the checked-in system
+calls. All runs compare the other fields with the checked-in snapshots.
 """
 
 import argparse
@@ -43,7 +44,8 @@ ISO = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)")
 SCRATCH = re.compile(r"(?<=/)(?:\.tmp|\.update-)[A-Za-z0-9]{6}(?![A-Za-z0-9])")
 SESSION = "orca_session_id:fixture-id-session"
 ORCA_TOOLS = {"orca-override", "orca-path"}
-PROBE_DELAY = 33
+SHORT_PROBE_CEILING = 33
+LONG_PROBE_CEILING = 125
 RELEASE = "9.8.7"
 RELEASE_FILES = {"wg": b"#!/bin/sh\nexit 0\n", "skills/work-graph/SKILL.md": b"",
                  "orca-plugin/orca-plugin.json": b"{}\n"}
@@ -115,9 +117,11 @@ def tool(root, name, *argv):
     with calls.open("a") as log:
         print(json.dumps(event), file=log)
     if delay:
-        write(root / "probe-start", [os.getpid(), process_start()])
+        started = process_start()
+        ceiling = int(os.environ["WG_TRACE_CEILING"])
+        write(root / "probe-start", [os.getpid(), started])
         (root / "probe-start").rename(root / "probe")
-        time.sleep(PROBE_DELAY)
+        time.sleep(max(0, started + ceiling - time.monotonic()))
         (root / "probe-finished").touch()
     if name == "git":
         os.execv("/usr/bin/git", ["git", *args])
@@ -378,9 +382,11 @@ def process_start():
     return time.monotonic() - age
 
 
-def timeout_class(elapsed, finished):
-    if finished:
-        return "unbounded"
+def survival_class(ceiling):
+    return f"none below {ceiling}s"
+
+
+def timeout_class(elapsed):
     # Allow for process creation and the observer's polling interval.
     if 2.6 <= elapsed <= 3.9:
         return "3s"
@@ -389,8 +395,9 @@ def timeout_class(elapsed, finished):
     return f"{elapsed:.1f}s"
 
 
-def measure_timeout(root, command, env, cwd):
+def measure_timeout(root, command, env, cwd, index, ceiling):
     """Observe when the selected Orca process exits or survives the probe."""
+    env = env | {"WG_TRACE_PROBE": str(index), "WG_TRACE_CEILING": str(ceiling)}
     with subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                           start_new_session=True) as wg:
@@ -405,13 +412,16 @@ def measure_timeout(root, command, env, cwd):
                 time.sleep(.02)
             else:
                 raise AssertionError("the selected Orca call did not start")
+            deadline = started + ceiling + 15
             while time.monotonic() < deadline:
                 if (root / "probe-finished").exists():
-                    return timeout_class(0, finished=True)
+                    return survival_class(ceiling)
                 try:
                     os.kill(pid, 0)
                 except ProcessLookupError:
-                    return timeout_class(time.monotonic() - started, finished=False)
+                    if (root / "probe-finished").exists():
+                        return survival_class(ceiling)
+                    return timeout_class(time.monotonic() - started)
                 time.sleep(.02)
             raise AssertionError("the selected Orca call outlived the probe")
         finally:
@@ -597,7 +607,7 @@ class Fixture:
         argv = [str(self.launcher), *(arg.replace("{plan}", str(self.core))
                  .replace("{work}", str(self.work)).replace("{tmp}", str(self.root)) for arg in args)]
         if probe is not None:
-            return measure_timeout(self.root, argv, self.env | {"WG_TRACE_PROBE": str(probe)}, self.work)
+            return measure_timeout(self.root, argv, self.env, self.work, *probe)
         command = ([tracer, "-ff", "-s", "131072", "-yy", "-e", "trace=%file,%process",
                     "-o", str(prefix)] if tracer else []) + argv
         proc = subprocess.run(command, env=self.env, cwd=self.work, stdin=subprocess.DEVNULL,
@@ -754,7 +764,7 @@ def run_case(case, binary, tracer, probe=None):
             traces = []
             for step, args in enumerate(case["commands"]):
                 if probe and step == probe[0]:
-                    return fixture.run(args, 50, None, probe=probe[1])
+                    return fixture.run(args, None, None, probe=probe[1:])
                 traces.append(fixture.run(args, case.get("limit", 20), tracer))
         assert not service.errors, service.errors
         calls = Counter(tuple(call["argv"][:2]) for trace in traces for call in trace["orca"])
@@ -769,22 +779,62 @@ def run_case(case, binary, tracer, probe=None):
         return traces
 
 
-def probe_timeouts(runs):
+def probe_timeouts(runs, expected):
+    limits = {(name, step, index): call["timeout_class"]
+              for name, traces in expected.items()
+              for step, trace in enumerate(traces) for index, call in enumerate(trace["orca"])}
+    short, long = [], []
+    for name, binary, traces in runs:
+        for step, trace in enumerate(traces):
+            for index, call in enumerate(trace["orca"]):
+                if limits.get((name, step, index)) in {"3s", "30s"}:
+                    short.append((name, binary, step, index, call, SHORT_PROBE_CEILING))
+                else:
+                    long.append((name, binary, step, index, call, LONG_PROBE_CEILING))
+
     def observe(task):
-        name, binary, step, index, call = task
-        command = [sys.executable, __file__, "--binary", str(binary), "--probe", name, str(step), str(index)]
-        result = subprocess.run(command, text=True, capture_output=True, timeout=110)
+        name, binary, step, index, call, ceiling = task
+        command = [sys.executable, __file__, "--binary", str(binary), "--probe",
+                   name, str(step), str(index), str(ceiling)]
+        result = subprocess.run(command, text=True, capture_output=True, timeout=ceiling + 110)
         if result.returncode:
             raise RuntimeError(f"{name} step {step + 1}, Orca call {index + 1}: {result.stderr}")
         call["timeout_class"] = result.stdout.strip()
 
-    tasks = [(name, binary, step, index, call)
-             for name, binary, traces in runs
-             for step, trace in enumerate(traces) for index, call in enumerate(trace["orca"])]
-    print(f"Measuring time limits for {len(tasks)} Orca calls", flush=True)
-    # Probes spend most of their time waiting for the selected child.
+    print(f"Measuring {len(short)} short and {len(long)} long Orca calls", flush=True)
+    if long:
+        # Give every long probe a worker so the 125 s waits overlap.
+        with ThreadPoolExecutor(max_workers=len(long) + 3) as executor:
+            checks = [executor.submit(long_timeout_self_test, limit) for limit in (None, 40, 100)]
+            list(executor.map(observe, long))
+            baseline, *changed = (check.result() for check in checks)
+        assert baseline == survival_class(LONG_PROBE_CEILING), baseline
+        for limit, result in zip((40, 100), changed):
+            assert difference({"timeout_class": baseline}, {"timeout_class": result}, "timeout"), result
+            assert abs(float(result.removesuffix("s")) - limit) < 2, result
     with ThreadPoolExecutor(max_workers=16) as executor:
-        list(executor.map(observe, tasks))
+        list(executor.map(observe, short))
+
+
+def long_timeout_self_test(limit):
+    """Put an actual 40 s or 100 s limit on the same fake Orca call."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        write(root / "scenario.json", {"name": "self-test"})
+        (root / "calls.jsonl").touch()
+        producer = """
+import subprocess
+import sys
+
+try:
+    subprocess.run(sys.argv[2:], timeout=int(sys.argv[1]) or None, check=True)
+except subprocess.TimeoutExpired:
+    pass
+"""
+        orca = "import sys; from orca_trace import tool; sys.exit(tool(sys.argv[1], 'orca-override', '--version'))"
+        command = [sys.executable, "-c", producer, str(limit or 0), sys.executable, "-c", orca, str(root)]
+        env = {"PYTHONPATH": str(HERE), "PYTHONDONTWRITEBYTECODE": "1"}
+        return measure_timeout(root, command, env, root, 0, LONG_PROBE_CEILING)
 
 
 def difference(expected, actual, name):
@@ -835,10 +885,10 @@ if change == "stderr":
         assert not difference(expected, trace(""), "unchanged")
         for change in ("argv", "stdin", "lookup", "output", "stderr", "file", "process"):
             assert difference(expected, trace(change), change), change
-        original = trace("", probe=0)
+        original = trace("", probe=(0, SHORT_PROBE_CEILING))
         assert original == "3s", original
         (root / "probe").unlink()
-        changed = trace("timeout", probe=0)
+        changed = trace("timeout", probe=(0, SHORT_PROBE_CEILING))
         assert difference({"timeout_class": original}, {"timeout_class": changed}, "timeout"), changed
 
 
@@ -878,7 +928,7 @@ def main():
     parser.add_argument("--strace", action="store_true")
     parser.add_argument("--update", action="store_true", help="record the pinned PR 1 baseline")
     parser.add_argument("--case", action="append", help="run only the named case (repeatable)")
-    parser.add_argument("--probe", nargs=3, metavar=("CASE", "STEP", "CALL"), help=argparse.SUPPRESS)
+    parser.add_argument("--probe", nargs=4, metavar=("CASE", "STEP", "CALL", "CEILING"), help=argparse.SUPPRESS)
     options = parser.parse_args()
     if not options.binary:
         parser.error("provide --binary or install wg on PATH")
@@ -891,8 +941,8 @@ def main():
         parser.error("--strace requires strace")
     cases = {case["name"]: case for case in read(GOLDEN / "cases.json")}
     if options.probe:
-        name, step, call = options.probe
-        print(run_case(cases[name], Path(options.binary).resolve(strict=True), None, (int(step), int(call))))
+        name, *probe = options.probe
+        print(run_case(cases[name], Path(options.binary).resolve(strict=True), None, tuple(map(int, probe))))
         return 0
     if options.case and set(options.case) - cases.keys():
         parser.error("unknown case: " + ", ".join(sorted(set(options.case) - cases.keys())))
@@ -912,11 +962,15 @@ def main():
             continue
         binary = Path(binary).resolve(strict=True)
         runs.append((name, binary, run_case(cases[name], binary, tracer)))
-    probe_timeouts(runs)
+    expected_by_case = {}
+    for name, _, _ in runs:
+        target = GOLDEN / f"{name}.json"
+        expected_by_case[name] = read(target) if target.exists() else []
+    probe_timeouts(runs, expected_by_case)
     passed = True
     for name, _, actual in runs:
         target = GOLDEN / f"{name}.json"
-        expected = read(target) if target.exists() else []
+        expected = expected_by_case[name]
         if options.update:
             if not tracer:
                 for trace, old in zip(actual, expected):

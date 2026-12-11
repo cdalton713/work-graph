@@ -855,6 +855,17 @@ impl Actions {
                 out.head += &format!("; wave {}", wave.join(","));
             }
         }
+        super::waits::check(
+            &mut out.lines,
+            &e.km,
+            || {
+                crate::state::journal_entries(e.dir)
+                    .map(|(entries, _)| entries)
+                    .unwrap_or_default()
+            },
+            chrono::Utc::now().timestamp(),
+            &mut super::waits::orca_probe,
+        );
         out.lines.sort_by_key(|(level, _)| match level.as_str() {
             "do" => 0,
             "wait" => 1,

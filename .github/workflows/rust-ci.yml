@@ -22,7 +22,8 @@ jobs:
             timeout: 30
           - runner: macos-15-intel
             target: x86_64-apple-darwin
-            timeout: 40
+            # main uses about 35 minutes here: the tests and the Orca trace with its 125 s probes.
+            timeout: 55
           - runner: macos-15
             target: aarch64-apple-darwin
             timeout: 30

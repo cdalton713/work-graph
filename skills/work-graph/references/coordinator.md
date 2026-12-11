@@ -26,7 +26,7 @@ The coordinator is this session. It reads `wg next`, runs the Orca commands that
 | `ask <ops or decision>`, `ops <key>`, `verifying`, `ship` | review-and-merge.md "Ship point" |
 | `triage <identifier>` (level `full`) | "Discovered work" |
 | `closed <key>` | recovery.md "Failure", row "PR closed without a merge" |
-| `reconcile <key>` | recovery.md "Resume". For a claim renewal, see collab.md "Claims". |
+| `reconcile`, `collect`, `stalled` | recovery.md "Resume", "Agent waits". Claim renewal: collab.md "Claims". |
 | `answer`, `dispatch`, `relay` from the page | page.md "Lines from the page" |
 
 <!-- explain: below,blockers,soak,worker,reviewer,coordinator,human,review -->

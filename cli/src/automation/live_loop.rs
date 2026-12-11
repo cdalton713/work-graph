@@ -283,6 +283,12 @@ impl Run<'_> {
         }
     }
     fn refresh_effort(&mut self, msgs: &[Value]) -> Result<Refresh> {
+        if self.invocation != Invocation::Join
+            && !self.args.no_publish
+            && let Err(err) = precheck::record_coordinator(&self.args.dir, Utc::now())
+        {
+            eprintln!("warn next: the coordinator session is not recorded: {err}");
+        }
         let mut e = Effort {
             install: self.install,
             dir: &self.args.dir,
@@ -703,11 +709,19 @@ pub(super) fn wake_command(dir: &Path) -> Result<u8> {
             if a.head == COMPLETE {
                 return Ok(Decision::Skip("the effort is complete".into()));
             }
+            // No coordinator works now: the notices of the human's moves and of a stall go out here.
+            if let Err(err) = notices::notify(&e, &a.lines, &notices::asks(&e)) {
+                eprintln!("warn notify: {err}");
+            }
+            if let Err(err) = notices::stall(&e, &a.lines, Utc::now()) {
+                eprintln!("warn stall: {err}");
+            }
             Ok(match a.lines.into_iter().find(|(l, _)| l == "do") {
                 Some((_, t)) => Decision::Start(t),
                 None => Decision::Skip(format!("nothing to do: {}", a.head)),
             })
         },
+        precheck::nudge,
     )?;
     let (code, msg) = decision.result();
     println!("{msg}");
@@ -766,7 +780,15 @@ impl scheduled::TickServices for Tick<'_> {
             } else {
                 Actions::read(&e, &snap, gates, ReadMode::Tick)?
             };
-            if let Some(skip) = publish::publish(&e, &a, None, true)? {
+            // Publish reads the keymap first: the alarm's own record must not change it before.
+            let published = publish::publish(&e, &a, None, true);
+            if notify
+                && !complete
+                && let Err(err) = notices::stall(&e, &a.lines, Utc::now())
+            {
+                eprintln!("warn stall: {err}");
+            }
+            if let Some(skip) = published? {
                 format!("skipped: {skip}")
             } else {
                 let mut record = state.get(&key).cloned().unwrap_or(json!({}));

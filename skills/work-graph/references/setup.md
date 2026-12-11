@@ -121,7 +121,18 @@ To see the effect of a change, compare `wg usage <plan-dir>` of an effort before
 
 ## Autostart
 
-`wg autostart <plan-dir> --install` makes an Orca automation for the effort's `<effort>-core` worktree. Every 5 minutes it runs `wg wake <plan-dir>` as its precheck, and starts a coordinator agent (the human's default agent, in a fresh session) only when `wg wake` says `start`. `wg wake` says `start` when all of these hold: no agent that Orca reports as not done runs in that worktree; fewer than 2 coordinator agents run on the machine; fewer than 3 starts for this effort in the last hour; the autonomy level is not `supervised`; the effort is not paused; and the effort has work (a page message waits for a coordinator, an answer from the page, an autonomy change, or a `do` line from `wg next`). Otherwise it prints `skip: <reason>`, which Orca keeps in the automation's run history. `wg autostart <plan-dir>` prints the state; `--uninstall` removes the automation. The human installs it; a coordinator does not install it on its own.
+`wg autostart <plan-dir> --install` makes an Orca automation for the effort's `<effort>-core` worktree. Every 5 minutes it runs `wg wake <plan-dir>` as its precheck, and starts a coordinator agent (the human's default agent, in a fresh session) only when `wg wake` says `start`. Otherwise it prints `skip: <reason>`, which Orca keeps in the automation's run history. `wg autostart <plan-dir>` prints the state; `--uninstall` removes the automation. The human installs it; a coordinator does not install it on its own.
+
+The coordinator is the Orca session that runs `wg next` in the plan worktree: each `wg next` records it (`coordinator_session` and `coordinator_seen` of `@effort`). A session whose Orca dispatch is in a run row (`dispatch`, `review_dispatch`, `merge_review_dispatch`) is a worker or a reviewer: it never takes the record and never blocks a start. Another session takes over the record only when Orca no longer lists the recorded one, and `wg wake` releases the record when it starts a replacement; the replaced session cannot take it back (`coordinator_released`).
+
+`wg wake` checks, in this order:
+
+1. The recorded coordinator works (Orca state `working`): `skip`. After 30 minutes with no state change, it still reads the effort for the stall alarm. The coordinator waits at a prompt, ran `wg next` in the last 10 minutes, or got a nudge in the last 10 minutes: `skip`.
+2. The effort has work: a page message waits for a coordinator, an answer from the page, an autonomy change, or a `do` line from `wg next`. The autonomy level is not `supervised`, and the effort is not paused. Else `skip`. This read also sends the notices of the human's moves and the stall alarm ("Notices" in the README).
+3. The recorded coordinator is idle: `wg wake` sends it one Orca message, "run wg next" (to its session, or to the pane of a terminal agent), and says `skip: nudged …`. If it does not run `wg next` within 10 minutes of the nudge, or the nudge fails, `wg wake` starts a fresh coordinator. The `start:` line says why. Before a start, `wg wake` reads the record and Orca again: a coordinator that ran `wg next` or began to work during the check is not started again.
+4. A start needs fewer than 2 other coordinators that run on the machine, fewer than 3 starts for this effort in the last hour, and no start in the last 15 minutes whose coordinator has not run `wg next` yet.
+
+One `wg wake` runs at a time for each effort.
 
 A run that autostart started uses the project's current autonomy level and review effort, and does not ask for them. It runs the coordinator loop (coordinator.md) as any other run.
 

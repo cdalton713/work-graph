@@ -10,6 +10,10 @@ BASE, build both binaries there, and pass --update. On Linux, add --strace.
 CI supplies BASE binaries to capture the Linux system calls on the runner
 that compares them. Standalone --strace runs use the checked-in system
 calls. All runs compare the other fields with the checked-in snapshots.
+
+A case with "reference": false and a "reason" changed on purpose after BASE: it
+is compared with its checked-in record, without system calls. The run fails
+when BASE holds that change, so a re-pin records the case again at BASE.
 """
 
 import argparse
@@ -870,6 +874,27 @@ except subprocess.TimeoutExpired:
         return measure_timeout(root, command, env, root, 0, LONG_PROBE_CEILING)
 
 
+# A file that the change which unpinned the cases added. BASE holds it once it is re-pinned
+# at or after that change.
+UNPINNED_BY = "cli/src/automation/waits.rs"
+
+
+def check_unpinned(cases):
+    """Fail when a case still skips the BASE comparison after BASE moved past its change."""
+    unpinned = sorted(name for name, case in cases.items() if case.get("reference") is False)
+    for name in unpinned:
+        if not cases[name].get("reason"):
+            raise SystemExit(f"{name}: a case with reference false needs a reason")
+    if not unpinned:
+        return
+    base = (GOLDEN / "BASE").read_text().strip()
+    found = subprocess.run(["git", "cat-file", "-e", f"{base}:{UNPINNED_BY}"], cwd=HERE,
+                           capture_output=True)
+    if found.returncode == 0:
+        raise SystemExit("BASE holds the change that unpinned " + ", ".join(unpinned)
+                         + ": record them again at BASE and remove their reference false")
+
+
 def difference(expected, actual, name):
     if expected == actual:
         return []
@@ -1019,6 +1044,7 @@ def main():
     if options.strace and tracer is None:
         parser.error("--strace requires strace")
     cases = {case["name"]: case for case in read(GOLDEN / "cases.json")}
+    check_unpinned(cases)
     contract = (REPO / CONTRACT).read_bytes()
     if options.probe:
         name, *probe = options.probe
@@ -1063,10 +1089,13 @@ def main():
                         trace["strace"] = old["strace"]
             write(target, actual)
             continue
-        if not tracer:
-            for step in expected:
+        if not tracer or cases[name].get("reference") is False:
+            # A case that changed on purpose after BASE has no BASE system calls to match.
+            for step in (*expected, *actual):
                 step.pop("strace", None)
         reference = options.managed_reference_binary if cases[name].get("managed") else options.reference_binary
+        if cases[name].get("reference") is False:
+            reference = None
         if reference:
             baseline = run_case(cases[name], reference.resolve(strict=True), tracer, contract=reference_contract)
             if len(expected) != len(baseline):

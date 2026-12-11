@@ -553,9 +553,13 @@ fn wake_fixture() {
     } else {
         json!({"project": {"id": "fixture"}, "nodes": {"task": {}}})
     };
-    let (_, message) = wake(&dir, &km, now, || {
-        Ok(Decision::Start("fixture would start".into()))
-    })
+    let (_, message) = wake(
+        &dir,
+        &km,
+        now,
+        || Ok(Decision::Start("fixture would start".into())),
+        |_| panic!("the hosted wake does not nudge"),
+    )
     .unwrap()
     .result();
     println!("{message}");

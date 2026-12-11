@@ -362,28 +362,44 @@ esac
     );
     assert_eq!(tick_output, b"skipped: a tick is already running\n");
 
-    let skip = precheck::wake(&dir, &km, 100., || panic!())
-        .unwrap()
-        .result();
-    assert_eq!(
-        skip,
-        (1, "skip: a coordinator agent runs in this worktree".into())
-    );
+    // An agent in the worktree is not the coordinator until it runs wg next.
+    let unregistered = precheck::wake(
+        &dir,
+        &km,
+        100.,
+        || Ok(precheck::Decision::Skip("nothing to do: phase 1".into())),
+        |_| panic!(),
+    )
+    .unwrap()
+    .result();
+    assert_eq!(unregistered, (1, "skip: nothing to do: phase 1".into()));
     let other = home.join("other");
     fs::create_dir(&other).unwrap();
     for i in 0..3 {
-        let result = precheck::wake(&other, &km, 100. + f64::from(i), || {
-            Ok(precheck::Decision::Start("pending answer".into()))
-        })
+        let result = precheck::wake(
+            &other,
+            &km,
+            100. + 1000. * f64::from(i),
+            || Ok(precheck::Decision::Start("pending answer".into())),
+            |_| panic!(),
+        )
         .unwrap();
         assert_eq!(result.result().0, 0);
     }
     assert_eq!(
-        precheck::wake(&other, &km, 105., || panic!())
-            .unwrap()
-            .result()
-            .0,
-        1
+        precheck::wake(
+            &other,
+            &km,
+            3050.,
+            || Ok(precheck::Decision::Start("pending answer".into())),
+            |_| panic!()
+        )
+        .unwrap()
+        .result(),
+        (
+            1,
+            "skip: 3 starts in the last hour (limit 3); start one by hand".into()
+        )
     );
     let wake = home.join(".local/state/work-graph/wake.json");
     assert_eq!(
@@ -439,4 +455,325 @@ esac
     )
     .unwrap_err();
     assert!(error.to_string().contains("timed out"));
+}
+
+/// The two stalls of 2026-12-10, with a fake Orca. A reviewer in the core worktree blocked the
+/// start, and an idle coordinator with a `do` line got no nudge and no replacement.
+#[test]
+fn wake_nudges_then_replaces_an_idle_coordinator_and_ignores_reviewers() {
+    use std::{env, fs, os::unix::fs::PermissionsExt, process::Command};
+    let marker = "WG_FIXTURE_WAKE_CHILD";
+    if env::var_os(marker).is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let stub = home.join("orca");
+        fs::write(
+            &stub,
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/calls"
+case "$1 $2" in
+  'agent list') cat "$HOME/agents.json";;
+  'terminal list') printf '{"ok":true,"result":{"terminals":[{"handle":"term_coord","worktreeId":"%s","tabId":"t","leafId":"l"}]}}\n' "$(cat "$HOME/tree")";;
+  'orchestration worker-show') printf '{"ok":true,"result":{"dispatch":{"processIncarnation":"structured:reviewer"}}}\n';;
+  'orchestration send') if [ -f "$HOME/send-fails" ]; then echo 'error: session_caller_unknown' >&2; exit 1; fi; printf '{"ok":true,"result":{"message":{"id":"m"}}}\n';;
+  *) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let result = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "automation::tests::wake_nudges_then_replaces_an_idle_coordinator_and_ignores_reviewers",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("HOME", &home)
+            .env("ORCA_CLI_COMMAND", stub)
+            .env(marker, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let home = env::home_dir().unwrap();
+    let agents = |list: Value| {
+        fs::write(
+            home.join("agents.json"),
+            json!({"result":{"agents":list}}).to_string(),
+        )
+        .unwrap()
+    };
+    let core = |name: &str| {
+        let dir = home.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("plan.json"), "{}").unwrap();
+        dir
+    };
+    let agent = |dir: &std::path::Path, id: &str, state: &str| {
+        json!({"orcaSessionId":id,"state":state,"agent":"claude","kind":"chat",
+            "worktreeId":format!("repo::{}", dir.display()),"paneKey":"t:l"})
+    };
+    let calls = || fs::read_to_string(home.join("calls")).unwrap_or_default();
+    let start = || Ok(precheck::Decision::Start("ask-merge b EX-2: #7".into()));
+    let now = 1796893200.;
+
+    // Stall 1, as found: a loaded effort with no recorded coordinator, a reviewer that works in
+    // its core worktree, and work to do. The reviewer does not block the start.
+    let dir = core("effort-core");
+    let unregistered = json!({"project":{"id":"project"},"nodes":{"a":{"id":"issue"}}});
+    agents(json!([agent(&dir, "reviewer", "working")]));
+    assert_eq!(
+        precheck::wake(&dir, &unregistered, now, start, |_| panic!())
+            .unwrap()
+            .result(),
+        (0, "start: ask-merge b EX-2: #7".into())
+    );
+
+    // Stall 2: the recorded coordinator is idle with a do line. Wake nudges it through Orca.
+    let dir = core("other-core");
+    let km = json!({"project":{"id":"project"},"nodes":{"a":{"id":"issue"}},
+        "run":{"effort":{"coordinator_session":"coord","coordinator_seen":"2026-12-10T08:00:00Z"}}});
+    fs::write(dir.join("keymap.json"), km.to_string()).unwrap();
+    agents(json!([
+        agent(&dir, "reviewer", "working"),
+        agent(&dir, "coord", "done")
+    ]));
+    let first = precheck::wake(&dir, &km, now, start, precheck::nudge)
+        .unwrap()
+        .result();
+    assert_eq!(
+        first,
+        (
+            1,
+            "skip: nudged the idle coordinator coord: ask-merge b EX-2: #7".into()
+        )
+    );
+    assert!(
+        calls().contains("orchestration send --to orca_session_id:coord --type handoff"),
+        "{}",
+        calls()
+    );
+    // The next wake inside the bound waits for the nudge, without a read.
+    let waiting = precheck::wake(&dir, &km, now + 300., || panic!(), |_| panic!())
+        .unwrap()
+        .result();
+    assert_eq!(
+        waiting,
+        (1, "skip: the coordinator coord was nudged 5m ago".into())
+    );
+    // No progress within the bound: wake starts a fresh coordinator and says why.
+    let replaced = precheck::wake(&dir, &km, now + 660., start, |_| panic!())
+        .unwrap()
+        .result();
+    let why = "the coordinator coord stayed idle 11m after a nudge: ask-merge b EX-2: #7";
+    assert_eq!(replaced, (0, format!("start: {why}")));
+    let notes =
+        machine::read_state(&home.join(".local/state/work-graph/wake-nudges.json")).unwrap();
+    assert_eq!(notes[format!("{}#last", dir.display())]["reason"], why);
+    // The replacement releases the record, and the started coordinator gets time for its first
+    // wg next.
+    let released = crate::state::load_keymap(&dir).unwrap();
+    assert!(released["run"]["effort"]["coordinator_session"].is_null());
+    assert_eq!(released["run"]["effort"]["coordinator_released"], "coord");
+    assert_eq!(
+        precheck::wake(&dir, &released, now + 720., start, |_| panic!())
+            .unwrap()
+            .result(),
+        (
+            1,
+            "skip: a coordinator started 1m ago and has not run wg next yet".into()
+        )
+    );
+    // A working coordinator blocks a start.
+    agents(json!([
+        agent(&dir, "reviewer", "working"),
+        agent(&dir, "coord", "working")
+    ]));
+    assert_eq!(
+        precheck::wake(&dir, &km, now, || panic!(), |_| panic!())
+            .unwrap()
+            .result(),
+        (1, "skip: the coordinator coord is working".into())
+    );
+
+    // A terminal coordinator is nudged through its pane; a failed nudge starts a fresh one.
+    let dir = core("third-core");
+    fs::write(home.join("tree"), format!("repo::{}", dir.display())).unwrap();
+    let idle = json!({"project":{"id":"project"},"nodes":{"a":{"id":"issue"}},
+        "run":{"effort":{"coordinator_session":"coord"}}});
+    fs::write(dir.join("keymap.json"), idle.to_string()).unwrap();
+    let mut terminal = agent(&dir, "coord", "done");
+    terminal["kind"] = json!("terminal");
+    agents(json!([terminal]));
+    assert_eq!(
+        precheck::wake(&dir, &idle, now, start, precheck::nudge)
+            .unwrap()
+            .result()
+            .0,
+        1
+    );
+    assert!(
+        calls().contains("orchestration send --to term_coord"),
+        "{}",
+        calls()
+    );
+    let dir = core("fourth-core");
+    fs::write(dir.join("keymap.json"), idle.to_string()).unwrap();
+    agents(json!([agent(&dir, "coord", "done")]));
+    fs::write(home.join("send-fails"), "").unwrap();
+    assert_eq!(
+        precheck::wake(&dir, &idle, now, start, precheck::nudge)
+            .unwrap()
+            .result(),
+        (
+            0,
+            "start: the nudge to the idle coordinator coord failed (orca orchestration send: error: session_caller_unknown): ask-merge b EX-2: #7"
+                .into()
+        )
+    );
+    // Registration: the reviewer of a run row does not become the coordinator; another session
+    // in the plan worktree does.
+    let dir = core("fifth-core");
+    let rows = json!({"project":{"id":"project"},"nodes":{"a":{"id":"issue"}},
+        "run":{"nodes":{"a":{"review_dispatch":"ctx_rev"}},"effort":{}}});
+    fs::write(dir.join("keymap.json"), rows.to_string()).unwrap();
+    env::set_current_dir(&dir).unwrap();
+    let register = |session: &str| {
+        // SAFETY: this child test process runs one test on one thread.
+        unsafe { env::set_var("ORCA_AGENT_SESSION_ID", session) };
+        precheck::record_coordinator(&dir, chrono::Utc::now()).unwrap();
+        crate::state::load_keymap(&dir).unwrap()["run"]["effort"]["coordinator_session"].clone()
+    };
+    assert_eq!(register("reviewer"), Value::Null);
+    assert_eq!(register("coordinator"), "coordinator");
+    // Nothing to do: no nudge, no start.
+    assert_eq!(
+        precheck::wake(
+            &dir,
+            &idle,
+            now + 4000.,
+            || Ok(precheck::Decision::Skip("nothing to do: phase 1".into())),
+            |_| panic!()
+        )
+        .unwrap()
+        .result(),
+        (1, "skip: nothing to do: phase 1".into())
+    );
+}
+
+#[test]
+fn human_moves_get_one_reminder_per_channel_after_15_minutes_outside_quiet_hours() {
+    use chrono::{TimeZone, Utc};
+    let ask = [("do".to_string(), "ask-merge b EX-2: #7".to_string())];
+    let held = [("wait".to_string(), "human b EX-2: merge PR #7".to_string())];
+    let moves = notices::reminders(&notices::human_entries(&ask, &[]), &[]);
+    assert_eq!(moves.len(), 1);
+    // The same merge keeps its identity when its line changes.
+    assert_eq!(
+        moves.keys().collect::<Vec<_>>(),
+        notices::reminders(&notices::human_entries(&held, &[]), &[])
+            .keys()
+            .collect::<Vec<_>>()
+    );
+    // Marking the PR ready is another move than merging it.
+    let ready = [("do".to_string(), "ask-ready b EX-2: #7".to_string())];
+    assert_ne!(
+        moves.keys().collect::<Vec<_>>(),
+        notices::reminders(&notices::human_entries(&ready, &[]), &[])
+            .keys()
+            .collect::<Vec<_>>()
+    );
+    let settings = json!({"quiet_hours":{"from":"21:00","to":"07:00","zone":"Europe/Berlin"}});
+    let mut row = json!({});
+    // 2026-12-10 12:00 in Berlin (11:00Z).
+    let noon = Utc.with_ymd_and_hms(2026, 12, 10, 11, 0, 0).unwrap();
+    assert!(notices::due_reminders(&mut row, &moves, 2, &settings, noon).is_empty());
+    let later = noon + chrono::Duration::minutes(16);
+    let due = notices::due_reminders(&mut row, &moves, 2, &settings, later);
+    assert_eq!(
+        due.iter()
+            .map(|(n, ids)| (*n, ids.len()))
+            .collect::<Vec<_>>(),
+        [(0, 1), (1, 1)]
+    );
+    assert!(notices::due_reminders(&mut row, &moves, 2, &settings, later).is_empty());
+    // A failed channel gets its move back and only that channel sends it again.
+    row["reminded_1"] = json!("");
+    assert_eq!(
+        notices::due_reminders(&mut row, &moves, 2, &settings, later)
+            .iter()
+            .map(|(n, _)| *n)
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    // A new move at 22:00 in Berlin waits for the morning.
+    let night = Utc.with_ymd_and_hms(2026, 12, 10, 21, 0, 0).unwrap();
+    let mut row = json!({});
+    notices::due_reminders(&mut row, &moves, 1, &settings, night);
+    let late = night + chrono::Duration::minutes(30);
+    assert!(notices::due_reminders(&mut row, &moves, 1, &settings, late).is_empty());
+    assert!(notices::quiet(&settings, late));
+    assert!(notices::urgent("ask p9 EX-9: production outage"));
+    assert!(!notices::urgent("ask p9 EX-9: regression test cleanup"));
+    let morning = Utc.with_ymd_and_hms(2026, 12, 11, 6, 5, 0).unwrap();
+    assert_eq!(
+        notices::due_reminders(&mut row, &moves, 1, &settings, morning).len(),
+        1
+    );
+    // A worker question counts from its own time.
+    let asks = [
+        json!({"id":"q","issue":"EX-3","kind":"question","body":"which?","at":"2026-12-10T10:00:00Z"}),
+    ];
+    let question = notices::reminders(&notices::human_entries(&[], &asks), &asks);
+    let mut row = json!({});
+    assert_eq!(
+        notices::due_reminders(&mut row, &question, 1, &settings, noon).len(),
+        1
+    );
+}
+
+#[test]
+fn an_effort_with_do_lines_and_no_change_for_30_minutes_is_stalled() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::create_dir(dir.join(".wg")).unwrap();
+    std::fs::write(dir.join(".wg/plan.json"), "{}").unwrap();
+    std::fs::write(
+        crate::state::files(dir).join("journal.jsonl"),
+        json!({"key":"a","kind":"run","time":"2026-12-10T08:00:00Z","changes":{"state":[null,"running"]}})
+            .to_string()
+            + "\n",
+    )
+    .unwrap();
+    let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+    let todo = [(
+        "do".to_string(),
+        "collect a EX-1: the reviewer wait ended".to_string(),
+    )];
+    let waits = [("wait".to_string(), "human a EX-1: merge PR #1".to_string())];
+    assert!(
+        notices::stalled(dir, &todo, at("2026-12-10T08:20:00Z"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        notices::stalled(dir, &waits, at("2026-12-10T09:00:00Z"))
+            .unwrap()
+            .is_none()
+    );
+    let (changed, text) = notices::stalled(dir, &todo, at("2026-12-10T09:00:00Z"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(changed, "2026-12-10T08:00:00Z");
+    assert!(
+        text.starts_with("no state change for 1h00m while 1 line(s) wait"),
+        "{text}"
+    );
 }

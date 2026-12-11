@@ -1069,7 +1069,7 @@ pub(super) fn claim(
                 r["fresh_worker"] = true.into();
             }
             if hosted {
-                for field in ["mail_start", "mail_pending", "mail_settled", "mail_claim"] {
+                for field in ["mail_start", "mail_pending", "mail_claim"] {
                     r.as_object_mut().unwrap().remove(field);
                 }
                 if let Some(id) = input.mail {

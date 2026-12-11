@@ -78,7 +78,7 @@ pub(super) struct HostedMail {
 }
 
 pub(super) fn hosted_mail(e: &Effort, host: &dyn crate::host::Host) -> Result<HostedMail> {
-    use crate::host::mailbox::{EffectState, Kind, Mailbox};
+    use crate::host::mailbox::{Completion, EffectState, Kind, Mailbox};
     use crate::jobs::launch::quote;
     let dir = e.dir.canonicalize()?;
     if let Err(error) = crate::host::watch_mail(host, &dir, &e.km) {
@@ -86,22 +86,23 @@ pub(super) fn hosted_mail(e: &Effort, host: &dyn crate::host::Host) -> Result<Ho
     }
     let mailbox = Mailbox::at(&dir);
     let _lock = mailbox.lock()?;
-    let handled = mailbox.handled()?;
+    let km = state::load_keymap(&dir)?;
+    let (messages, handled) = mailbox.coordinator_inbox(&km, host.name())?;
     let mut result = HostedMail {
         asks: Vec::new(),
         lines: Vec::new(),
         shown: Vec::new(),
     };
     let plan = quote(&dir.to_string_lossy());
-    for message in mailbox.inbox()? {
-        let Ok((key, row)) = crate::local::mail::node_for(&e.km, &message) else {
+    for message in messages {
+        let Ok((key, row)) = crate::local::mail::node_for(&km, &message) else {
             continue;
         };
         let entry = handled.get(&message.id);
         if entry.is_some_and(|entry| entry.state == EffectState::Done) {
             continue;
         }
-        let issue = text(&e.km["nodes"][key]["identifier"]);
+        let issue = text(&km["nodes"][key]["identifier"]);
         let id = &message.id;
         let body = message.body["text"].as_str().unwrap_or_default();
         let replay = if entry.is_some() {
@@ -126,21 +127,24 @@ pub(super) fn hosted_mail(e: &Effort, host: &dyn crate::host::Host) -> Result<Ho
                 }));
                 format!("escalation {key} {issue} --mail {id}{replay}: {body}")
             }
-            Kind::WorkerDone
-                if message.body["job"].is_string() && message.body["job"] == row["mail_job"] =>
-            {
-                format!(
-                    "worker_done {key} {issue} --mail {id}{replay}: {body} -> wg done {plan} {} --mail {id}",
-                    quote(key)
-                )
-            }
-            Kind::WorkerDone => {
-                result.lines.push((
-                    "note".into(),
-                    format!("stale {key} {issue} --mail {id}: worker_done from an earlier job"),
-                ));
-                continue;
-            }
+            Kind::WorkerDone => match message.completion(row) {
+                Completion::Current
+                    if entry.is_none_or(|entry| entry.state != EffectState::Stale) =>
+                {
+                    format!(
+                        "worker_done {key} {issue} --mail {id}{replay}: {body} -> wg done {plan} {} --mail {id}",
+                        quote(key)
+                    )
+                }
+                Completion::Stale(reason) => {
+                    result.lines.push((
+                        "note".into(),
+                        format!("stale {key} {issue} --mail {id}: worker_done {reason}"),
+                    ));
+                    continue;
+                }
+                _ => continue,
+            },
             _ => continue,
         };
         result.lines.push(("do".into(), line));

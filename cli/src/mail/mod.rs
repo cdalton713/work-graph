@@ -1,7 +1,9 @@
 //! Local worker and coordinator mail commands for hosts without native mail.
 use crate::host::{
     self,
-    mailbox::{self, Effect, EffectState, Job, Kind, Mailbox, Message, Worker, canonical},
+    mailbox::{
+        self, Completion, Effect, EffectState, Job, Kind, Mailbox, Message, Worker, canonical,
+    },
 };
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -283,9 +285,8 @@ pub(crate) fn node_for<'a>(
             message.id
         ));
     }
-    host::rows(km)
-        .find(|(name, _, row)| *name == caller && row["dispatch"] == message.dispatch)
-        .map(|(_, key, row)| (key, row))
+    message
+        .worker_row(km, caller)
         .ok_or_else(|| format!("mail {} names an unknown dispatch", message.id))
 }
 
@@ -339,19 +340,39 @@ pub(crate) fn begin(
     if saved.as_ref().is_some_and(|entry| entry.effect != effect) {
         return Err(format!("mail {id} is already bound to another effect"));
     }
-    if effect == Effect::Done
-        && (!message.body["job"].is_string() || message.body["job"] != row["mail_job"])
-    {
-        return Err(format!("{key}: mail {id} is from an earlier job"));
+    let done = saved
+        .as_ref()
+        .is_some_and(|entry| entry.state == EffectState::Done);
+    if effect == Effect::Done && !done {
+        match message.completion(row) {
+            Completion::Current
+                if saved
+                    .as_ref()
+                    .is_some_and(|entry| entry.state == EffectState::Stale) =>
+            {
+                return Err(format!("{key}: mail {id}: job already settled"));
+            }
+            Completion::Current => (),
+            Completion::Pending => {
+                return Err(format!("{key}: mail {id}: job start is still pending"));
+            }
+            Completion::Stale(reason) => {
+                if saved
+                    .as_ref()
+                    .is_none_or(|entry| entry.state != EffectState::Stale)
+                {
+                    mailbox.mark(id, effect, EffectState::Stale)?;
+                }
+                return Err(format!("{key}: mail {id}: {reason}"));
+            }
+        }
     }
     if saved.is_none() {
         mailbox.mark(id, effect, EffectState::Acting)?;
     }
     Ok(MailEffect {
         message,
-        done: saved
-            .as_ref()
-            .is_some_and(|entry| entry.state == EffectState::Done),
+        done,
         replay: saved.is_some(),
         mailbox,
         effect,

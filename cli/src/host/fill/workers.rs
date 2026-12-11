@@ -295,7 +295,7 @@ pub(crate) fn watch_mail(host: &dyn Host, effort: &Path, km: &Value) -> Result<(
             nudge::nudge(
                 host,
                 &effort,
-                Some((Path::new(path), dispatch)),
+                nudge::Target::Worker(Path::new(path), dispatch),
                 &row["binding"],
                 now,
             )?;
@@ -318,7 +318,13 @@ pub(crate) fn wake_coordinator_for_mail(worker: &Worker) {
             .into_result()
             .map_err(|e| e.to_string())?
         {
-            nudge::nudge(host, effort, None, &binding, Utc::now().timestamp())?;
+            nudge::nudge(
+                host,
+                effort,
+                nudge::Target::Coordinator,
+                &binding,
+                Utc::now().timestamp(),
+            )?;
         }
         Ok(())
     })();

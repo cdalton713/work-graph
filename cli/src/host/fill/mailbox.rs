@@ -86,6 +86,37 @@ impl Message {
             body,
         }
     }
+
+    pub(crate) fn worker_row<'a>(&self, km: &'a Value, host: &str) -> Option<(&'a str, &'a Value)> {
+        if self.to != COORDINATOR || self.from != self.dispatch {
+            return None;
+        }
+        super::super::rows(km)
+            .find(|(name, _, row)| *name == host && row["dispatch"] == self.dispatch)
+            .map(|(_, key, row)| (key, row))
+    }
+
+    pub(crate) fn completion(&self, row: &Value) -> Completion {
+        let job = &self.body["job"];
+        if job.is_string() && *job == row["mail_job"] {
+            if *job == row["mail_settled"] {
+                return Completion::Stale("job already settled");
+            }
+            return Completion::Current;
+        }
+        // A worker can finish after the follow-up leaves the outbox but
+        // before the claim publishes that job as current in the run row.
+        if row["state"] == "starting" && job.is_string() && *job == row["mail_pending"] {
+            return Completion::Pending;
+        }
+        Completion::Stale("from an earlier job")
+    }
+}
+
+pub(crate) enum Completion {
+    Current,
+    Pending,
+    Stale(&'static str),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -140,6 +171,7 @@ pub(crate) enum Effect {
 pub(crate) enum EffectState {
     Acting,
     Done,
+    Stale,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -210,14 +242,30 @@ impl Mailbox {
         };
         let mut messages = Vec::new();
         for file in files {
-            let path = file.map_err(|e| e.to_string())?.path();
-            if path.extension().is_some_and(|suffix| suffix == "json")
-                && let Some(message) = read::<Message>(&path)?
-            {
-                if self.file(folder, &message.id)? != path {
-                    return Err(format!("mail id does not match {}", path.display()));
+            let path = match file {
+                Ok(entry) => entry.path(),
+                Err(error) => {
+                    eprintln!("warn mail: {}: {error}", dir.display());
+                    continue;
                 }
-                messages.push(message);
+            };
+            if path.extension().is_none_or(|suffix| suffix != "json") {
+                continue;
+            }
+            match read::<Message>(&path) {
+                Ok(Some(message))
+                    if self
+                        .file(folder, &message.id)
+                        .is_ok_and(|file| file == path) =>
+                {
+                    messages.push(message)
+                }
+                Ok(Some(_)) => eprintln!(
+                    "warn mail: {}: mail id does not match the file name",
+                    path.display()
+                ),
+                Ok(None) => (),
+                Err(error) => eprintln!("warn mail: {error}"),
             }
         }
         messages.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
@@ -226,6 +274,41 @@ impl Mailbox {
 
     pub(crate) fn inbox(&self) -> Result<Vec<Message>> {
         self.messages("in")
+    }
+
+    /// Classify terminal completions under the coordinator mailbox lock.
+    pub(crate) fn coordinator_inbox(
+        &self,
+        km: &Value,
+        host: &str,
+    ) -> Result<(Vec<Message>, BTreeMap<String, Handled>)> {
+        let messages = self.inbox()?;
+        let mut handled = self.handled()?;
+        let mut changed = false;
+        for message in messages.iter().filter(|m| m.kind == Kind::WorkerDone) {
+            if handled.get(&message.id).is_some_and(|entry| {
+                entry.effect != Effect::Done || entry.state != EffectState::Acting
+            }) {
+                continue;
+            }
+            let row = message
+                .worker_row(km, host)
+                .map_or(&Value::Null, |(_, row)| row);
+            if matches!(message.completion(row), Completion::Stale(_)) {
+                handled.insert(
+                    message.id.clone(),
+                    Handled {
+                        effect: Effect::Done,
+                        state: EffectState::Stale,
+                    },
+                );
+                changed = true;
+            }
+        }
+        if changed {
+            save(&self.0.join("handled.json"), &handled)?;
+        }
+        Ok((messages, handled))
     }
 
     pub(crate) fn received(&self, id: &str) -> Result<Message> {
@@ -407,6 +490,45 @@ pub(super) fn write_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_completion_can_arrive_before_the_follow_up_is_recorded() {
+        let effort = tempfile::tempdir().unwrap();
+        let mailbox = Mailbox::at(effort.path());
+        let dispatch = "wg-0123456789ab";
+        let old_job = "aaaaaaaaaaaa";
+        let next_job = "bbbbbbbbbbbb";
+        let id = "cccccccccccc";
+        mailbox
+            .receive(&Message::new(
+                id.into(),
+                Kind::WorkerDone,
+                dispatch,
+                false,
+                json!({"job":next_job}),
+            ))
+            .unwrap();
+        let mut km = json!({"run":{"hosted":{"herdr":{"nodes":{"task":{
+            "dispatch":dispatch,"state":"starting","mail_job":old_job,"mail_settled":old_job,"mail_pending":next_job,
+        }}}}}});
+        assert!(
+            !mailbox
+                .coordinator_inbox(&km, "herdr")
+                .unwrap()
+                .1
+                .contains_key(id)
+        );
+        let row = &mut km["run"]["hosted"]["herdr"]["nodes"]["task"];
+        row["state"] = json!("running");
+        row["mail_job"] = json!(next_job);
+        assert!(
+            !mailbox
+                .coordinator_inbox(&km, "herdr")
+                .unwrap()
+                .1
+                .contains_key(id)
+        );
+    }
 
     #[test]
     fn two_drivers_deliver_each_message_once_even_after_a_copy_was_interrupted() {

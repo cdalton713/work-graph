@@ -40,6 +40,8 @@ def test_mail(tmp, binary, settings):
     fixture.env.pop("ORCA_AGENT_SESSION_ID")
     fixture.env.pop("ORCA_CLI_COMMAND")
     fixture.env["WG_TEST_HOST"] = "1"
+    agent_log = tmp / "host-agents.jsonl"
+    fixture.env["WG_TEST_HOST_LOG"] = str(agent_log)
     fixture.env["WG_TEST_WORKSPACES"] = json.dumps([
         {"id": "core", "path": str(fixture.core), "repoId": "sample", "branch": "wg/sample-core"},
         {"id": "worker", "path": str(fixture.work), "repoId": "sample", "branch": "wg/sample-spike-a"},
@@ -66,9 +68,17 @@ def test_mail(tmp, binary, settings):
     def mail_file(directory, kind, message_id):
         return directory / f".wg/mail/{kind}/{message_id}.json"
 
-    def sent_worker_done():
+    def messages(kind):
         records = [read(path) for path in (fixture.core / ".wg/mail/in").glob("*.json")]
-        return next(msg for msg in records if msg["type"] == "worker_done")
+        return [msg for msg in records if msg["type"] == kind]
+
+    def events():
+        return [json.loads(line) for line in agent_log.read_text().splitlines()]
+
+    def check_spec(job):
+        text = (fixture.work / f".wg/specs/{job}.md").read_text()
+        assert text.startswith("work-graph worker protocol")
+        assert "orca orchestration" not in text and "--outcome" not in text
 
     with patch.object(Handler, "do_POST", lambda h: service.post(h)):
         ignored = fixture.work / ".gitignore"
@@ -84,19 +94,33 @@ def test_mail(tmp, binary, settings):
                     "commit", "-qm", "drop the ignore override")
         # The test host has no ready signal. Its saved receipt captures the
         # first prompt, and its start refuses if the job is absent.
-        run("dispatch", fixture.core, "a", "--run", contains="started a dispatch=")
+        service.reject_comment = True
+        run("dispatch", fixture.core, "a", "--run", code=2, contains="interrupted before comment")
         saved = row()
         dispatch = saved["dispatch"]
+        assert saved["step"] == "receipt"
         assert saved["binding"]["first_prompt"] == "wg: new job (work-graph worker protocol). Run wg mail read."
         assert not fixture.git("status", "--porcelain")
-        run("dispatch", fixture.core, "a", "--run")
+        workers = run("host", "workers", fixture.core)
+        key, host, binding = workers.strip().split(maxsplit=2)
+        assert (key, host, json.loads(binding)["agent_name"]) == ("a", "testhost", dispatch)
+        check_spec(dispatch)
+        run("dispatch", fixture.core, "a", "--run", contains="started a dispatch=")
+        assert events() == [["start", dispatch]]
         assert row()["dispatch"] == dispatch
         run("mail", "read", worker=True, contains=f".wg/specs/{dispatch}.md")
+        accepted = messages("accepted")
+        assert len(accepted) == 1 and accepted[0]["body"]["job"] == dispatch
+        run("dispatch", fixture.core, "a", "--run")
+        assert events() == [["start", dispatch]]
         run("mail", "ask", "Can I proceed?", worker=True)
-        question = next(read(path) for path in (fixture.core / ".wg/mail/in").glob("*.json")
-                        if read(path)["type"] == "question")
+        question, = messages("question")
         question_id = question["id"]
-        run("next", fixture.core, "--no-publish", contains=f"--mail {question_id}")
+        corrupt = mail_file(fixture.core, "in", "bad000000000")
+        corrupt.write_text("{")
+        output = run("next", fixture.core, "--no-publish", contains=str(corrupt))
+        corrupt.unlink()
+        assert f"--mail {question_id}" in output
         assert mail_file(fixture.core, "out", f"r-{question_id}").exists()
         response = tmp / "answer"
         response.write_text("Proceed.")
@@ -131,7 +155,7 @@ def test_mail(tmp, binary, settings):
 
         run("mail", "done", "Spike complete.", worker=True)
         run("mail", "done", "Repeat.", worker=True, contains="Duplicate worker_done")
-        finish = sent_worker_done()
+        finish, = messages("worker_done")
         run("next", fixture.core, "--no-publish", contains=f"worker_done a EX-1 --mail {finish['id']}")
         run("done", fixture.core, "a", "--mail", finish["id"])
         run("done", fixture.core, "a", "--mail", finish["id"])
@@ -170,9 +194,37 @@ def test_mail(tmp, binary, settings):
         run("done", fixture.core, "a", "--mail", finish["id"],
             code=2, contains="from an earlier job")
         assert row()["state"] == "running"
+        assert read(handled)[finish["id"]]["state"] == "stale"
         run("next", fixture.core, "--no-publish")
         run("mail", "read", worker=True, contains=f".wg/specs/{row()['mail_job']}.md")
         assert read(fixture.work / ".wg/worker.json")["job"] == row()["mail_job"]
+        check_spec(row()["mail_job"])
+
+        run("done", fixture.core, "a", "--failed", "Stopped during review")
+        assert row()["mail_settled"] == work_id
+        status_before_late_result = service.status
+        run("mail", "done", "Late result.", worker=True)
+        late, = [message for message in messages("worker_done") if message["body"]["job"] == work_id]
+        output = run("next", fixture.core, "--no-publish", "--all", contains="job already settled")
+        assert f"do worker_done a EX-1 --mail {late['id']}" not in output
+        run("done", fixture.core, "a", "--mail", late["id"], code=2, contains="job already settled")
+        assert row()["state"] == "failed" and service.status == status_before_late_result
+
+        run("mail", "send", fixture.core, "a", "--subject", "Try again", "--body-file", response,
+            contains="Queued follow-up")
+        follow_up = row()["mail_job"]
+        assert follow_up != work_id and not service.labels
+        run("next", fixture.core, "--no-publish")
+        run("mail", "read", worker=True, contains=f".wg/specs/{follow_up}.md")
+        assert "Try again" in (fixture.work / f".wg/specs/{follow_up}.md").read_text()
+        run("host", "stop", fixture.core, "a")
+        assert events() == [["start", dispatch], ["stop", dispatch]]
+
+        run("done", fixture.core, "a", "--failed", "Worker stopped")
+        run("claim", fixture.core, "a", "review", "--send", "--agent", "claude", "--work-file", response)
+        task_job = row()["mail_job"]
+        assert task_job != follow_up
+        check_spec(task_job)
 
     assert not service.errors, service.errors
 

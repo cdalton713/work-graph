@@ -380,14 +380,8 @@ pub(super) fn done(
         .transpose()?;
     let km = ctx.km()?;
     let row = &km["run"]["nodes"][k];
-    if let Some(effect) = &effect {
-        if effect.done {
-            return Ok(0);
-        }
-        if row["mail_settled"] == effect.message.body["job"] {
-            effect.finish()?;
-            return Ok(0);
-        }
+    if effect.as_ref().is_some_and(|effect| effect.done) {
+        return Ok(0);
     }
     let result = finish_job(
         ctx,
@@ -398,14 +392,19 @@ pub(super) fn done(
         &km,
         effect.as_ref(),
     )?;
-    if result == 0
-        && let Some(effect) = effect
-    {
-        ctx.change(k, "done", |row| {
-            row["mail_settled"] = effect.message.body["job"].clone();
-            Ok(())
-        })?;
-        effect.finish()?;
+    if result == 0 {
+        if row["host"].is_string()
+            && row["mail_job"].is_string()
+            && (failed.is_none() || effect.is_some())
+        {
+            ctx.change(k, "done", |current| {
+                current["mail_settled"] = row["mail_job"].clone();
+                Ok(())
+            })?;
+        }
+        if let Some(effect) = effect {
+            effect.finish()?;
+        }
     }
     Ok(result)
 }
@@ -473,6 +472,9 @@ fn finish_job(
         }
         if failed.is_some() {
             r["state"] = "failed".into();
+            if effect.is_none() && row["host"].is_string() && row["mail_job"].is_string() {
+                r["mail_settled"] = row["mail_job"].clone();
+            }
         } else {
             r.as_object_mut().unwrap().remove("state");
         }

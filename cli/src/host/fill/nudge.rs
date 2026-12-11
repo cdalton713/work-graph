@@ -5,36 +5,52 @@ use std::path::Path;
 
 pub(super) const RETRY_SECONDS: i64 = 120;
 
+pub(super) enum Target<'a> {
+    Coordinator,
+    Worker(&'a Path, &'a str),
+}
+
 pub(super) fn nudge(
     host: &(impl Host + ?Sized),
     effort: &Path,
-    worker: Option<(&Path, &str)>,
+    target: Target<'_>,
     binding: &Value,
     now: i64,
 ) -> Result<(), String> {
     let _lock = Mailbox::at(effort).lock()?;
-    let mailbox = Mailbox::at(worker.map_or(effort, |(path, _)| path));
+    let mailbox = Mailbox::at(match target {
+        Target::Coordinator => effort,
+        Target::Worker(path, _) => path,
+    });
     if mailbox
         .nudged_at()?
         .is_some_and(|at| now.saturating_sub(at) < RETRY_SECONDS)
     {
         return Ok(());
     }
-    let handled = mailbox.handled()?;
-    for message in mailbox.inbox()? {
-        let unread = if let Some((_, dispatch)) = worker {
-            message.dispatch == dispatch
-                && message.kind.gets_read_receipt()
-                && !mailbox.was_read(&message)?
-        } else {
-            match message.kind {
+    let (messages, handled) = match target {
+        Target::Coordinator => {
+            // Delivery may have copied a completion after the caller last read the run rows.
+            let km = crate::state::load_keymap(effort).map_err(|e| e.to_string())?;
+            mailbox.coordinator_inbox(&km, host.name())?
+        }
+        Target::Worker(..) => (mailbox.inbox()?, Default::default()),
+    };
+    for message in messages {
+        let unread = match target {
+            Target::Worker(_, dispatch) => {
+                message.dispatch == dispatch
+                    && message.kind.gets_read_receipt()
+                    && !mailbox.was_read(&message)?
+            }
+            Target::Coordinator => match message.kind {
                 Kind::Question | Kind::Escalation => !mailbox.was_read(&message)?,
                 Kind::WorkerDone => !handled.contains_key(&message.id),
                 _ => false,
-            }
+            },
         };
         if unread && host.ready_for_input(binding) {
-            let line = if worker.is_some() {
+            let line = if matches!(target, Target::Worker(..)) {
                 "wg: new mail. Run wg mail read.".into()
             } else {
                 format!(
@@ -86,6 +102,7 @@ mod tests {
         let effort = tempfile::tempdir().unwrap();
         let mailbox = Mailbox::at(effort.path());
         let host = ReadyHost::default();
+        save_coordinator_rows(effort.path(), Value::Null);
         for i in 0..10 {
             let id = format!("{i:012x}");
             mailbox
@@ -94,15 +111,15 @@ mod tests {
                     Kind::WorkerDone,
                     "wg-0123456789ab",
                     false,
-                    json!("private result"),
+                    json!({"text":"private result","job":"aaaaaaaaaaaa"}),
                 ))
                 .unwrap();
-            nudge(&host, effort.path(), None, &Value::Null, 10).unwrap();
+            nudge(&host, effort.path(), Target::Coordinator, &Value::Null, 10).unwrap();
         }
         assert_eq!(host.0.borrow().len(), 1);
-        nudge(&host, effort.path(), None, &Value::Null, 129).unwrap();
+        nudge(&host, effort.path(), Target::Coordinator, &Value::Null, 129).unwrap();
         assert_eq!(host.0.borrow().len(), 1);
-        nudge(&host, effort.path(), None, &Value::Null, 130).unwrap();
+        nudge(&host, effort.path(), Target::Coordinator, &Value::Null, 130).unwrap();
         assert_eq!(host.0.borrow().len(), 2);
         assert!(
             host.0
@@ -116,8 +133,44 @@ mod tests {
                 .mark(&format!("{i:012x}"), Effect::Done, EffectState::Done)
                 .unwrap();
         }
-        nudge(&host, effort.path(), None, &Value::Null, 250).unwrap();
+        nudge(&host, effort.path(), Target::Coordinator, &Value::Null, 250).unwrap();
         assert_eq!(host.0.borrow().len(), 2);
+    }
+
+    fn save_coordinator_rows(effort: &Path, settled: Value) {
+        let rows = json!({"run":{"hosted":{"ready":{"nodes":{"task":{
+            "dispatch":"wg-0123456789ab", "mail_job":"aaaaaaaaaaaa", "mail_settled":settled,
+        }}}}}});
+        std::fs::create_dir_all(effort.join(".wg")).unwrap();
+        std::fs::write(effort.join(".wg/keymap.json"), rows.to_string()).unwrap();
+    }
+
+    #[test]
+    fn stale_completions_do_not_nudge_over_two_retry_delays() {
+        for (job, settled) in [
+            ("bbbbbbbbbbbb", Value::Null),
+            ("aaaaaaaaaaaa", json!("aaaaaaaaaaaa")),
+        ] {
+            let effort = tempfile::tempdir().unwrap();
+            let mailbox = Mailbox::at(effort.path());
+            let host = ReadyHost::default();
+            save_coordinator_rows(effort.path(), settled);
+            let id = "cccccccccccc";
+            mailbox
+                .receive(&Message::new(
+                    id.into(),
+                    Kind::WorkerDone,
+                    "wg-0123456789ab",
+                    false,
+                    json!({"job":job}),
+                ))
+                .unwrap();
+            for now in [0, RETRY_SECONDS, 2 * RETRY_SECONDS] {
+                nudge(&host, effort.path(), Target::Coordinator, &Value::Null, now).unwrap();
+            }
+            assert!(host.0.borrow().is_empty());
+            assert_eq!(mailbox.handled().unwrap()[id].state, EffectState::Stale);
+        }
     }
 
     #[test]
@@ -139,7 +192,7 @@ mod tests {
         nudge(
             &host,
             effort.path(),
-            Some((&worker, dispatch)),
+            Target::Worker(&worker, dispatch),
             &Value::Null,
             129,
         )
@@ -148,7 +201,7 @@ mod tests {
         nudge(
             &host,
             effort.path(),
-            Some((&worker, dispatch)),
+            Target::Worker(&worker, dispatch),
             &Value::Null,
             130,
         )
@@ -158,7 +211,7 @@ mod tests {
         nudge(
             &host,
             effort.path(),
-            Some((&worker, dispatch)),
+            Target::Worker(&worker, dispatch),
             &Value::Null,
             250,
         )

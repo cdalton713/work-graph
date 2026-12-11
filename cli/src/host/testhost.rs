@@ -2,6 +2,21 @@ use super::*;
 
 struct TestHost;
 
+fn log_agent(action: &str, binding: &Value) -> io::Result<()> {
+    let Some(path) = env::var_os("WG_TEST_HOST_LOG") else {
+        return Ok(());
+    };
+    let mut log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(
+        log,
+        "{}",
+        serde_json::json!([action, binding["agent_name"]])
+    )
+}
+
 pub(super) const ENTRY: HostEntry = HostEntry {
     name: "testhost",
     detect: || env::var_os("WG_TEST_HOST").is_some_and(|value| value == "1"),
@@ -57,8 +72,18 @@ impl Host for TestHost {
         if !message.is_ok_and(|job| job.kind == Kind::Job) {
             return Outcome::Refused("job was not staged before start".into());
         }
+        if let Err(error) = log_agent("start", request) {
+            return Outcome::Unavailable(error.into());
+        }
         Outcome::Done(serde_json::json!({
             "agent_name":id, "workspace":request["workspace"], "first_prompt":request["prompt"]
         }))
+    }
+
+    fn stop_worker(&self, binding: &Value) -> Outcome<()> {
+        match log_agent("stop", binding) {
+            Ok(()) => Outcome::Done(()),
+            Err(error) => Outcome::Unavailable(error.into()),
+        }
     }
 }

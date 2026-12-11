@@ -713,9 +713,8 @@ pub(crate) fn dispatch_gate(
     km: &Value,
     key: &str,
     entry: &Value,
-    query: &Value,
+    issue: &Value,
 ) -> Result<(), String> {
-    let issue = &query["issue"];
     let labels = array(&issue["project"]["labels"]["nodes"]);
     if Level::PlanReview.read(labels) != "on" {
         return Ok(());

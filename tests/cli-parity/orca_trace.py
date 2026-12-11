@@ -348,6 +348,9 @@ class Service:
             data = {"issueRelationCreate": {"success": True}}
         elif "issues(first:25" in query:
             data = {"issues": page(i for i in issues if i["id"] in v["ids"])}
+            if "issue(id:$id)" in query:
+                issue = next(i for i in issues if i["id"] == v["id"])
+                data["issue"] = {"description": issue["description"], "project": {"labels": project["labels"]}}
         elif "issues(first:" in query and "project(" not in query:
             data = {"issues": page([])}
         elif "projectStatuses{" in query:

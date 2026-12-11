@@ -1,11 +1,7 @@
 use super::lifecycle::{Context, field, held, receipt, record};
 use super::*;
-use crate::{
-    host::{
-        DispatchCommands, FollowUp, LaneCommands, StartKind, StartRequest, WorkerCommand,
-        for_caller,
-    },
-    workflow::Snapshot,
+use crate::host::{
+    DispatchCommands, FollowUp, LaneCommands, StartKind, StartRequest, WorkerCommand, for_caller,
 };
 use serde_json::json;
 use std::{fs, io::Write};
@@ -114,11 +110,6 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<fs::File, String> {
     let dir = fs::File::open(specs).map_err(|e| e.to_string())?;
     dir.lock().map_err(|e| e.to_string())?;
     Ok(dir)
-}
-fn snapshot(ctx: &Context) -> Result<(Value, Snapshot), String> {
-    let km = ctx.admitted_keymap()?;
-    let snap = crate::workflow::snapshot(ctx.install, ctx.plan, &km)?;
-    Ok((km, snap))
 }
 fn print_started(k: &str, row: &Value, job: &str) {
     if job == "dispatch" {
@@ -432,21 +423,20 @@ pub(super) fn dispatch(
         return Ok(1);
     }
     if let Err(problem) = ctx.node(k) {
-        snapshot(ctx)?;
+        crate::workflow::snapshot(ctx.install, ctx.plan, &ctx.admitted_keymap()?)?;
         return Err(problem);
     }
     let _lock = job_lock(ctx)?;
-    let (stored, snap) = snapshot(ctx)?;
+    let stored = ctx.admitted_keymap()?;
+    let id = field(&stored["nodes"][k], "id")?;
+    let (snap, design) = crate::workflow::dispatch_snapshot(ctx.install, ctx.plan, &stored, id)?;
     let km = crate::host::view(&stored);
     let node = ctx.node(k)?;
     if !matches!(node["kind"].as_str(), Some("task" | "spike")) || node["role"] == "integration" {
         return Err(format!("{k}: only a task or a spike gets a worker"));
     }
     let entry = &km["nodes"][k];
-    let issue = snap
-        .live
-        .get(field(entry, "id")?)
-        .ok_or("issue not found")?;
+    let issue = snap.live.get(id).ok_or("issue not found")?;
     let row = &km["run"]["nodes"][k];
     let mine =
         row["job"] == "dispatch" && matches!(row["state"].as_str(), Some("creating" | "starting"));
@@ -529,10 +519,9 @@ pub(super) fn dispatch(
             }
         }
     }
-    let design = ctx.request(
-        "query($id:String!){issue(id:$id){description project{labels(first:50){nodes{name parent{name}}}}}}",
-        json!({"id":entry["id"]}),
-    )?;
+    if !design.is_object() {
+        return Err("missing dispatch issue design".into());
+    }
     if let Err(error) = crate::workflow::plan_review::dispatch_gate(ctx, &km, k, entry, &design) {
         if error.starts_with("FAIL ") {
             println!("{error}");
@@ -786,10 +775,11 @@ fn spec(
             fetched = ctx.request(
                 "query($id:String!){issue(id:$id){description}}",
                 json!({"id":entry["id"]}),
-            )?;
+            )?["issue"]
+                .take();
             &fetched
         };
-        let description = design["issue"]["description"].as_str().unwrap_or("");
+        let description = design["description"].as_str().unwrap_or("");
         let description = crate::workflow::plan_review::clean_description(description);
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
         let mut body = format!(

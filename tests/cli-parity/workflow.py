@@ -143,9 +143,6 @@ else:
             data = {"project": {"projectMilestones": page([{"id": "m", "name": "Build"}])}}
         elif "issue(id:" in q and "comments(first:" in q:
             data = {"issue": {"comments": page([])}}
-        elif "issue(id:" in q and "description" in q:
-            data = {"issue": {"description": issues[v["id"]].get("description", "Test the change."),
-                              "project": {"labels": page(groups[uid] for uid in active_labels)}}}
         elif "projectCreate(" in q:
             data = {"projectCreate": {"project": {"id": "p", "url": "https://example.invalid/p"}}}
         elif "projectMilestoneCreate(" in q:
@@ -169,6 +166,12 @@ else:
             data = {"issues": page([dict(issues[uid], relations=page(
                 {"id": a+b, "type": "blocks", "relatedIssue": {"id": b}}
                 for a, b in links if a == uid)) for uid in v["ids"]])}
+            if "issue(id:$id)" in q:
+                data["issue"] = {"description": issues[v["id"]].get("description", "Test the change."),
+                                 "project": {"labels": page(groups[uid] for uid in active_labels)}}
+        elif "issue(id:" in q and "description" in q:
+            data = {"issue": {"description": issues[v["id"]].get("description", "Test the change."),
+                              "project": {"labels": page(groups[uid] for uid in active_labels)}}}
         elif "issues(first:$limit," in q:
             data = {"issues": page({"id": uid, "description": issues[uid].get("description", "Test the change.")} for uid in v["ids"])}
         elif "commentCreate(" in q:

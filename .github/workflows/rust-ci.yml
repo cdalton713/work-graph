@@ -51,3 +51,10 @@ jobs:
           name: ${{ steps.archive.outputs.name }}
           path: cli/${{ steps.archive.outputs.name }}.tar.gz
           if-no-files-found: error
+      - name: Compare Orca calls with the pinned baseline
+        run: |
+          binary="target/$CARGO_BUILD_TARGET/release/wg"
+          cp "$binary" "$RUNNER_TEMP/wg-golden"
+          WG_RELEASE_VERSION=9.8.7 WG_RELEASE_REPOSITORY=fixture/release cargo build --release --locked
+          python3 ../tests/cli-parity/orca_trace.py --binary "$RUNNER_TEMP/wg-golden" \
+            --managed-binary "$binary"

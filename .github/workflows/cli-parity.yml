@@ -19,3 +19,17 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: sh tests/cli-parity/run.sh
       - run: sh tests/cli-parity/check-candidate.sh
+  orca-trace:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y strace
+      - name: Compare Orca calls and Linux system calls
+        run: |
+          cargo build --locked --manifest-path cli/Cargo.toml
+          cp cli/target/debug/wg "$RUNNER_TEMP/wg-golden"
+          WG_RELEASE_VERSION=9.8.7 WG_RELEASE_REPOSITORY=fixture/release \
+            cargo build --locked --manifest-path cli/Cargo.toml
+          python3 tests/cli-parity/orca_trace.py --binary "$RUNNER_TEMP/wg-golden" \
+            --managed-binary cli/target/debug/wg --strace

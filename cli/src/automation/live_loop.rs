@@ -350,6 +350,12 @@ impl Run<'_> {
                     ),
                 )),
                 Err(error) => extra.push(("fail".into(), format!("sender: {error}"))),
+                Ok(None) if host.name() == "herdr" => {
+                    extra.push((
+                        "warn".into(),
+                        "sender: herdr sender has no heartbeat".into(),
+                    ));
+                }
                 _ => (),
             }
             let mail = notices::hosted_mail(&e, host)?;

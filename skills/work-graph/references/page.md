@@ -85,6 +85,7 @@ The link gives these lines. The server keeps each message until `wg next` prints
 | Line | Do this |
 |---|---|
 | `do answer <key> <issue>: <text>` | The human answered on the page. The full text is their comment on the issue, which has the label `answered`. Act on it as their answer: for a `decision` node, `wg move <plan-dir> <key> Done --note "<answer>"`; for a worker's question, send it to the worker and `wg move` the issue out of `Needs <human>`. The line comes back at each `wg next` until a `wg move` of the issue removes the label. |
+| `do answer @effort -: <text>` (herdr) | The human replied to this coordinator from the page. Read the text as a message to this session. `wg next` puts the message on one line and records that it showed it. |
 | `do dispatch <key> <issue>: …` | The human asked for this dispatch. Run jobs.md "Dispatch". |
 | `do relay <key> <issue>: …` | `wg next` could not send the human's reply to the worker. Send it with `orca orchestration reply --id <ask>`. |
 | `note replied <key> <issue>: …` | `wg next` sent the human's reply to the worker with `orca orchestration reply`. Do nothing. |

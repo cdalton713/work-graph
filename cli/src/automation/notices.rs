@@ -99,7 +99,13 @@ pub(super) fn hosted_mail(e: &Effort, host: &dyn crate::host::Host) -> Result<Ho
             if !mailbox.was_read(&message)? {
                 result.lines.push((
                     "do".into(),
-                    format!("reply @effort -: {}", text(&message.body["text"])),
+                    format!(
+                        "answer @effort -: {}",
+                        text(&message.body["text"])
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
                 ));
                 result.shown.push(message);
             }

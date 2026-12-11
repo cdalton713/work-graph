@@ -81,7 +81,9 @@ pub(in crate::host) fn schedule(
             lock.save_keymap(&km)?;
             crate::local::record_workflow(&dir, name, &before, &km)?;
             record_keymap(&dir, &km);
-            Ok(format!("{name} on: {HOST} sender\n{job}"))
+            Ok(format!(
+                "{name} on: {HOST} sender\nThe duty requires a running sender. If it is stopped, start it with:\n{job}"
+            ))
         }
     }
 }

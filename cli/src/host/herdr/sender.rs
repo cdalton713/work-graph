@@ -145,7 +145,7 @@ fn pass(
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(PathBuf::from)
+            .filter_map(|path| Path::new(path).canonicalize().ok())
             .filter(|dir| crate::state::files(dir).join("keymap.json").is_file()),
     );
     let running = Error::outcome(session_inventory())
@@ -179,7 +179,7 @@ fn pass(
         let key = dir.to_str().ok_or("invalid plan directory")?;
         let entry = &mut state["plans"][key];
         let km = &effort.km;
-        if publishing(&effort, &sessions, session_count) != Some(true) {
+        if publishing(effort.dir, km, &sessions, session_count) != Some(true) {
             continue;
         }
         machines.extend(crate::host::rows(km).filter_map(|(host, _, row)| {
@@ -231,12 +231,12 @@ fn pass(
             continue;
         };
         let entry = &mut state["plans"][key];
-        let Some(publisher) = publishing(&effort, &sessions, session_count) else {
+        let Some(publisher) = publication(
+            publishing(effort.dir, &effort.km, &sessions, session_count),
+            entry,
+        ) else {
             continue;
         };
-        if !publisher && entry["published"] != true {
-            continue;
-        }
         if let Err(error) = publish_effort(
             &effort,
             machine,
@@ -264,25 +264,41 @@ fn pass(
 
 /// An unreadable session cannot prove that the last coordinator left.
 fn publishing(
-    effort: &Effort<'_>,
+    dir: &Path,
+    km: &Value,
     sessions: &BTreeMap<String, SessionAgents>,
     expected_sessions: usize,
 ) -> Option<bool> {
-    let open = open_hosts(&effort.km);
+    let open = open_hosts(km);
     if !open.is_empty() {
         return Some(open.len() == 1 && open.contains_key(NAME));
     }
     if sessions.values().any(|session| {
-        session.rows.iter().any(|agent| {
-            agent["cwd"]
-                .as_str()
-                .is_some_and(|path| Path::new(path) == effort.dir)
-                && agent["agent_status"] != "done"
-        })
+        session
+            .rows
+            .iter()
+            .any(|agent| is_coordinator(agent, dir) && agent["agent_status"] != "done")
     }) {
         return Some(true);
     }
     (sessions.len() == expected_sessions).then_some(false)
+}
+
+fn is_coordinator(agent: &Value, plan: &Path) -> bool {
+    agent["name"]
+        .as_str()
+        .is_some_and(|name| name.starts_with("wgc-") && valid_name(name))
+        && agent["pane_id"]
+            .as_str()
+            .is_some_and(|pane| !pane.is_empty())
+        && agent["cwd"].as_str().is_some_and(|cwd| {
+            let cwd = Path::new(cwd);
+            cwd == plan || cwd.canonicalize().is_ok_and(|path| path == plan)
+        })
+}
+
+fn publication(publisher: Option<bool>, entry: &Value) -> Option<bool> {
+    publisher.filter(|&publisher| publisher || entry["published"] == true)
 }
 
 type RemoteResult = (String, std::result::Result<(), String>);
@@ -367,6 +383,13 @@ fn agent_rows(
 ) -> SenderResult<Vec<ReplyTarget>> {
     let mut rows = Vec::new();
     let plan = effort.dir.canonicalize()?;
+    let single_coordinator = sessions
+        .values()
+        .flat_map(|session| &session.rows)
+        .filter(|agent| is_coordinator(agent, &plan))
+        .take(2)
+        .count()
+        == 1;
     for (session, inventory) in sessions {
         for agent in &inventory.rows {
             let (Some(name), Some(path)) = (
@@ -381,6 +404,9 @@ fn agent_rows(
             let binding = json!({"host":NAME,"herdr_session":session,"agent_name":name,
                 "tab":agent["tab_id"], "pane":agent["pane_id"], "workspace":agent["workspace_id"]});
             let (key, dispatch) = if path == plan {
+                if !single_coordinator || !is_coordinator(agent, &plan) {
+                    continue;
+                }
                 (None, None)
             } else {
                 let expected = crate::host::rows(&effort.km).find(|(host, _, row)| {
@@ -401,7 +427,14 @@ fn agent_rows(
                 } else if path.parent()
                     == Some(crate::state::files(&plan).join("reviewers").as_path())
                 {
-                    let saved = read_state(&path.join(".wg/agent-binding.json"))?;
+                    let binding_path = path.join(".wg/agent-binding.json");
+                    let saved = match read_state(&binding_path) {
+                        Ok(saved) => saved,
+                        Err(error) => {
+                            eprintln!("warn agents: {}: {error}", binding_path.display());
+                            continue;
+                        }
+                    };
                     if saved["herdr_session"] != *session
                         || saved["agent_name"] != name
                         || saved["pane"] != binding["pane"]
@@ -471,11 +504,15 @@ fn publish_effort(
     let epoch = link.send_hosted_agents(frame, |reply| {
         deliver_reply(super::ENTRY.host, effort.dir, &targets, reply)
     })?;
+    record_epoch(entry, publisher, epoch);
+    Ok(())
+}
+
+fn record_epoch(entry: &mut Value, publisher: bool, epoch: u64) {
     let previous = entry["ownerEpoch"].as_u64().unwrap_or(0);
     entry["ownerEpoch"] = json!(epoch);
     // A release at an old epoch may need one more exchange with the current epoch.
     entry["published"] = json!(publisher || epoch != previous);
-    Ok(())
 }
 
 fn deliver_reply(host: &dyn Host, effort: &Path, targets: &[ReplyTarget], reply: &Value) -> Value {
@@ -749,6 +786,52 @@ fn version_parts(text: &str) -> Option<[u64; 3]> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn herdr_waits_for_the_last_orca_row_to_close_before_taking_over() {
+        let plan = Path::new("/fixture/core");
+        let mut km = json!({"run": {
+            "nodes":{"orca":{"state":"running"}},
+            "hosted":{"herdr":{"nodes":{"hosted":{"state":"running"}}}},
+        }});
+        let inventory = BTreeMap::new();
+        assert_eq!(publishing(plan, &km, &inventory, 1), Some(false));
+        km["run"]["nodes"]["orca"]["state"] = json!("done");
+        assert_eq!(publishing(plan, &km, &inventory, 1), Some(true));
+    }
+
+    #[test]
+    fn an_unreadable_session_cannot_release_the_page_and_an_orca_only_effort_gets_no_frame() {
+        let plan = Path::new("/fixture/core");
+        let km = json!({"run":{"nodes":{"orca":{"state":"running"}}}});
+        assert_eq!(
+            publication(publishing(plan, &km, &BTreeMap::new(), 1), &Value::Null),
+            None
+        );
+        let entry = json!({"published":true,"ownerEpoch":1});
+        let empty = json!({"run":{}});
+        assert_eq!(publishing(plan, &empty, &BTreeMap::new(), 1), None);
+        assert_eq!(
+            publication(publishing(plan, &empty, &BTreeMap::new(), 1), &entry),
+            None
+        );
+        let inventory = BTreeMap::from([("duty".into(), SessionAgents { rows: Vec::new() })]);
+        assert_eq!(
+            publication(publishing(plan, &empty, &inventory, 1), &entry),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_release_repeats_with_the_new_epoch_then_stops() {
+        let mut entry = json!({"published":true,"ownerEpoch":4});
+        assert_eq!(publication(Some(false), &entry), Some(false));
+        record_epoch(&mut entry, false, 6);
+        assert_eq!(entry["ownerEpoch"], 6);
+        assert_eq!(publication(Some(false), &entry), Some(false));
+        record_epoch(&mut entry, false, 6);
+        assert_eq!(publication(Some(false), &entry), None);
+    }
 
     struct TestAgent {
         ready: bool,

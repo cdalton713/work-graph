@@ -17,6 +17,12 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
+/// The Unix time of an RFC 3339 text value.
+pub fn epoch(v: &Value) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(text(v))
+        .ok()
+        .map(|t| t.timestamp())
+}
 
 pub fn executable(name: &str) -> Option<PathBuf> {
     env::split_paths(&env::var_os("PATH")?)

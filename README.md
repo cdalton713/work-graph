@@ -340,6 +340,7 @@ the text in `WG_CONFIG_JSON`). Without a file, there is one Linear workspace wit
 | `tick_label`, `tick_roots` | The launchd label of `wg tick --install`, and the folders where `wg tick` looks for `*-core/.wg/plan.json`. |
 | `agent_replies` | Let project owners reply to idle agents when `wg agents` runs in your Orca terminal. Default is `false`. |
 | `notify` | The channels that tell `human` that a move is theirs (see "Notices" below). Default: none. |
+| `quiet_hours` | `{"from": "21:00", "to": "07:00", "zone": "<IANA zone>"}`: the hours when `wg` holds reminders and stall alarms (see "Notices"). Without `zone`, the machine's local time. Default: none. |
 | `health_interval`, `health_agent` | The status check (`wg health`, `skills/work-graph/references/health.md`): the hours from one check to the next (1 to 168, default 6), and the Orca agent that does the check (default `codex`). |
 | `hold_tools` | The tools that the hold check may use besides the read-only built-in tools (see "Put a project on hold"), for example `["mcp__slack__slack_search_public_and_private"]`. Claude gets them as `--allowedTools`; Codex runs with `--sandbox read-only`. Default: none. |
 | `test_runner` | The default test command of `wg evidence`. A node runs the moon test tasks that its diff affects; `@full-<phase>` runs `suite`. `commit_marker` is a regular expression for the line where the runner prints the commit it tests; without it, the exit code is the proof. `lint` is the lint command of the worker spec's push checks, as a list of arguments; each `{lower}` is the node's diff base. Without it, the spec has no lint step. A plan's `effort.lint` replaces it, and a plan with `effort.test` does not use it (`skills/work-graph/references/graph.md`). |
@@ -384,8 +385,23 @@ Each channel of `notify` is one of these:
   plain ntfy topic URL, the headers `X-Template`, `X-Title`, and `X-Message` make ntfy show the title and the body.
   The URL comes from the environment variable `url_env`, else from the file `url_file` (mode 600). The URL never
   goes in the config, and `wg` never prints it: a failure shows only the HTTP status or the error type. The scheduled `wg tick` has no shell environment: use `url_file`.
-- `{"type": "command", "argv": […]}`: `wg` runs the command with the notice text on stdin. A non-zero exit is a
-  failure; `wg` shows its exit code, not its output.
+- `{"type": "command", "argv": […]}`: `wg` runs the command with the notice text on stdin. In each argument,
+  `{title}`, `{body}`, `{url}`, and `{key}` (an ID of the notice, for a command that drops repeats) become those
+  values, and a first argument that starts with `~/` is in the home folder. A non-zero exit is a failure; `wg`
+  shows its exit code, not its output.
+
+A channel with `"only": "reminders"` (a webhook or a command) gets only the reminders and the stall alarms below.
+
+**Reminders.** An entry that stays for 15 minutes gets one reminder through every channel, also from `wg wake`
+while the coordinator is idle. `human_since` of `@effort` holds when `wg` first saw each entry, and `reminded` the
+entries that got their reminder. In `quiet_hours`, a reminder waits until the quiet hours end, except for an entry
+that names a regression, production, or an incident.
+
+**Stall alarm.** When an effort has `do` lines, its coordinator does not work, and the journal has no state change
+for 30 minutes, `wg wake` and `wg tick` send one alarm through the channels other than `page`. `stall_alarm` of
+`@effort` holds the time of the last change that was reported, so a stall gets one alarm. A `wait worker`,
+`wait reviewer`, or `wait review` line on an agent that ended, or that is over its time limit, is a `do` line
+(`collect` or `stalled`; `skills/work-graph/references/coordinator.md` "Agent waits").
 
 All channels of one notice together have 5 seconds. The failures of one run print one `warn notify:` line. A
 channel that failed tries again at a later run, at most once every 5 minutes (`notify_failed_<n>`); the other

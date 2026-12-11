@@ -148,6 +148,16 @@ fn id_ok(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// The minute of the day of an `HH:MM` text (`quiet_hours`).
+pub(crate) fn minute(v: &Value) -> Option<u32> {
+    let (h, m) = v.as_str()?.split_once(':')?;
+    if h.len() != 2 || m.len() != 2 {
+        return None;
+    }
+    let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
 fn validate(config: &Value) -> io::Result<()> {
     for (field, source) in std::iter::once(("page_url".to_owned(), config)).chain(
         config["workspaces"]
@@ -223,6 +233,22 @@ fn validate(config: &Value) -> io::Result<()> {
             "context_limit must be 0 (off) or a token count of 100000 or more",
         ));
     }
+    if let Some(hours) = config.get("quiet_hours").filter(|v| !v.is_null())
+        && !(hours.is_object()
+            && minute(&hours["from"]).is_some()
+            && minute(&hours["to"]).is_some()
+            && hours.get("zone").is_none_or(|z| {
+                z.as_str().is_some_and(|z| {
+                    !z.is_empty()
+                        && z.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"/_+-".contains(&b))
+                })
+            }))
+    {
+        return Err(invalid(
+            "quiet_hours must be {\"from\": \"HH:MM\", \"to\": \"HH:MM\"} with an optional IANA \"zone\"",
+        ));
+    }
     for (i, channel) in config["notify"]
         .as_array()
         .ok_or_else(|| invalid("notify: must be a list of channels"))?
@@ -260,7 +286,13 @@ fn validate(config: &Value) -> io::Result<()> {
             }))
             .then_some("a command needs argv, a list of strings"),
             _ => Some("type must be page, webhook or command"),
-        };
+        }
+        .or_else(|| {
+            channel
+                .get("only")
+                .is_some_and(|v| v != "reminders")
+                .then_some("only must be \"reminders\"")
+        });
         if let Some(msg) = problem {
             return Err(invalid(format!("notify: channel {i}: {msg}")));
         }

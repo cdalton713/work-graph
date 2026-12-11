@@ -221,15 +221,19 @@ fn changes_effort(entry: &Value) -> bool {
         })
 }
 fn timestamp(entry: &Value) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(text(&entry["time"]))
-        .ok()
-        .map(|t| t.timestamp())
+    super::machine::epoch(&entry["time"])
 }
-pub fn journal_changed(dir: &Path, since: i64) -> Result<bool> {
+/// The time of the last journal entry that changed the effort.
+pub fn last_change(dir: &Path) -> Result<Option<i64>> {
     Ok(crate::state::journal_entries(dir)?
         .0
         .iter()
-        .any(|e| changes_effort(e) && timestamp(e).is_some_and(|t| t > since)))
+        .filter(|e| changes_effort(e))
+        .filter_map(timestamp)
+        .max())
+}
+pub fn journal_changed(dir: &Path, since: i64) -> Result<bool> {
+    Ok(last_change(dir)?.is_some_and(|t| t > since))
 }
 
 impl Findings {
@@ -262,13 +266,7 @@ impl Findings {
             let id = format!("doctor:{subject}");
             self.faults.entry(id.clone()).or_insert_with(||json!({"id":id,"kind":"doctor","subject":subject,"text":message,"fix":"wg doctor prints the fix","level":"offTrack"}));
         }
-        let last = crate::state::journal_entries(dir)?
-            .0
-            .iter()
-            .filter(|e| changes_effort(e))
-            .filter_map(timestamp)
-            .max();
-        if let Some(age) = last
+        if let Some(age) = last_change(dir)?
             .map(|t| now - t)
             .filter(|age| *age > 3 * 86400 && !complete)
         {

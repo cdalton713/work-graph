@@ -6777,6 +6777,8 @@ EXPLAIN = {
     "triage": "an issue in the project that is not a node",
     "closed": "the PR closed without a merge",
     "reconcile": "the run rows and Linear do not agree: resume",
+    "collect": "the agent of a wait ended, exited, or is missing: read its result, or dispatch again",
+    "stalled": "a wait on an agent passed its time limit: read the agent",
     "answer": "the human answered on the page",
     "relay": "send the human's reply to the worker yourself",
     "replied": "wg next sent the human's reply to the worker",

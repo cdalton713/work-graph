@@ -100,3 +100,12 @@ A new session starts here. So does each `reconcile` line.
 
 Done when: `wg next` prints no `reconcile` line, and each `wait worker` line maps to a live dispatch.
 <!-- /explain -->
+
+<!-- explain: collect,stalled,worker,reviewer -->
+## Agent waits
+
+`wg next` reads the dispatch of each `wait worker` (run row `dispatch`), `wait reviewer` (`review_dispatch`), and `wait review` line (`merge_review_dispatch`, when you started the thorough review as an Orca worker) with `orca orchestration worker-show`. Each of these lines ends with its age and the agent's state, for example `(age 25m, agent live, working)`. The age counts from `started_at`, from the `wg run set` of `review_dispatch`, or from the `wg run set … merge_review=requested`.
+
+- `collect <key> …: the <kind> wait ended (<state>, age …)`: the agent finished, exited, or Orca does not know its dispatch. Read its `worker_done` or its output (`orca orchestration worker-read`) and act on it as its step says (jobs.md "Job end", review-and-merge.md). With no result: "Failure", row "Worker lost", and dispatch the job again.
+- `stalled <key> …: the <kind> wait is <age> old, over its limit of <limit>`: the limits are 4 hours for `worker` and 2 hours for `reviewer` and `review`. Read the agent. If it works, wait one more round and say so in the issue; if it is stuck, stop it (`orca orchestration worker-stop`) and dispatch the job again. For a `review` with no agent, check the review workflow run on the PR, or start the thorough review as an Orca worker (review-and-merge.md "Merge point" step 2).
+<!-- /explain -->

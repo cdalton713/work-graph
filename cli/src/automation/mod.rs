@@ -246,6 +246,7 @@ mod hold;
 mod live_loop;
 mod page_agents;
 mod publish;
+mod waits;
 
 mod notices;
 

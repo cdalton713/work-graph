@@ -253,6 +253,12 @@ impl Run<'_> {
         }
     }
     fn refresh_effort(&mut self, msgs: &[Value]) -> Result<Refresh> {
+        if self.invocation != Invocation::Join
+            && !self.args.no_publish
+            && let Err(err) = precheck::record_coordinator(&self.args.dir, Utc::now())
+        {
+            eprintln!("warn next: the coordinator session is not recorded: {err}");
+        }
         let mut e = Effort {
             install: self.install,
             dir: &self.args.dir,
@@ -636,15 +642,40 @@ pub(super) fn wake_command(dir: &Path) -> Result<u8> {
             if a.head == COMPLETE {
                 return Ok(Decision::Skip("the effort is complete".into()));
             }
+            // No coordinator works now: the notices of the human's moves and of a stall go out here.
+            if let Err(err) = notices::notify(&e, &a.lines, &notices::asks(&e)) {
+                eprintln!("warn notify: {err}");
+            }
+            if let Err(err) = notices::stall(&e, &a.lines, Utc::now()) {
+                eprintln!("warn stall: {err}");
+            }
             Ok(match a.lines.into_iter().find(|(l, _)| l == "do") {
                 Some((_, t)) => Decision::Start(t),
                 None => Decision::Skip(format!("nothing to do: {}", a.head)),
             })
         },
+        nudge,
     )?;
     let (code, msg) = decision.result();
     println!("{msg}");
     Ok(code)
+}
+
+/// Wake an idle coordinator session: Orca delivers the mail as its next turn.
+fn nudge(session: &str) -> Result<()> {
+    orca(&[
+        "orchestration",
+        "send",
+        "--to",
+        &format!("orca_session_id:{session}"),
+        "--type",
+        "handoff",
+        "--subject",
+        "wg wake: run wg next",
+        "--body",
+        "wg next has do lines and you are idle. Run wg next for your plan directory now and act on its lines, as references/coordinator.md \"Loop\" says.",
+    ])?;
+    Ok(())
 }
 
 struct Tick<'a>(&'a Installation);
@@ -704,11 +735,16 @@ impl scheduled::TickServices for Tick<'_> {
             } else {
                 let mut record = state.get(&key).cloned().unwrap_or(json!({}));
                 record["complete"] = json!(complete);
-                if notify
-                    && !complete
-                    && let Err(err) = notices::notify(&e, &a.lines, &notices::asks(&e))
-                {
-                    eprintln!("warn notify: {err}");
+                if notify && !complete {
+                    if let Err(err) = notices::notify(&e, &a.lines, &notices::asks(&e)) {
+                        eprintln!("warn notify: {err}");
+                    }
+                    if a.lines.iter().any(|(l, _)| l == "do")
+                        && !precheck::coordinator_working(&e.km).unwrap_or(true)
+                        && let Err(err) = notices::stall(&e, &a.lines, Utc::now())
+                    {
+                        eprintln!("warn stall: {err}");
+                    }
                 }
                 let members = a.members.into_iter().collect();
                 scheduled::deliver_members(

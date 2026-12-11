@@ -1,0 +1,44 @@
+== env
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+HOME=~
+pid 65727 ppid 1
+== status (default session)
+status: not running
+socket: ~/.config/herdr/herdr.sock
+== workspace list (wgspike)
+{"id":"cli:workspace:list","result":{"type":"workspace_list","workspaces":[]}}
+== workspace create
+{"id":"cli:workspace:create","result":{"root_pane":{"agent_status":"unknown","cwd":"<checkout>","focused":true,"foreground_cwd":"<checkout>","pane_id":"w1:p1","revision":0,"scroll":{"max_offset_from_bottom":0,"offset_from_bottom":0,"viewport_rows":40},"tab_id":"w1:t1","terminal_id":"<terminal-id>","workspace_id":"w1"},"tab":{"agent_status":"unknown","focused":true,"label":"1","number":1,"pane_count":1,"tab_id":"w1:t1","workspace_id":"w1"},"type":"workspace_created","workspace":{"active_tab_id":"w1:t1","agent_status":"unknown","focused":true,"label":"wg-spike","number":1,"pane_count":1,"tab_count":1,"workspace_id":"w1"}}}
+pane w1:p1
+== agent start
+{"error":{"code":"agent_not_ready","message":"agent wgspike1 is blocked during startup and is not ready for prompts"},"id":"cli:agent:start"}
+== agent get
+{"id":"cli:agent:get","result":{"agent":{"agent":"claude","agent_status":"blocked","cwd":"<checkout>","focused":true,"foreground_cwd":"<checkout>","launch_pending":true,"name":"wgspike1","pane_id":"w1:p1","revision":2,"state_change_seq":1,"tab_id":"w1:t1","terminal_id":"<terminal-id>","terminal_title":"claude","terminal_title_stripped":"claude","workspace_id":"w1"},"type":"agent_info"}}
+== agent prompt
+{"error":{"code":"agent_blocked","message":"agent wgspike1 is blocked and requires interactive input"},"id":"cli:agent:prompt"}
+== agent get after
+{"id":"cli:agent:get","result":{"agent":{"agent":"claude","agent_status":"blocked","cwd":"<checkout>","focused":true,"foreground_cwd":"<checkout>","launch_pending":true,"name":"wgspike1","pane_id":"w1:p1","revision":2,"state_change_seq":1,"tab_id":"w1:t1","terminal_id":"<terminal-id>","terminal_title":"claude","terminal_title_stripped":"claude","workspace_id":"w1"},"type":"agent_info"}}
+== agent read
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ This folder is part of the repository at:
+ <repository checkout>
+ Saying yes trusts that whole repository, including anything added there later, and its settings can run commands.
+
+ ❯ No, exit
+   Yes, I trust this folder and its repository
+
+ Enter to confirm · Esc to cancel== agent list
+{"id":"cli:agent:list","result":{"agents":[{"agent":"claude","agent_status":"blocked","cwd":"<checkout>","focused":true,"foreground_cwd":"<checkout>","launch_pending":true,"name":"wgspike1","pane_id":"w1:p1","revision":2,"state_change_seq":1,"tab_id":"w1:t1","terminal_id":"<terminal-id>","terminal_title":"claude","terminal_title_stripped":"claude","workspace_id":"w1"}],"type":"agent_list"}}
+== pane env check
+{"id":"cli:agent:send-keys","result":{"type":"ok"}}
+{"id":"cli:agent:send-keys","result":{"type":"ok"}}
+cat: /tmp/herdr-spike/pane-env.txt: No such file or directory
+== close
+{"id":"cli:workspace:close","result":{"type":"ok"}}
+== done

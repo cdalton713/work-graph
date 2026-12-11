@@ -8,6 +8,32 @@ pub(crate) use fill::workers::{
 mod commands;
 pub(crate) use commands::Commands;
 mod herdr;
+pub(crate) use herdr::{diagnostics as sender_diagnostics, run_sender, sender_health};
+
+pub(crate) fn hosted_precheck_command(
+    session: Option<&str>,
+    command: &str,
+    dir: &Path,
+) -> crate::automation::machine::Result<u8> {
+    let session = session.map(str::to_owned).unwrap_or_else(herdr::session);
+    let host = herdr::ENTRY.host;
+    if host
+        .ensure_running(&serde_json::json!({"herdr_session":session}))
+        .into_result()
+        .is_err()
+    {
+        println!("skip: herdr session {session} is not running and could not be started");
+        return Ok(1);
+    }
+    let result = fill::duties::check_command(&session, command, dir)?;
+    io::stdout().write_all(&result.stdout)?;
+    io::stderr().write_all(&result.stderr)?;
+    Ok(result
+        .status
+        .code()
+        .and_then(|code| u8::try_from(code).ok())
+        .unwrap_or(2))
+}
 mod orca;
 mod presence;
 mod storage;

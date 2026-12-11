@@ -30,6 +30,7 @@ export interface QueuedAgentReply extends Omit<AgentReply, "body"> {
   body?: string;
   sender: string;
   expiresAt: number;
+  ownerEpoch?: number;
   socket?: string;
   result?: AgentReplyResult;
 }
@@ -41,8 +42,10 @@ export function expireAgentReplies(account: RoomAccount, now: number): AgentRepl
     const { id, agent, socket } = reply;
     delete reply.body;
     delete reply.socket;
-    reply.result = { id, agent, status: "refused", reason: socket
-      ? "Orca mail delivery was not confirmed" : "No agent watcher took the reply within two minutes" };
+    reply.result = (reply.ownerEpoch ?? 0) !== (account.ownerEpoch ?? 0) || agent.startsWith("herdr:")
+      ? { id, agent, status: "unconfirmed", reason: "The agent watcher did not confirm the reply within two minutes" }
+      : { id, agent, status: "refused", reason: socket
+        ? "Orca mail delivery was not confirmed" : "No agent watcher took the reply within two minutes" };
     expired.push(reply.result);
   }
   return expired;
@@ -71,7 +74,42 @@ export interface RoomAccount {
   progress: Progress[];
   agents: Agents | null;
   agentSender?: string;
+  agentHost?: "herdr";
+  agentHostAt?: number;
+  agentReleased?: boolean;
+  ownerEpoch?: number;
   agentReplies?: QueuedAgentReply[];
+}
+
+/** Accept one snapshot for the current owner, or fence the previous owner on handover. */
+export function acceptAgentSnapshot(account: RoomAccount, frame: Record<string, unknown>, now: number): boolean {
+  const epoch = account.ownerEpoch ?? 0;
+  if (frame.agent_host === "herdr") {
+    if (frame.ownerEpoch !== epoch) return false;
+    if (frame.release === true) {
+      if (account.agentHost !== "herdr" || account.agentReleased) return false;
+      account.agentReleased = true;
+      account.ownerEpoch = epoch + 1;
+      return true;
+    }
+    if (account.agentHost !== "herdr" || account.agentReleased) {
+      if (frame.takeover !== true) return false;
+      account.agentHost = "herdr";
+      account.ownerEpoch = epoch + 1;
+      delete account.agentReleased;
+    }
+    account.agentHostAt = now;
+    return true;
+  }
+  if (frame.agent_host !== undefined) return false;
+  if (account.agentHost === "herdr") {
+    if (!account.agentReleased && now - (account.agentHostAt ?? now) < REPLY_TTL_MS) return false;
+    delete account.agentHost;
+    delete account.agentHostAt;
+    delete account.agentReleased;
+    account.ownerEpoch = epoch + 1;
+  }
+  return true;
 }
 
 export interface MemberAccount extends RoomAccount {

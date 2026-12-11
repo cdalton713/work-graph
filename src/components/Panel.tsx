@@ -3,7 +3,7 @@ import { api } from "../api";
 import { CARD_PREFIX, ageText, cardText, type GNode, type Graph, isProtectedLabel, moveWarnings, reviewMark, reviewOf, runTime, satisfied, signalOf, sortStates, statusName, yourMove } from "../lib/graph";
 import type { Comment, GraphData, IssuePatch, Issue, State } from "../lib/types";
 import { Hint, Lamp, Picker, PrLinks, Rich, Sheet } from "./ui";
-import { type AgentRow, type Ask, type Progress, agentNeeds, agentState, liveJob } from "../lib/link";
+import { type AgentRow, type Ask, type Progress, agentHostName, agentNeeds, agentState, liveJob } from "../lib/link";
 import type { ClaimMark } from "../lib/claims";
 import { site } from "../lib/site";
 import { Asks } from "./Asks";
@@ -174,7 +174,7 @@ export function Panel({ node, claim, onRelease, now, graph, data, onPatch, onGo,
           onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); } }} />;
 
   const agentDetails = agent && (
-    <><b>Agent in Orca:</b> {agent.agent} {agentState(agent).text}{agent.at ? ` · ${ageText(now - Date.parse(agent.at))}` : ""}</>
+    <><b>Agent in {agentHostName(agent)}:</b> {agent.agent} {agentState(agent).text}{agent.at ? ` · ${ageText(now - Date.parse(agent.at))}` : ""}</>
   );
 
   const pullRequests = (

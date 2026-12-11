@@ -95,6 +95,16 @@ pub(super) fn hosted_mail(e: &Effort, host: &dyn crate::host::Host) -> Result<Ho
     };
     let plan = quote(&dir.to_string_lossy());
     for message in messages {
+        if message.kind == Kind::PageReply && message.to == "coordinator" {
+            if !mailbox.was_read(&message)? {
+                result.lines.push((
+                    "do".into(),
+                    format!("reply @effort -: {}", text(&message.body["text"])),
+                ));
+                result.shown.push(message);
+            }
+            continue;
+        }
         let Ok((key, row)) = crate::local::mail::node_for(&km, &message) else {
             continue;
         };

@@ -322,6 +322,7 @@ pub(crate) fn collect_ordered(
     lines.extend(
         services::inspect(dir, &install.config).unwrap_or_else(|e| vec![failure("config", e)]),
     );
+    lines.extend(crate::host::sender_diagnostics(&install.config));
     match machine::plans(roots) {
         Ok(mut dirs) => {
             if let Some(dir) = dir {

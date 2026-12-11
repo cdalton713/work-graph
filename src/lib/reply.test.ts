@@ -75,6 +75,18 @@ describe("agent replies", () => {
     expect(applyAgentReplyResult(sent, { ...delivered, id: "older" })).toBe(sent);
   });
 
+  it("keeps absent fields compatible and checks the hosted state and readiness together", () => {
+    const at = "2026-11-20T12:00:00Z";
+    const now = Date.parse(at);
+    const report = { at, agents: [], replies: true as const };
+    expect(canReplyToAgent(JSON.parse('{"id":"legacy","state":"done"}'), report, now, true)).toBe(true);
+    const hosted = { id: "herdr:machine:session:reviewer", agent_host: "herdr" as const };
+    for (const state of ["working", "blocked", "idle", "done", "unknown", "waiting"]) {
+      expect(canReplyToAgent({ ...hosted, state }, report, now, true)).toBe(false);
+      expect(canReplyToAgent({ ...hosted, state, ready: true }, report, now, true)).toBe(state === "idle" || state === "done");
+    }
+  });
+
   it("shows the refusal and the reason that confirmation failed", () => {
     expect(agentReplyLine(applyAgentReplyResult(sent, { ...sent, status: "refused", reason: "The agent works again" }), sent.sentAt))
       .toEqual({ text: "The agent works again", signal: "stop" });

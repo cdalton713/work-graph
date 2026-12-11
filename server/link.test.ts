@@ -610,6 +610,55 @@ describe("LinkHub", () => {
     hub.stop();
   });
 
+  it("fences delayed snapshots and replies across a hosted sender handover", async () => {
+    const { now, timers, clock } = fakeTime();
+    const hub = new LinkHub(now, undefined, timers);
+    const page = peer(), orca = peer(), herdr = peer();
+    await hub.joinPage(page, A);
+    const old = await hub.joinCoordinator(orca, A);
+    const next = await hub.joinCoordinator(herdr, A);
+    const last = (client: ReturnType<typeof peer>, type: string) => client.of(type).at(-1)?.payload;
+    const legacy = { agents: [{ id: "old", state: "done" }], replies: true, sender: "orca" };
+    const id = "herdr:machine:session:reviewer";
+    const hosted = { agent_host: "herdr", takeover: true, ownerEpoch: 0, agents: [
+      { id, agent_host: "herdr", state: "idle", ready: true },
+      { id: "herdr:machine:session:blocked", agent_host: "herdr", state: "blocked", ready: false },
+    ] };
+    try {
+      await old.receive(msg("agents", legacy));
+      const pending = await hub.queueAgentReply(A, "old", "Previous owner");
+      await next.receive(msg("agents", hosted));
+      expect(last(herdr, "agents-receipt")).toMatchObject({ ownerEpoch: 1, reply: null });
+      expect(await hub.queueAgentReply(A, id, "Disabled")).toMatchObject({ status: 409 });
+
+      const active = { ...hosted, ownerEpoch: 1, replies: true, sender: "herdr" };
+      await next.receive(msg("agents", active));
+      const current = await hub.queueAgentReply(A, id, "Current owner");
+      expect(current).toMatchObject({ status: 202 });
+      expect(await hub.queueAgentReply(A, "herdr:machine:session:blocked", "Blocked")).toEqual({
+        status: 409, error: "answer this agent in herdr",
+      });
+      await old.receive(msg("agents", legacy));
+      expect(last(orca, "agent-reply")).toBeNull();
+      expect(last(page, "agents")).toMatchObject({ agents: hosted.agents });
+      await next.receive(msg("agents", active));
+      expect(last(herdr, "agents-receipt")).toMatchObject({ ownerEpoch: 1, reply: { id: "id" in current ? current.id : null, agent: id } });
+
+      await next.receive(msg("agents", { agent_host: "herdr", ownerEpoch: 1, release: true, agents: [] }));
+      await old.receive(msg("agents", legacy));
+      await next.receive(msg("agents", active));
+      expect(last(page, "agents")).toMatchObject({ agents: legacy.agents });
+      expect(last(orca, "agent-reply")).toBeNull();
+      clock.at += 120_000;
+      await old.receive(msg("agents", legacy));
+      expect(page.of("agent-reply-result")).toContainEqual(expect.objectContaining({
+        payload: expect.objectContaining({ ...("id" in pending && { id: pending.id }), agent: "old", status: "unconfirmed" }),
+      }));
+    } finally {
+      hub.stop();
+    }
+  });
+
   it("refuses a message before hello, and anything that is not wg-link/1", async () => {
     const hub = new LinkHub();
     const p = peer(), c = await hub.joinCoordinator(p, A);

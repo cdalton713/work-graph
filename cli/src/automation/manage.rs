@@ -235,12 +235,12 @@ pub fn autostart(args: &Autostart, config: &Config, program: &Path) -> Result<St
         "autostart on: automation {id}, every 5 minutes, agent {agent}"
     ))
 }
-fn autostart_prompt(plan_dir: &str, human: &str) -> String {
+pub(crate) fn autostart_prompt(plan_dir: &str, human: &str) -> String {
     format!(
         r#"You are the work-graph coordinator of the effort in {plan_dir}. `wg autostart` started you: `wg next` has work and no coordinator was running. Load the work-graph skill. Run `wg next {plan_dir}` first. For the verb of each `do` and `wait` line, read `wg explain <verb>` before you act on it; do not read references/coordinator.md as a whole. Act on each line, until the effort is complete or a line needs {human}. Then wait as references/coordinator.md "Wait" says (`wg explain human` prints it): one `wg next {plan_dir} --wait` in the background, then end the turn. Do not ask for the autonomy level or the review effort: this run uses the project's current levels (`wg autonomy {plan_dir}`, `wg review-effort {plan_dir}`), as setup.md "Autostart" says."#
     )
 }
-fn health_prompt(plan_dir: &str, worktree: &str) -> String {
+pub(crate) fn health_prompt(plan_dir: &str, worktree: &str) -> String {
     format!(
         r#"You are the work-graph status check of the effort in {plan_dir}. `wg health` started you. You are read only: edit no file in {plan_dir} or in a repository, move no issue, add no comment or label, send no message to an agent, and run only the wg commands that references/health.md names, each with WG_LINK=off. Load the work-graph skill and read references/health.md (`wg explain health-check` prints it). Do its checks. Write the findings as JSON to a new file in {worktree}/.wg/health/, run `wg health {plan_dir} --report <file>` once, print its last line, and end."#
     )

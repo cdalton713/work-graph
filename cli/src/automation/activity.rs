@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn shortened(s: &str, limit: usize) -> String {
+pub(crate) fn shortened(s: &str, limit: usize) -> String {
     let line = s
         .lines()
         .map(str::trim)

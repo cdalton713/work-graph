@@ -3,14 +3,14 @@
 // app.ts feeds it the changes it sees.
 import { createHash, randomUUID } from "node:crypto";
 import {
-  agentsFresh, type AgentReply, type AgentReplyOutcome, type AgentReplyResult, type AgentRow, type CoordinatorPresence, type Envelope, type FromCoordinator, type Hello, LINK_VERSION,
+  agentAcceptsReply, agentHostName, agentsFresh, HERDR_AGENT_ID, HOSTED_AGENTS, type AgentReply, type AgentReplyOutcome, type AgentReplyResult, type AgentRow, type AgentsReceipt, type CoordinatorPresence, type Envelope, type FromCoordinator, type Hello, LINK_VERSION,
   type Presence, type ProjectRef, type ToCoordinator, type ToPage, projectKey, RECYCLE_CODE, RECONNECT_GRACE_MS, RESTART_CODE,
 } from "../src/lib/link.ts";
 import type { Site } from "../src/lib/site.ts";
 import type { RoomCounts } from "../src/lib/types.ts";
 import { memoryLinkBus, type LinkBus, type LinkEvent } from "./linkbus.ts";
 import {
-  addRoomAccount, appendMessage, expireAgentReplies, replyDeadline, checkLinkTenant, expireReconnectGrace, memoryLinkState, roomAccount, roomAccounts,
+  acceptAgentSnapshot, addRoomAccount, appendMessage, expireAgentReplies, replyDeadline, checkLinkTenant, expireReconnectGrace, memoryLinkState, roomAccount, roomAccounts,
   roomKey, type LinkRoom, type LinkRoomState, type RoomRef,
 } from "./linkstate.ts";
 import { RedisCommandFailed, RedisUnavailable } from "./redis.ts";
@@ -795,14 +795,14 @@ export class LinkHub {
       if (!agentsFresh(room.agents ?? undefined, now) || !room.agents?.replies || !room.agentSender) return null;
       const row = room.agents.agents.find((row) => row.id === agent);
       if (!row) return { status: 404, error: "Agent not found" } as const;
-      if (row.state !== "done") return { status: 409, error: "answer this agent in Orca" } as const;
+      if (!agentAcceptsReply(row)) return { status: 409, error: `answer this agent in ${agentHostName(row)}` } as const;
       const queue = room.agentReplies ??= [];
       if (queue.length >= 100) {
         const completed = queue.findIndex((reply) => reply.result);
         if (completed < 0) return { status: 409, error: "The agent reply queue is full" } as const;
         queue.splice(completed, 1);
       }
-      queue.push({ id, agent, body, sender: room.agentSender, expiresAt: replyDeadline(now) });
+      queue.push({ id, agent, body, sender: room.agentSender, expiresAt: replyDeadline(now), ownerEpoch: room.ownerEpoch });
       return { status: 202, id } as const;
     }) ?? { status: 409, error: "Agent replies are disabled or the agent watcher is offline" } as const;
   }
@@ -946,20 +946,28 @@ export class LinkHub {
         }], ref.tenant);
       }
       if (message.type === "agents") {
+        const hosted = payload.agent_host === "herdr";
         const rows: AgentRow[] = (Array.isArray(payload.agents) ? payload.agents.filter(isObject) : []).slice(0, AGENTS_MAX).map((a) => ({
           id: text(a.id, 200), role: a.role === "coordinator" ? "coordinator" as const : "worker" as const, key: text(a.key, 200) || null,
           issue: text(a.issue, 50) || null, agent: text(a.agent, 50), state: text(a.state, 50), title: text(a.title, 200),
           said: text(a.said, SAID_MAX), at: text(a.at, 50) || null,
-        })).filter((a) => a.id);
-        const sender = payload.replies === true ? text(payload.sender, 200) : "";
+          ...(hosted && { agent_host: HOSTED_AGENTS.agent_host,
+            ready: a.ready === true && HOSTED_AGENTS.ready_states.some((state) => a.state === state) }),
+        })).filter((a) => hosted
+          ? HERDR_AGENT_ID.test(a.id) && HOSTED_AGENTS.states.some((state) => state === a.state)
+          : a.id);
+        const sender = payload.replies === true && (!hosted || payload.release !== true) ? text(payload.sender, 200) : "";
         const now = Date.parse(at);
         const agents = { at, agents: rows, ...(sender && { replies: true as const }) };
         const updated = await edit((room) => {
           const state = stateOf(room)!;
+          if (!acceptAgentSnapshot(state, payload, now)) return { accepted: false as const, ownerEpoch: state.ownerEpoch ?? 0 };
           state.agents = agents;
           state.agentSender = sender;
+          const ownerEpoch = state.ownerEpoch ?? 0;
           const expired = expireAgentReplies(state, now);
-          const entry = sender ? state.agentReplies?.find((reply) => reply.sender === sender && reply.body !== undefined) : undefined;
+          const entry = sender ? state.agentReplies?.find((reply) =>
+            reply.sender === sender && (reply.ownerEpoch ?? 0) === ownerEpoch && reply.body !== undefined) : undefined;
           let reply: AgentReply | null = null;
           if (entry?.body !== undefined) {
             reply = { id: entry.id, agent: entry.agent, body: entry.body };
@@ -967,11 +975,15 @@ export class LinkHub {
             entry.socket = socket.id;
             entry.expiresAt = replyDeadline(now);
           }
-          return { room, reply, expired };
+          return { accepted: true as const, room, reply, expired, ownerEpoch };
         });
         if (!updated) return;
-        const { room, reply, expired } = updated;
-        if (sender) this.sendTo(socket, this.envelope(ref, "agent-reply", reply));
+        if (hosted) this.sendTo(socket, this.envelope<typeof HOSTED_AGENTS.receipt, AgentsReceipt>(ref, HOSTED_AGENTS.receipt, {
+          ownerEpoch: updated.ownerEpoch, reply: updated.accepted ? updated.reply : null,
+        }));
+        else if (sender) this.sendTo(socket, this.envelope(ref, "agent-reply", updated.accepted ? updated.reply : null));
+        if (!updated.accepted) return;
+        const { room, expired } = updated;
         const events = expired.map((result) => this.pages(room, "agent-reply-result", result, false, member?.account));
         events.push(this.pages(room, "agents", agents, true, member?.account));
         if (events.length) await this.send(events, ref.tenant);
@@ -984,7 +996,9 @@ export class LinkHub {
             ? { status: payload.status, reason: payload.reason.slice(0, 500) } : null;
         if (!outcome) return fail("invalid agent reply result");
         const updated = await edit((room) => {
-          const entry = stateOf(room)?.agentReplies?.find((reply) => reply.id === payload.id && reply.socket === socket.id);
+          const state = stateOf(room);
+          const entry = state?.agentReplies?.find((reply) => reply.id === payload.id && reply.socket === socket.id
+            && (reply.ownerEpoch ?? 0) === (state?.ownerEpoch ?? 0));
           if (!entry) return null;
           const result: AgentReplyResult = { id: entry.id, agent: entry.agent, ...outcome };
           entry.result = result;

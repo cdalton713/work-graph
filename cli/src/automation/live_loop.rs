@@ -340,6 +340,18 @@ impl Run<'_> {
         let asks = if host.name() == "orca" {
             host.open_asks(&e).into_result().unwrap_or_default()
         } else {
+            match crate::host::sender_health() {
+                Ok(Some(age)) if age > 120 => extra.push((
+                    "warn".into(),
+                    format!(
+                        "sender: {} sender last ran {} ago",
+                        host.name(),
+                        precheck::duration(age)
+                    ),
+                )),
+                Err(error) => extra.push(("fail".into(), format!("sender: {error}"))),
+                _ => (),
+            }
             let mail = notices::hosted_mail(&e, host)?;
             self.mail_shown = mail.shown;
             mail_lines = mail.lines;

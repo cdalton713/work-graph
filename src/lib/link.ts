@@ -43,6 +43,7 @@ export type CommandName = (typeof LINK_COMMANDS)[number];
 /** `autonomy` has `level`: the server set the project label to it before it sent the command. */
 export interface Command { name: CommandName; key: string | null; issue: string | null; level?: string; agents?: AgentSettings }
 export interface AgentReply { id: string; agent: string; body: string }
+export interface AgentsReceipt { ownerEpoch: number; reply: AgentReply | null }
 export const AGENT_REPLY_STATUSES = ["delivered", "refused", "unconfirmed"] as const;
 export const AGENT_REPLY_NOT_TAKEN = "No agent watcher took the reply within two minutes";
 export const AGENT_REPLY_NOT_CONFIRMED = "Orca mail delivery was not confirmed";
@@ -68,11 +69,12 @@ export interface Wrote { issues: string[] }
 export interface AgentRow {
   id: string; role: "coordinator" | "worker"; key: string | null; issue: string | null;
   agent: string; state: string; title: string; said: string; at: string | null;
+  agent_host?: "herdr"; ready?: boolean;
 }
 export interface FromCoordinator {
   hello: Hello; state: CoordinatorState; asks: { asks: Ask[] }; progress: { nodes: Progress[] }; ack: { ids: string[] }; wrote: Wrote;
   /** Like `wrote`, it may come without `hello`: `wg agents` is no coordinator. */
-  agents: { agents: AgentRow[]; replies?: boolean; sender?: string };
+  agents: { agents: AgentRow[]; replies?: boolean; sender?: string; agent_host?: "herdr"; ownerEpoch?: number; takeover?: true; release?: true };
   "agent-reply-result": Pick<AgentReply, "id"> & AgentReplyOutcome;
 }
 
@@ -105,6 +107,23 @@ export function liveJob(progress: Progress | undefined): string | null {
 /** `wg agents` sends the rows at least each minute. Rows that are older than this: it does not run. */
 export const AGENTS_STALE_MS = 3 * 60_000;
 export const agentsFresh = (agents: Agents | undefined, now: number): agents is Agents => !!agents && now - Date.parse(agents.at) < AGENTS_STALE_MS;
+
+// Legacy states pass through, and only done allows a reply. Hosted rows use the adapter's state
+// table. Only idle and done can carry ready=true. Missing or invalid readiness is false.
+export const HOSTED_AGENTS = {
+  agent_host: "herdr", receipt: "agents-receipt",
+  states: ["working", "blocked", "idle", "done", "unknown"],
+  ready_states: ["idle", "done"], ready_default: false,
+  legacy_host: "orca", legacy_reply_state: "done",
+  frame_fields: ["agent_host", "ownerEpoch", "takeover", "release"],
+  receipt_fields: ["ownerEpoch", "reply"],
+} as const;
+export const HERDR_AGENT_ID = /^herdr:[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[a-z][a-z0-9_-]{0,31}$/;
+export function agentAcceptsReply(row: Pick<AgentRow, "state" | "agent_host" | "ready">): boolean {
+  if (row.agent_host !== HOSTED_AGENTS.agent_host) return row.state === HOSTED_AGENTS.legacy_reply_state;
+  return HOSTED_AGENTS.ready_states.some((state) => row.state === state) && row.ready === true;
+}
+export const agentHostName = (row?: Pick<AgentRow, "agent_host">): string => row?.agent_host ?? "Orca";
 
 /** The Orca states in which an agent waits on the human. `WATCH_NEEDS` of wg.py has the same rule. */
 const AGENT_NEEDS: Record<string, string> = { blocked: "waits at a prompt", waiting: "waits for your input" };

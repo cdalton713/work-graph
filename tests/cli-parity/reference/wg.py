@@ -3336,7 +3336,15 @@ def contract():
         "link": {"version": LINK_VERSION, "path": "/api/link", "to_coordinator": list(LINK_TO_COORDINATOR),
                  "from_coordinator": list(LINK_FROM_COORDINATOR), "commands": list(LINK_COMMANDS),
                  "agent_reply_statuses": list(AGENT_REPLY_STATUSES),
-                 "close_codes": LINK_CLOSE_CODES},
+                 "close_codes": LINK_CLOSE_CODES,
+                 "hosted_agents": {
+                     "agent_host": "herdr", "receipt": "agents-receipt",
+                     "states": ["working", "blocked", "idle", "done", "unknown"],
+                     "ready_states": ["idle", "done"], "ready_default": False,
+                     "legacy_host": "orca", "legacy_reply_state": "done",
+                     "frame_fields": ["agent_host", "ownerEpoch", "takeover", "release"],
+                     "receipt_fields": ["ownerEpoch", "reply"],
+                 }},
     }
 
 

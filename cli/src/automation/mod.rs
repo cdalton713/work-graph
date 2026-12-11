@@ -173,6 +173,24 @@ pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCo
         }
     };
     let result = (|| -> machine::Result<Option<u8>> {
+        let selection = match &parsed {
+            Operation::Wake { hosted, .. } => Some(hosted),
+            Operation::Health(command) => Some(&command.hosted),
+            Operation::Agents(args) => Some(&args.hosted),
+            _ => None,
+        };
+        if let Some(selection) = selection
+            && selection.host.as_deref() == Some("orca")
+            && crate::host::for_caller().name() == "herdr"
+        {
+            hosted_precheck(selection)?;
+            use std::os::unix::process::CommandExt;
+            return Err(std::process::Command::new(std::env::current_exe()?)
+                .args(&args[1..])
+                .env_remove("HERDR_ENV")
+                .exec()
+                .into());
+        }
         if !matches!(&parsed, Operation::Agents(_)) {
             crate::host::gate();
         }
@@ -188,7 +206,19 @@ pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCo
                     &mut std::io::stdout().lock(),
                 )?;
             }
-            Operation::Health(health) if !health.due && health.report.is_none() => {
+            Operation::Health(command) if hosted_precheck(&command.hosted)? => {
+                if !command.args.due {
+                    return Err("--host and --session on health require --due".into());
+                }
+                return Ok(Some(crate::host::hosted_precheck_command(
+                    command.hosted.session.as_deref(),
+                    "health",
+                    &command.args.dir,
+                )?));
+            }
+            Operation::Health(arguments::HealthCommand { args: health, .. })
+                if !health.due && health.report.is_none() =>
+            {
                 println!(
                     "{}",
                     schedule(
@@ -200,7 +230,7 @@ pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCo
                     )?
                 );
             }
-            Operation::Health(args) => {
+            Operation::Health(arguments::HealthCommand { args, .. }) => {
                 let install = crate::linear::Installation::load()?;
                 let mut effort = production::Effort::read(&install, &args.dir)?;
                 if let Some(path) = args.report {
@@ -220,6 +250,13 @@ pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCo
                     println!("{message}");
                     return Ok(Some(code));
                 }
+            }
+            Operation::Agents(args)
+                if hosted_precheck(&args.hosted)?
+                    || (args.hosted.host.is_none()
+                        && crate::host::for_caller().name() == "herdr") =>
+            {
+                return Ok(Some(crate::host::run_sender(&args)?));
             }
             Operation::Agents(args) => return Ok(Some(sender::run(&args)?)),
             Operation::Autostart(auto) => {
@@ -245,7 +282,20 @@ pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCo
             }
             Operation::Next(args) => return Ok(Some(live_loop::next_command(&args, false)?)),
             Operation::Watch(args) => return Ok(Some(live_loop::next_command(&args, true)?)),
-            Operation::Wake { dir } => return Ok(Some(live_loop::wake_command(&dir)?)),
+            Operation::Wake {
+                dir, clear: true, ..
+            } => {
+                precheck::clear_wake(&dir)?;
+                return Ok(Some(0));
+            }
+            Operation::Wake { dir, hosted, .. } if hosted_precheck(&hosted)? => {
+                return Ok(Some(crate::host::hosted_precheck_command(
+                    hosted.session.as_deref(),
+                    "wake",
+                    &dir,
+                )?));
+            }
+            Operation::Wake { dir, .. } => return Ok(Some(live_loop::wake_command(&dir)?)),
             Operation::Tick(args) => return Ok(Some(live_loop::tick_command(&args)?)),
         }
         Ok(Some(0))
@@ -257,6 +307,13 @@ pub fn local_command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCo
             Some(ExitCode::from(2))
         }
     }
+}
+
+fn hosted_precheck(args: &arguments::Hosted) -> machine::Result<bool> {
+    if args.host.as_deref() == Some("orca") && args.session.is_some() {
+        return Err("--session requires the herdr host".into());
+    }
+    Ok(args.session.is_some() || args.host.as_deref() == Some("herdr"))
 }
 
 fn schedule(

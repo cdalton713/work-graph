@@ -1,7 +1,10 @@
-usage: wg wake [-h] dir
+usage: wg wake [-h] [--host HOST] [--session SESSION] [--clear] dir
 
 positional arguments:
   dir
 
 options:
   -h, --help  show this help message and exit
+  --host HOST        use Orca or herdr for the precheck
+  --session SESSION  use this herdr session
+  --clear            clear the pending start reservation

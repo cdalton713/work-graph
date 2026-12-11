@@ -12,8 +12,14 @@ pub struct Arguments {
 pub enum Operation {
     Next(Next),
     Watch(Next),
-    Wake { dir: PathBuf },
-    Health(Health),
+    Wake {
+        dir: PathBuf,
+        #[arg(long)]
+        clear: bool,
+        #[command(flatten)]
+        hosted: Hosted,
+    },
+    Health(HealthCommand),
     Autostart(Autostart),
     Agents(Agents),
     Tick(Tick),
@@ -30,6 +36,22 @@ pub struct Next {
     #[arg(long)]
     pub all: bool,
 }
+#[derive(Args)]
+pub struct Hosted {
+    #[arg(long, value_parser = ["orca", "herdr"])]
+    pub host: Option<String>,
+    #[arg(long)]
+    pub session: Option<String>,
+}
+
+#[derive(Args)]
+pub struct HealthCommand {
+    #[command(flatten)]
+    pub args: Health,
+    #[command(flatten)]
+    pub hosted: Hosted,
+}
+
 #[derive(Args)]
 pub struct Health {
     pub dir: PathBuf,
@@ -69,6 +91,8 @@ pub struct Tick {
 }
 #[derive(Args)]
 pub struct Agents {
+    #[command(flatten)]
+    pub hosted: Hosted,
     #[arg(long)]
     pub root: Vec<PathBuf>,
     #[arg(long, group = "mode")]

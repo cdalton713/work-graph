@@ -48,9 +48,10 @@ pub(super) fn start(request: &Value) -> Result<Value> {
     .map_err(Error::unavailable)?;
     lock.lock().map_err(Error::unavailable)?;
 
+    let prepare_trust = || trust::arguments(kind, &path, ssh_alias).map_err(Error::Refused);
     let location = find_tab(&target, &workspace, &binding.name)?;
-    let (tab, pane) = match location {
-        Some(location) => location,
+    let ((tab, pane), trust_args) = match location {
+        Some(location) => (location, None),
         None => {
             if binding.tab.is_some()
                 || binding.pane.is_some()
@@ -60,10 +61,14 @@ pub(super) fn start(request: &Value) -> Result<Value> {
                     "the saved herdr tab or agent is in a different location".into(),
                 ));
             }
+            let trust_args = prepare_trust()?;
             if binding.machine.is_none() && request["setup"] == "run" {
                 setup::run(&path, &binding.name)?;
             }
-            create_tab(&target, &workspace, cwd, &binding.name)?
+            (
+                create_tab(&target, &workspace, cwd, &binding.name)?,
+                Some(trust_args),
+            )
         }
     };
     if binding
@@ -94,8 +99,8 @@ pub(super) fn start(request: &Value) -> Result<Value> {
         None | Some(Value::Null) => Vec::new(),
         Some(args) => serde_json::from_value(args.clone()).map_err(Error::unavailable)?,
     };
-    let launch = || {
-        let trust_args = trust::arguments(kind, &path, ssh_alias).map_err(Error::Refused)?;
+    let trust_args = trust_args.map_or_else(prepare_trust, Ok)?;
+    let launch = |trust_args: &[String]| {
         let mut command = vec![
             "agent",
             "start",
@@ -116,9 +121,11 @@ pub(super) fn start(request: &Value) -> Result<Value> {
         let reply = target.json(&command, Duration::from_secs(65), true)?;
         existing(&target, &binding, &reply["result"]["agent"])
     };
-    match launch() {
+    match launch(&trust_args) {
         Err(error) if error.code("agent_not_ready") => {
-            retry_trust(&target, &binding, kind, &pane, cwd, launch)
+            retry_trust(&target, &binding, kind, &pane, cwd, || {
+                launch(&prepare_trust()?)
+            })
         }
         Err(Error::Unconfirmed(reason, _)) => {
             if let Some(agent) = target.agent(&binding.name)? {

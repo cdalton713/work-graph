@@ -48,24 +48,32 @@ pub(super) fn record_caller() {
     static WRITTEN: OnceLock<()> = OnceLock::new();
     WRITTEN.get_or_init(|| {
         if let Err(error) = edit_marker(|hosts| {
-            ensure_host(hosts, HERDR)?["sessions"][herdr::session()] =
-                json!({"seen": Utc::now().to_rfc3339()});
+            let entry = &mut ensure_host(hosts, HERDR)?["sessions"][herdr::session()];
+            let now = Utc::now();
+            if DateTime::parse_from_rfc3339(machine::text(&entry["seen"])).map_or(true, |seen| {
+                now - seen.with_timezone(&Utc) > chrono::Duration::minutes(10)
+            }) {
+                *entry = json!({"seen": now.to_rfc3339()});
+            }
             Ok(())
         }) {
-            eprintln!("wg: could not record the herdr session: {error}");
+            warn_marker(format!("could not record the herdr session: {error}"));
         }
     });
 }
 
-pub(crate) fn record_keymap(dir: &Path, km: &Value) -> io::Result<()> {
+pub(crate) fn record_keymap(dir: &Path, km: &Value) {
     let Some(hosted) = km["run"].get("hosted").and_then(Value::as_object) else {
-        return Ok(());
+        return;
     };
     if hosted.is_empty() {
-        return Ok(());
+        return;
     }
-    let dir = dir.canonicalize()?;
-    edit_marker(|hosts| {
+    if hosted.contains_key(HERDR) {
+        HERDR_MARKED.store(true, Ordering::Relaxed);
+    }
+    let update = edit_marker(|hosts| {
+        let dir = json!(dir.canonicalize()?);
         for (name, store) in hosted {
             if !HOSTS
                 .iter()
@@ -75,12 +83,10 @@ pub(crate) fn record_keymap(dir: &Path, km: &Value) -> io::Result<()> {
             }
             let host = ensure_host(hosts, name)?;
             let plans = host["plans"].as_array_mut().expect("validated plans array");
-            let dir = json!(dir);
             if !plans.contains(&dir) {
-                plans.push(dir);
+                plans.push(dir.clone());
             }
             if name == HERDR {
-                HERDR_MARKED.store(true, Ordering::Relaxed);
                 let values = store["nodes"]
                     .as_object()
                     .into_iter()
@@ -102,8 +108,10 @@ pub(crate) fn record_keymap(dir: &Path, km: &Value) -> io::Result<()> {
             }
         }
         Ok(())
-    })
-    .map_err(|error| io::Error::other(error.to_string()))
+    });
+    if let Err(error) = update {
+        warn_marker(format!("could not record the hosted keymap: {error}"));
+    }
 }
 
 pub(crate) fn hosted_wake_enabled() -> bool {

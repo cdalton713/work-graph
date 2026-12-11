@@ -86,6 +86,11 @@ if COMMAND == ["pane", "list"]:
 
 if COMMAND == ["tab", "create"]:
     assert not state.get("tab"), "created a duplicate tab"
+    if SCENARIO == "remote":
+        assert (HOME / "ssh-call").exists(), "remote trust must run before tab creation"
+    elif not SCENARIO.startswith("codex"):
+        config = json.loads((HOME / ".claude.json").read_text())
+        assert config["projects"][CWD]["hasTrustDialogAccepted"] is True
     state["tab"] = True
     save()
     if SCENARIO == "lost":

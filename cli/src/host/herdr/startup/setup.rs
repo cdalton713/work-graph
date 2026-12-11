@@ -151,7 +151,15 @@ fn setup_script(config: &str) -> std::result::Result<Option<String>, &'static st
                     );
                     index += 1;
                 }
-                script = Some(body.join("\n"));
+                let body = body.join("\n");
+                let mut command = body.trim_end_matches('\n').to_owned();
+                if value == "|"
+                    && (index < lines.len() || config.ends_with('\n'))
+                    && !command.is_empty()
+                {
+                    command.push('\n');
+                }
+                script = Some(command);
             } else {
                 script = Some(inline_script(value)?);
                 if lines[index..]
@@ -183,16 +191,75 @@ fn inline_script(value: &str) -> std::result::Result<String, &'static str> {
         return Ok(unescaped);
     }
     if value.is_empty()
-        || value.starts_with([
-            '[', '{', '>', '|', '*', '&', '!', '?', ':', '#', '>', '@', '`',
-        ])
+        || value.starts_with(['[', '{', '>', '|', '*', '&', '!', '?', ':', '#', '@', '`'])
         || matches!(value, "null" | "~" | "true" | "false")
     {
         return Err("setup must be a shell command string");
     }
-    let scalar = value.split_once(" #").map_or(value, |(scalar, _)| scalar);
+    let scalar = value
+        .split_once(" #")
+        .map_or(value, |(scalar, _)| scalar.trim_end());
     if scalar.contains(": ") || scalar.ends_with(':') {
         return Err("quote setup commands containing a YAML mapping separator");
     }
     Ok(scalar.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::setup_script;
+
+    #[test]
+    fn setup_reader_accepts_supported_shell_scalars() {
+        for (source, expected) in [
+            ("scripts:\n  setup: pnpm install\n", Some("pnpm install")),
+            (
+                "scripts:\n  setup: \"echo a\\necho b\"\n",
+                Some("echo a\necho b"),
+            ),
+            (
+                "scripts:\n  setup: 'echo ''hello'''\n",
+                Some("echo 'hello'"),
+            ),
+            (
+                "scripts:\n  setup: |\n    echo a\n    echo b\n\n",
+                Some("echo a\necho b\n"),
+            ),
+            (
+                "scripts:\n  setup: |-\n    echo a\n    echo b\n\n",
+                Some("echo a\necho b"),
+            ),
+            (
+                "scripts:\n  setup: echo fixture#tag   # setup note\n",
+                Some("echo fixture#tag"),
+            ),
+            (
+                "scripts:\n  clean: echo clean\n  setup: echo setup\n  check: echo check\n",
+                Some("echo setup"),
+            ),
+            ("scripts:\n  clean: echo clean\n", None),
+        ] {
+            assert_eq!(
+                setup_script(source).unwrap().as_deref(),
+                expected,
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_reader_refuses_unsupported_yaml() {
+        for source in [
+            "scripts:\n  setup: echo a\n  setup: echo b\n",
+            "scripts: {setup: echo a}\n",
+            "{scripts: {setup: echo a}}\n",
+            "scripts:\n  setup: [echo, a]\n",
+            "scripts:\n  <<: *shared\n  setup: echo a\n",
+            "scripts:\n  setup: >\n    echo a\n    echo b\n",
+            "scripts:\n\tsetup: echo a\n",
+            "scripts:\n  \tsetup: echo a\n",
+        ] {
+            assert!(setup_script(source).is_err(), "{source:?}");
+        }
+    }
 }

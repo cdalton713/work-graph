@@ -1,10 +1,11 @@
+use chrono::{Duration, Utc};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{
     env, fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
 };
 use wg::{
     automation::precheck::{Decision, wake},
@@ -64,7 +65,7 @@ impl Fixture {
         );
         write_executable(
             &dir.join("ssh"),
-            b"#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/ssh-call\"\n",
+            b"#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$HOME/ssh-call\"\n",
         );
         Self { home }
     }
@@ -139,7 +140,14 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
                 ),
             )
             .unwrap(),
-            "malformed-config" => fs::write(&config, r#"{"projects":[]}"#).unwrap(),
+            "malformed-config" => {
+                fs::write(&config, r#"{"projects":[]}"#).unwrap();
+                fs::write(
+                    worktree.join("orca.yaml"),
+                    "scripts:\n  setup: touch setup-ran\n",
+                )
+                .unwrap();
+            }
             "setup-failure" => fs::write(
                 worktree.join("orca.yaml"),
                 "scripts:\n  setup: |\n    echo setup-fixture\n    exit 7\n",
@@ -159,6 +167,10 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
         assert_eq!(calls_to("agent", "start"), launches, "{scenario}");
         assert_eq!(calls_to("agent", "send-keys"), cancel, "{scenario}");
         assert!(calls_to("tab", "create") <= 1, "{scenario}");
+        if scenario == "malformed-config" {
+            assert_eq!(calls_to("tab", "create"), 0);
+            assert!(!worktree.join("setup-ran").exists());
+        }
         if matches!(
             scenario,
             "malformed-config" | "trusted" | "remote" | "codex" | "codex-dialog"
@@ -168,6 +180,7 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
         if scenario == "remote" {
             let ssh = fs::read_to_string(dir.join("ssh-call")).unwrap();
             assert!(ssh.contains("example-remote\nwg host trust --agent claude --path '/fixture/worktree with spaces'"));
+            assert_eq!(ssh.matches("wg host trust").count(), 1);
         }
     }
 }
@@ -260,6 +273,101 @@ fn marked_home(fixture: &Fixture) -> PathBuf {
     state
 }
 
+#[test]
+fn bad_host_markers_allow_loading_but_block_wake_and_warn_in_doctor() {
+    for (scenario, contents) in [
+        ("wake-marker-unreadable", None),
+        ("wake-marker-malformed", Some("{")),
+        (
+            "wake-marker-wrong-shape",
+            Some(r#"{"version":1,"hosts":{"herdr":{"plans":[],"sessions":[]}}}"#),
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let state = marked_home(&fixture);
+        let marker = state.join("hosts.json");
+        fs::remove_file(&marker).unwrap();
+        if let Some(contents) = contents {
+            fs::write(&marker, contents).unwrap();
+        } else {
+            fs::create_dir(&marker).unwrap();
+        }
+        let dir = plan(fixture.home.path(), "plan");
+        let keymap = json!({"project":{"id":"fixture"},"nodes":{"task":{}},"run":{"hosted":{"herdr":{
+            "nodes":{"task":{"state":"running","herdr_session":"wg-fixture"}}
+        }}}});
+        fs::write(dir.join(".wg/keymap.json"), keymap.to_string()).unwrap();
+        assert!(
+            fixture
+                .run(scenario, "wake_fixture", &dir)
+                .contains("skip: herdr cannot be read")
+        );
+        let config = fixture.home.path().join("config.json");
+        fs::write(
+            &config,
+            r#"{"tick_roots":[],"workspaces":[{"id":"fixture"}]}"#,
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_wg"))
+            .env_clear()
+            .env("HOME", fixture.home.path())
+            .env("PATH", fixture.home.path())
+            .env("WG_CONFIG", &config)
+            .env("WG_UI_URL", "http://127.0.0.1:1")
+            .args(["doctor"])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("hosts.json cannot be read"),
+            "{scenario}: {output:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("installation:"),
+            "{scenario}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn herdr_caller_refreshes_an_old_heartbeat_without_rewriting_a_recent_one() {
+    let fixture = Fixture::new();
+    let state = marked_home(&fixture);
+    let marker = state.join("hosts.json");
+    let config = fixture.home.path().join("config.json");
+    let dir = plan(fixture.home.path(), "plan");
+    fs::write(
+        &config,
+        r#"{"tick_roots":[],"workspaces":[{"id":"fixture"}]}"#,
+    )
+    .unwrap();
+    for (age, changes) in [(11, true), (2, false)] {
+        let seen = (Utc::now() - Duration::minutes(age)).to_rfc3339();
+        let data = json!({"version":1,"hosts":{"herdr":{"plans":[],"sessions":{"wg-fixture":{"seen":seen}}}}});
+        fs::write(&marker, data.to_string()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_wg"))
+            .env_clear()
+            .env("HOME", fixture.home.path())
+            .env("PATH", fixture.home.path())
+            .env("WG_CONFIG", &config)
+            .env("HERDR_ENV", "1")
+            .env("HERDR_SESSION", "wg-fixture")
+            .args(["health", dir.to_str().unwrap(), "--due"])
+            .output()
+            .unwrap();
+        let updated: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(updated != data, changes, "{age}: {output:?}");
+        if changes {
+            let stamp = updated["hosts"]["herdr"]["sessions"]["wg-fixture"]["seen"]
+                .as_str()
+                .unwrap();
+            assert!(
+                chrono::DateTime::parse_from_rfc3339(stamp).unwrap()
+                    > chrono::DateTime::parse_from_rfc3339(&seen).unwrap()
+            );
+        }
+    }
+}
+
 fn plan(parent: &Path, name: &str) -> PathBuf {
     let dir = parent.join(name);
     fs::create_dir_all(dir.join(".wg")).unwrap();
@@ -267,6 +375,65 @@ fn plan(parent: &Path, name: &str) -> PathBuf {
         fs::write(dir.join(".wg").join(name), "{}").unwrap();
     }
     dir.canonicalize().unwrap()
+}
+
+fn clear_wake(fixture: &Fixture, dir: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_wg"))
+        .env("HOME", fixture.home.path())
+        .arg("wake")
+        .arg(dir)
+        .arg("--clear")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn clear_wake_without_reservations_keeps_legacy_start_history_and_creates_no_files() {
+    let fixture = Fixture::new();
+    let dir = plan(fixture.home.path(), "plan");
+    let state = fixture.home.path().join(".local/state/work-graph");
+    fs::create_dir_all(&state).unwrap();
+    let starts = json!({dir.to_str().unwrap(): [Utc::now().timestamp() as f64]});
+    let wake = state.join("wake.json");
+    fs::write(&wake, starts.to_string()).unwrap();
+    let output = clear_wake(&fixture, &dir);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read_to_string(wake).unwrap(), starts.to_string());
+    assert_eq!(fs::read_dir(state).unwrap().count(), 1);
+}
+
+#[test]
+fn wake_warns_and_discards_an_invalid_reservation_timestamp() {
+    let fixture = Fixture::new();
+    let state = marked_home(&fixture);
+    let dir = plan(fixture.home.path(), "plan");
+    let other = plan(fixture.home.path(), "other");
+    let third = plan(fixture.home.path(), "third");
+    let path = state.join("wake-reservations.json");
+    fs::write(
+        &path,
+        json!({
+            other.to_str().unwrap(): {"at":"invalid", "host":"orca"},
+            third.to_str().unwrap(): {"at":"1970-01-01T02:45:00Z", "host":"herdr"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = fixture
+        .command("wake-readable", "wake_fixture", &dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("start: fixture would start"));
+    let warning = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        warning.contains("invalid start time") && warning.contains(other.to_str().unwrap()),
+        "{warning}"
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert!(saved.get(other.to_str().unwrap()).is_none());
+    assert!(saved[third.to_str().unwrap()].is_object());
+    assert!(saved[dir.to_str().unwrap()].is_object());
 }
 
 #[test]
@@ -289,13 +456,7 @@ fn wake_uses_herdr_liveness_and_preserves_reservations_during_outages() {
     assert!(run("wake-expire").contains("start: fixture would start"));
     let wake: Value = serde_json::from_slice(&fs::read(state.join("wake.json")).unwrap()).unwrap();
     assert_eq!(wake[dir.to_str().unwrap()], json!([9000., 12400.]));
-    let clear = Command::new(env!("CARGO_BIN_EXE_wg"))
-        .env("HOME", fixture.home.path())
-        .arg("wake")
-        .arg(&dir)
-        .arg("--clear")
-        .output()
-        .unwrap();
+    let clear = clear_wake(&fixture, &dir);
     assert!(clear.status.success(), "{clear:?}");
     assert_eq!(
         fs::read_to_string(state.join("wake-reservations.json"))
@@ -354,7 +515,17 @@ fn wake_fixture() {
         "wake-expire" => 12400.,
         _ => 10000.,
     };
-    let km = json!({"project": {"id": "fixture"}, "nodes": {"task": {}}});
+    let km = if scenario.starts_with("wake-marker-") {
+        let keymap = wg::state::load_keymap(&dir).unwrap();
+        assert_eq!(
+            keymap["run"]["hosted"]["herdr"]["nodes"]["task"]["state"],
+            "running"
+        );
+        assert_eq!(wg::host::installed().count(), HOSTS.len());
+        keymap
+    } else {
+        json!({"project": {"id": "fixture"}, "nodes": {"task": {}}})
+    };
     let (_, message) = wake(&dir, &km, now, || {
         Ok(Decision::Start("fixture would start".into()))
     })

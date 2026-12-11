@@ -136,35 +136,39 @@ fn plan_path(path: PathBuf) -> Option<PathBuf> {
     (files.join("plan.json").is_file() && files.join("keymap.json").is_file()).then_some(path)
 }
 
+fn saved_reservations(path: &Path) -> Result<Option<BTreeMap<PathBuf, Reservation>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn read_reservations(
     path: &Path,
     starts: &Value,
     now: DateTime<Utc>,
 ) -> Result<BTreeMap<PathBuf, Reservation>> {
-    let reservations = match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let starts: BTreeMap<PathBuf, Vec<f64>> = serde_json::from_value(starts.clone())?;
-            starts
-                .into_iter()
-                .filter_map(|(plan, starts)| {
-                    let at = timestamp(starts.into_iter().max_by(f64::total_cmp)?)?;
-                    (now - at < RESERVATION_WINDOW).then(|| {
-                        (
-                            plan,
-                            Reservation {
-                                host: "orca".into(),
-                                at: at.to_rfc3339(),
-                                last_unreadable: None,
-                            },
-                        )
-                    })
-                })
-                .collect()
-        }
-        Err(error) => return Err(error.into()),
-    };
-    Ok(reservations)
+    if let Some(reservations) = saved_reservations(path)? {
+        return Ok(reservations);
+    }
+    let starts: BTreeMap<PathBuf, Vec<f64>> = serde_json::from_value(starts.clone())?;
+    Ok(starts
+        .into_iter()
+        .filter_map(|(plan, starts)| {
+            let at = timestamp(starts.into_iter().max_by(f64::total_cmp)?)?;
+            (now - at < RESERVATION_WINDOW).then(|| {
+                (
+                    plan,
+                    Reservation {
+                        host: "orca".into(),
+                        at: at.to_rfc3339(),
+                        last_unreadable: None,
+                    },
+                )
+            })
+        })
+        .collect())
 }
 
 fn hosted_wake(
@@ -181,9 +185,18 @@ fn hosted_wake(
     let path = wake.with_file_name("wake-reservations.json");
     let mut reservations = read_reservations(&path, &state, now)?;
     let mut repaired = false;
+    let mut invalid = Vec::new();
     // A crash can leave a reservation without the second write to wake.json.
     for (dir, reservation) in &reservations {
-        let at = DateTime::parse_from_rfc3339(&reservation.at)?.with_timezone(&Utc);
+        let Ok(at) = DateTime::parse_from_rfc3339(&reservation.at) else {
+            eprintln!(
+                "wg: warning: ignoring wake reservation for {} with an invalid start time",
+                dir.display()
+            );
+            invalid.push(dir.clone());
+            continue;
+        };
+        let at = at.with_timezone(&Utc);
         if now - at >= chrono::Duration::hours(1) {
             continue;
         }
@@ -202,6 +215,9 @@ fn hosted_wake(
             starts.push(json!(at.timestamp_millis() as f64 / 1000.));
             repaired = true;
         }
+    }
+    for dir in invalid {
+        reservations.remove(&dir);
     }
     if repaired {
         save_state(&wake, &state)?;
@@ -269,15 +285,20 @@ fn hosted_wake(
 }
 
 pub(super) fn clear_wake(dir: &Path) -> Result<()> {
-    let here = dir.canonicalize()?;
     let wake = home()?.join(".local/state/work-graph/wake.json");
+    let path = wake.with_file_name("wake-reservations.json");
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let here = dir.canonicalize()?;
     let lock = state_lock(&wake)?;
     lock.lock()?;
-    let path = wake.with_file_name("wake-reservations.json");
-    let starts = read_state(&wake)?;
-    let mut reservations = read_reservations(&path, &starts, Utc::now())?;
-    reservations.remove(&here);
-    save_state(&path, &json!(reservations))
+    if let Some(mut reservations) = saved_reservations(&path)?
+        && reservations.remove(&here).is_some()
+    {
+        save_state(&path, &json!(reservations))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn duration(seconds: i64) -> String {

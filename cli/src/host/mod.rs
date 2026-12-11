@@ -373,11 +373,32 @@ fn read_marker(
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     match parsed {
-        Some(value) if value["version"] == 1 && value["hosts"].is_object() => {
-            Marker::Present(value)
-        }
+        Some(value) if valid_marker(&value) => Marker::Present(value),
         _ => Marker::Unreadable,
     }
+}
+
+fn valid_marker(value: &Value) -> bool {
+    value["version"] == 1
+        && value["hosts"].as_object().is_some_and(|hosts| {
+            hosts.values().all(|host| {
+                host["plans"]
+                    .as_array()
+                    .is_some_and(|plans| plans.iter().all(Value::is_string))
+                    && host["sessions"].as_object().is_some_and(|sessions| {
+                        sessions.values().all(|session| {
+                            session["seen"].as_str().is_some_and(|seen| {
+                                chrono::DateTime::parse_from_rfc3339(seen).is_ok()
+                            })
+                        })
+                    })
+            })
+        })
+}
+
+fn warn_marker(error: impl std::fmt::Display) {
+    static WARNED: OnceLock<()> = OnceLock::new();
+    WARNED.get_or_init(|| eprintln!("wg: warning: {error}"));
 }
 
 #[cfg(test)]
@@ -410,7 +431,13 @@ fn marker(home: Option<OsString>) -> Marker {
 
 fn command_marker() -> &'static Marker {
     static MARKER: OnceLock<Marker> = OnceLock::new();
-    MARKER.get_or_init(|| marker(env::var_os("HOME")))
+    MARKER.get_or_init(|| {
+        let snapshot = marker(env::var_os("HOME"));
+        if matches!(snapshot, Marker::Unreadable) {
+            warn_marker("hosts.json cannot be read");
+        }
+        snapshot
+    })
 }
 
 /// Nested services use the same marker snapshot as the command.

@@ -86,13 +86,17 @@ pub(super) fn start(request: &Value) -> Result<Value> {
     }
     binding.tab = Some(tab);
     binding.pane = Some(pane.clone());
-    if let Some(agent) = target.agent(&binding.name)? {
-        return existing(&target, &binding, &agent);
+    let resume = || match target.agent(&binding.name)? {
+        Some(agent) => existing(&target, &binding, &agent).map(Some),
+        None => recover_coordinator(&target, &binding, kind, &pane, cwd),
+    };
+    if let Some(result) = resume()? {
+        return Ok(result);
     }
     confirm_empty(&target, &pane)?;
     wait_shell(&target, &pane, cwd, Duration::from_secs(30))?;
-    if let Some(agent) = target.agent(&binding.name)? {
-        return existing(&target, &binding, &agent);
+    if let Some(result) = resume()? {
+        return Ok(result);
     }
     confirm_empty(&target, &pane)?;
     let args: Vec<String> = match request.get("args") {
@@ -121,8 +125,13 @@ pub(super) fn start(request: &Value) -> Result<Value> {
         if let Some(prompt) = request["prompt"].as_str() {
             command.push(prompt);
         }
-        let reply = target.json(&command, Duration::from_secs(65), true)?;
-        existing(&target, &binding, &reply["result"]["agent"])
+        match target.json(&command, Duration::from_secs(65), true) {
+            Ok(reply) => existing(&target, &binding, &reply["result"]["agent"]),
+            Err(error) if error.code("agent_name_not_found") || error.code("agent_pane_busy") => {
+                resume()?.ok_or(error)
+            }
+            Err(error) => Err(error),
+        }
     };
     match launch(&trust_args) {
         Err(error) if error.code("agent_not_ready") => {
@@ -131,8 +140,8 @@ pub(super) fn start(request: &Value) -> Result<Value> {
             })
         }
         Err(Error::Unconfirmed(reason, _)) => {
-            if let Some(agent) = target.agent(&binding.name)? {
-                return existing(&target, &binding, &agent);
+            if let Some(result) = resume()? {
+                return Ok(result);
             }
             confirm_empty(&target, &pane)?;
             Err(Error::Unconfirmed(reason, Some(binding.name)))
@@ -226,12 +235,15 @@ fn wait_shell(target: &Target, pane: &str, cwd: &str, wait: Duration) -> Result<
     }
 }
 
-fn confirm_empty(target: &Target, pane: &str) -> Result<()> {
-    if target
+fn pane_has_agent(target: &Target, pane: &str) -> Result<bool> {
+    Ok(target
         .agent_list()?
         .iter()
-        .any(|agent| agent["pane_id"] == pane)
-    {
+        .any(|agent| agent["pane_id"] == pane))
+}
+
+fn confirm_empty(target: &Target, pane: &str) -> Result<()> {
+    if pane_has_agent(target, pane)? {
         return Err(Error::Refused(format!(
             "agent step: pane {pane} already contains an agent"
         )));
@@ -267,6 +279,48 @@ fn existing(target: &Target, binding: &Binding, agent: &Value) -> Result<Value> 
     }
 }
 
+// Herdr 0.9.5 can clear a managed launch name while Claude is still in its
+// dedicated tab. Only recover an anonymous Claude at the bound location.
+fn unnamed_coordinator(
+    target: &Target,
+    binding: &Binding,
+    kind: &str,
+    pane: &str,
+    cwd: &str,
+) -> Result<Option<Value>> {
+    if kind != "claude" || !binding.name.starts_with("wgc-") {
+        return Ok(None);
+    }
+    Ok(target.agent_list()?.into_iter().find(|agent| {
+        agent["name"].is_null()
+            && agent["agent"] == "claude"
+            && agent["pane_id"] == pane
+            && agent["tab_id"].as_str() == binding.tab.as_deref()
+            && agent["workspace_id"].as_str() == binding.workspace.as_deref()
+            && agent["cwd"] == cwd
+    }))
+}
+
+fn recover_coordinator(
+    target: &Target,
+    binding: &Binding,
+    kind: &str,
+    pane: &str,
+    cwd: &str,
+) -> Result<Option<Value>> {
+    let Some(agent) = unnamed_coordinator(target, binding, kind, pane, cwd)? else {
+        return Ok(None);
+    };
+    if !matches!(state(&agent)?, "idle" | "done" | "working")
+        || agent["launch_pending"] == true
+        || shell(target, pane, cwd, READ_TIMEOUT)?
+    {
+        return Ok(None);
+    }
+    let reply = target.invoke(&["agent", "rename", pane, &binding.name])?;
+    existing(target, binding, &reply["result"]["agent"]).map(Some)
+}
+
 fn retry_trust(
     target: &Target,
     binding: &Binding,
@@ -275,17 +329,30 @@ fn retry_trust(
     cwd: &str,
     launch: impl FnOnce() -> Result<Value>,
 ) -> Result<Value> {
-    let Some(agent) = target.agent(&binding.name)? else {
-        return Err(Error::Refused(
-            "agent step: the blocked agent exited before its screen could be read".into(),
-        ));
+    let agent = match target.agent(&binding.name)? {
+        Some(agent) if binding.matches(&agent) => agent,
+        Some(_) => {
+            return Err(Error::Refused(
+                "the blocked herdr agent is in a different pane".into(),
+            ));
+        }
+        None => unnamed_coordinator(target, binding, kind, pane, cwd)?.ok_or_else(|| {
+            Error::Refused(
+                "agent step: the blocked agent exited before its screen could be read".into(),
+            )
+        })?,
     };
-    if !binding.matches(&agent) {
-        return Err(Error::Refused(
-            "the blocked herdr agent is in a different pane".into(),
-        ));
+    let selector = agent["name"].as_str().unwrap_or(pane);
+    if kind == "claude" && matches!(state(&agent)?, "idle" | "done" | "working") {
+        return if selector == pane {
+            recover_coordinator(target, binding, kind, pane, cwd)?.ok_or_else(|| {
+                Error::Refused("agent step: the coordinator changed during startup".into())
+            })
+        } else {
+            existing(target, binding, &agent)
+        };
     }
-    let screen = target.tail(&binding.name, "detection")?;
+    let screen = target.tail(selector, "detection")?;
     let trusted_dialog = match kind {
         "claude" => screen.contains("Is this a project you created or one you trust"),
         "codex" => {
@@ -300,7 +367,7 @@ fn retry_trust(
     if !trusted_dialog || agent["agent_status"] != "blocked" {
         return Err(refused());
     }
-    target.invoke(&["agent", "send-keys", &binding.name, "esc"])?;
+    target.invoke(&["agent", "send-keys", selector, "esc"])?;
     let until = Instant::now() + Duration::from_secs(10);
     // This Codex dialog returns to the command center. The capture shows that
     // Ctrl-C exits it after Escape. Check the exact live agent again before input.
@@ -312,12 +379,26 @@ fn retry_trust(
         }
         let at_shell = shell(target, pane, cwd, wait.min(READ_TIMEOUT))?;
         let agent = target.agent(&binding.name)?;
-        if at_shell && agent.is_none() {
-            confirm_empty(target, pane)?;
-            return match launch() {
-                Err(error) if error.code("agent_not_ready") => Err(blocked(target, binding)),
-                result => result,
-            };
+        if !at_shell
+            && kind == "claude"
+            && let Some(agent) = &agent
+            && binding.matches(agent)
+            && matches!(state(agent)?, "idle" | "done" | "working")
+        {
+            return existing(target, binding, agent);
+        }
+        if agent.is_none() {
+            if at_shell && !pane_has_agent(target, pane)? {
+                return match launch() {
+                    Err(error) if error.code("agent_not_ready") => Err(blocked(target, binding)),
+                    result => result,
+                };
+            }
+            if !at_shell
+                && let Some(result) = recover_coordinator(target, binding, kind, pane, cwd)?
+            {
+                return Ok(result);
+            }
         }
         if exit_center
             && !at_shell

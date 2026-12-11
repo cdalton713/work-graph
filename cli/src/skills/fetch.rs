@@ -1,4 +1,7 @@
-use super::{Provider, REQUIREMENTS, Result, Store, extract};
+use super::{
+    Provider, REQUIREMENTS, Result, Store, extract,
+    store::{make_read_only, remove_tree},
+};
 use crate::diagnostics::Lines;
 use crate::{release::verify_digest, state::Config, update::check};
 use reqwest::blocking::Client;
@@ -126,7 +129,7 @@ fn origins() -> Result<(String, String)> {
 }
 
 fn response(client: &Client, url: String) -> Result<reqwest::blocking::Response> {
-    Ok(client
+    client
         .get(url)
         .send()
         .and_then(reqwest::blocking::Response::error_for_status)
@@ -138,7 +141,7 @@ fn response(client: &Client, url: String) -> Result<reqwest::blocking::Response>
             } else {
                 error.into()
             }
-        })?)
+        })
 }
 
 fn body_error(error: io::Error) -> Box<dyn Error> {
@@ -291,29 +294,6 @@ fn validate(stage: &Path, requirements: &Requirement) -> Result<()> {
         return Err("no EGM skills found".into());
     }
     Ok(())
-}
-
-fn make_read_only(path: &Path) -> io::Result<()> {
-    if path.is_dir() {
-        for child in fs::read_dir(path)? {
-            make_read_only(&child?.path())?;
-        }
-        fs::set_permissions(path, Permissions::from_mode(0o555))
-    } else {
-        fs::set_permissions(path, Permissions::from_mode(0o444))
-    }
-}
-
-fn remove_tree(path: &Path) -> io::Result<()> {
-    if path.symlink_metadata()?.is_dir() {
-        fs::set_permissions(path, Permissions::from_mode(0o700))?;
-        for child in fs::read_dir(path)? {
-            remove_tree(&child?.path())?;
-        }
-        fs::remove_dir(path)
-    } else {
-        fs::remove_file(path)
-    }
 }
 
 fn pointer(root: &Path, name: &str) -> Result<Option<String>> {

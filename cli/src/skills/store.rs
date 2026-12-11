@@ -175,7 +175,9 @@ impl Store {
                 if !source.join("SKILL.bundled.md").is_file() {
                     return Err(format!("missing SKILL.bundled.md in {}", source.display()).into());
                 }
-                copy_tree(&source, &candidate.join(&skill.name))?;
+                let target = candidate.join(&skill.name);
+                copy_tree(&source, &target)?;
+                make_read_only(&target)?;
             }
             if replace {
                 fs::set_permissions(&destination, Permissions::from_mode(0o700))?;
@@ -262,14 +264,30 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
                 destination.join(name)
             };
             fs::copy(entry.path(), &file)?;
-            fs::set_permissions(file, Permissions::from_mode(0o444))?;
         }
     }
-    fs::set_permissions(destination, Permissions::from_mode(0o555))?;
     Ok(())
 }
 
-fn remove_tree(path: &Path) -> io::Result<()> {
+pub(super) fn make_read_only(path: &Path) -> io::Result<()> {
+    let metadata = path.symlink_metadata()?;
+    let mode = if metadata.is_dir() {
+        for child in fs::read_dir(path)? {
+            make_read_only(&child?.path())?;
+        }
+        0o555
+    } else if metadata.is_file() {
+        0o444
+    } else {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "skill tree entries must be regular files or folders",
+        ));
+    };
+    fs::set_permissions(path, Permissions::from_mode(mode))
+}
+
+pub(super) fn remove_tree(path: &Path) -> io::Result<()> {
     if path.symlink_metadata()?.is_dir() {
         fs::set_permissions(path, Permissions::from_mode(0o700))?;
         for entry in fs::read_dir(path)? {

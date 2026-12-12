@@ -1167,11 +1167,20 @@ pub(super) fn claim(
     if action == "taken_over" {
         let labels = held(&issue)?;
         if !labels.is_empty() {
-            claim_mail.effect = None;
-            ctx.labels(
+            let removed = ctx.labels(
                 id,
                 json!({"removedLabelIds":labels.iter().map(|l|&l["id"]).collect::<Vec<_>>()}),
-            )?;
+            );
+            // Release the mail only when the issue still shows the old claim.
+            let unchanged = removed.is_err()
+                && crate::workflow::snapshot(ctx.install, ctx.plan, &km)
+                    .ok()
+                    .and_then(|mut snap| snap.live.remove(id))
+                    .is_some_and(|issue| held(&issue).is_ok_and(|now| !now.is_empty()));
+            if !unchanged {
+                claim_mail.effect = None;
+            }
+            removed?;
             ctx.claim_event("claim", k, Some(field(labels[0], "name")?), None);
             issue = crate::workflow::snapshot(ctx.install, ctx.plan, &km)?
                 .live

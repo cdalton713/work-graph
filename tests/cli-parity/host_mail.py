@@ -256,8 +256,18 @@ def test_mail(tmp, binary, settings):
         run("mail", "done", "Review complete.", worker=True)
         live_job = row()["mail_job"]
         result, = [message for message in messages("worker_done") if message["body"]["job"] == live_job]
-        run("claim", fixture.core, "a", "dispatch", "--send", "--work-file", response,
-            "--mail", result["id"], code=1, contains="a job is live")
+        refused = ("claim", fixture.core, "a", "dispatch", "--send", "--work-file", response,
+                   "--mail", result["id"])
+        # A binding from an earlier attempt stays.
+        state = read(handled)
+        state[result["id"]] = {"effect": "claim", "state": "acting"}
+        write(handled, state)
+        run(*refused, code=1, contains="a job is live")
+        assert read(handled)[result["id"]] == {"effect": "claim", "state": "acting"}
+        state = read(handled)
+        del state[result["id"]]
+        write(handled, state)
+        run(*refused, code=1, contains="a job is live")
         assert result["id"] not in read(handled)
         run("done", fixture.core, "a", "--failed", "Review incomplete.", "--mail", result["id"])
         assert read(handled)[result["id"]] == {"effect": "done", "state": "done"}

@@ -382,12 +382,12 @@ the text in `WG_CONFIG_JSON`). Without a file, there is one Linear workspace wit
 | `auth` | Only in the config of a read-only viewer or a full page with owners: `{"domains": ["example.com"]}` names the Google Workspace domains whose accounts may sign in ("Host a read-only viewer"). `wg` does not read it. |
 | `auth.owners` | The emails of owners on a hosted page with sign-in. See "Give owners and viewers access on one hosted page". |
 
-For herdr, `wg doctor` shows the configured launch arguments. With empty
-`agent_args.codex`, a herdr Codex worker uses the Codex default approval
-policy and stops at the first network or out-of-sandbox prompt. To choose the
-permission mode, set the arguments in your config. For example, to run Codex
-with approvals and sandboxing disabled, use
-`"agent_args": {"codex": ["--dangerously-bypass-approvals-and-sandbox"]}`.
+For herdr, `wg doctor` shows the configured launch arguments. A herdr Codex
+worker needs an approval-free `agent_args.codex` setting to commit in a linked
+worktree. Without it, the worker stops at the first Git commit. For example,
+`"agent_args": {"codex": ["--dangerously-bypass-approvals-and-sandbox"]}`
+disables approvals and sandboxing. This is the same as Orca's setting that
+bypasses approvals.
 
 A workspace's key comes from `LINEAR_<ID>_API_KEY`, then the `key_env` names, then the private file
 `~/.config/work-graph/<id>-linear-api-key` (mode 600). Keys never go in the config.

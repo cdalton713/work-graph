@@ -14,6 +14,13 @@ pub(in crate::host) fn arguments(
     path: &Path,
     ssh_alias: Option<&str>,
 ) -> Result<Vec<String>, String> {
+    // Remote paths are resolved on the machine that owns the worktree.
+    let canonical = if ssh_alias.is_none() {
+        path.canonicalize().ok()
+    } else {
+        None
+    };
+    let path = canonical.as_deref().unwrap_or(path);
     match kind {
         "claude" => {
             if let Some(alias) = ssh_alias {
@@ -50,47 +57,6 @@ pub(in crate::host) fn arguments(
     }
 }
 
-pub(in crate::host) fn codex_git_access(
-    path: &Path,
-    ssh_alias: Option<&str>,
-) -> Result<Option<[String; 2]>, String> {
-    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    let mut command = if let Some(alias) = ssh_alias {
-        let cwd = path.to_str().ok_or("invalid remote Git path")?;
-        let remote = format!("LC_ALL=C git -C {} {}", machine::quote(cwd), args.join(" "));
-        let mut ssh = Command::new("ssh");
-        ssh.args(["--", alias, &remote]);
-        ssh
-    } else {
-        let mut git = Command::new("git");
-        git.current_dir(path)
-            .env("LC_ALL", "C")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .args(args);
-        git
-    };
-    let output = machine::capture(&mut command, Duration::from_secs(15))
-        .map_err(|error| format!("cannot find the Git common directory: {error}"))?;
-    if !output.status.success() {
-        let error = machine::process_error(&output);
-        if output.status.code() == Some(128)
-            && error.starts_with("fatal: not a git repository (or any ")
-        {
-            return Ok(None);
-        }
-        return Err(format!("cannot find the Git common directory: {error}"));
-    }
-    let stdout = String::from_utf8(output.stdout)
-        .map_err(|error| format!("invalid Git common directory: {error}"))?;
-    let common = stdout.trim_end_matches('\n');
-    if !Path::new(common).is_absolute() {
-        return Err("Git common directory must be an absolute path".into());
-    }
-    Ok(Some(["--add-dir".into(), common.into()]))
-}
-
 fn trust_claude(config: &Path, path: &Path) -> machine::Result<()> {
     let path = path.to_str().ok_or("invalid Claude trust path")?;
     let lock = machine::state_lock(config)?;
@@ -118,4 +84,65 @@ fn trust_claude(config: &Path, path: &Path) -> machine::Result<()> {
     }
     project.insert("hasTrustDialogAccepted".into(), Value::Bool(true));
     machine::save_state(config, &doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn arguments_use_canonical_paths_or_fall_back_to_missing_paths() {
+        const FIXTURE: &str = "WG_TRUST_FIXTURE_DIR";
+        let Some(root) = env::var_os(FIXTURE).map(PathBuf::from) else {
+            // Isolate the Claude config from the user's files and other tests.
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "host::fill::trust::tests::arguments_use_canonical_paths_or_fall_back_to_missing_paths",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("HOME", &root)
+                .env("CLAUDE_CONFIG_DIR", &root)
+                .env(FIXTURE, &root)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "{}\n{}",
+                stdout,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        let canonical = root.join("worktree");
+        let link = root.join("worktree link");
+        let missing = root.join("missing worktree");
+        fs::create_dir(&canonical).unwrap();
+        symlink(&canonical, &link).unwrap();
+
+        for (input, expected) in [(&link, &canonical), (&missing, &missing)] {
+            let key = format!(
+                r#"projects={{{}={{trust_level="trusted"}}}}"#,
+                json!(expected)
+            );
+            assert_eq!(arguments("codex", input, None).unwrap(), ["-c", &key]);
+            assert!(arguments("claude", input, None).unwrap().is_empty());
+        }
+
+        let config: Value =
+            serde_json::from_slice(&fs::read(root.join(".claude.json")).unwrap()).unwrap();
+        assert_eq!(
+            config["projects"],
+            json!({
+                canonical.to_str().unwrap(): {"hasTrustDialogAccepted": true},
+                missing.to_str().unwrap(): {"hasTrustDialogAccepted": true}
+            })
+        );
+    }
 }

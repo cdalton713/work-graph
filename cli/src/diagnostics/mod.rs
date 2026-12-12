@@ -340,7 +340,7 @@ pub(crate) fn collect_ordered(
             if kind == "codex" && args.is_empty() {
                 lines.push(line(
                     "warn",
-                    "herdr codex workers start with the Codex default approval policy; they stop at network and out-of-sandbox prompts. Set agent_args.codex (README Config).",
+                    "herdr Codex workers stop at the first git commit in a linked worktree; set agent_args.codex (README Config)",
                 ));
             } else {
                 lines.push(line(

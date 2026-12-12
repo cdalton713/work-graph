@@ -313,6 +313,11 @@ fn restart_if_dead(
     if !retry && host::herdr_worker_live(row)? {
         return Ok(false);
     }
+    if !retry && let Some(id) = Mailbox::at(ctx.dir).unsettled_done(row)? {
+        return Err(format!(
+            "the worker of {key} sent worker_done --mail {id} before it exited: run wg done for it first"
+        ));
+    }
     if command == "dispatch" && spec.is_none() {
         ctx.lease(&ctx.km()?, key)?;
     }

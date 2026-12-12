@@ -557,7 +557,21 @@ impl Actions {
                     row["job"].as_str().unwrap_or("?"),
                     row["dispatch"].as_str().unwrap_or("?")
                 );
-                if row["host"] == "herdr" && crate::host::herdr_worker_live(row) == Ok(false) {
+                let exited =
+                    row["host"] == "herdr" && crate::host::herdr_worker_live(row) == Ok(false);
+                // A restart before `wg done` would make the finished result stale.
+                let unsettled_done = exited
+                    .then(|| crate::host::mailbox::Mailbox::at(e.dir).unsettled_done(row))
+                    .and_then(|found| found.ok().flatten());
+                if let Some(id) = unsettled_done {
+                    (
+                        "wait",
+                        "worker",
+                        format!(
+                            "{detail}; the worker exited after worker_done --mail {id}: run its wg done first"
+                        ),
+                    )
+                } else if exited {
                     let dir = crate::jobs::launch::quote(&e.dir.to_string_lossy());
                     let key = crate::jobs::launch::quote(key);
                     (

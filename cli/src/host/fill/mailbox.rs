@@ -379,6 +379,23 @@ impl Mailbox {
         Ok(())
     }
 
+    /// The ID of a `worker_done` for the row's current job that `wg done` has
+    /// not settled yet. A restart before `wg done` would make it stale.
+    pub(crate) fn unsettled_done(&self, row: &Value) -> Result<Option<String>> {
+        let handled = self.handled()?;
+        Ok(self
+            .inbox()?
+            .into_iter()
+            .find(|message| {
+                message.kind == Kind::WorkerDone
+                    && matches!(message.completion(row), Completion::Current)
+                    && handled
+                        .get(&message.id)
+                        .is_none_or(|entry| entry.state == EffectState::Acting)
+            })
+            .map(|message| message.id))
+    }
+
     pub(crate) fn handled(&self) -> Result<BTreeMap<String, Handled>> {
         Ok(read(&self.0.join("handled.json"))?.unwrap_or_default())
     }
@@ -520,6 +537,54 @@ pub(super) fn write_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_current_worker_done_before_wg_done_is_unsettled() {
+        let effort = tempfile::tempdir().unwrap();
+        let mailbox = Mailbox::at(effort.path());
+        let id = "cccccccccccc";
+        let row = json!({"state":"running","mail_job":"bbbbbbbbbbbb"});
+        assert_eq!(mailbox.unsettled_done(&row).unwrap(), None);
+        for (message, job, kind) in [
+            ("dddddddddddd", "aaaaaaaaaaaa", Kind::WorkerDone),
+            ("eeeeeeeeeeee", "bbbbbbbbbbbb", Kind::Question),
+        ] {
+            mailbox
+                .receive(&Message::new(
+                    message.into(),
+                    kind,
+                    "wg-0123456789ab",
+                    false,
+                    json!({"job":job}),
+                ))
+                .unwrap();
+        }
+        assert_eq!(mailbox.unsettled_done(&row).unwrap(), None);
+        mailbox
+            .receive(&Message::new(
+                id.into(),
+                Kind::WorkerDone,
+                "wg-0123456789ab",
+                false,
+                json!({"job":"bbbbbbbbbbbb"}),
+            ))
+            .unwrap();
+        for (state, unsettled) in [
+            (None, true),
+            (Some(EffectState::Acting), true),
+            (Some(EffectState::Done), false),
+            (Some(EffectState::Stale), false),
+        ] {
+            if let Some(state) = state {
+                mailbox.mark(id, Effect::Done, state).unwrap();
+            }
+            assert_eq!(
+                mailbox.unsettled_done(&row).unwrap().is_some(),
+                unsettled,
+                "{state:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_completion_can_arrive_before_the_follow_up_is_recorded() {

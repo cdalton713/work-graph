@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Replay 0.9.5 responses, assigning test process paths and agent names."""
 
+import atexit
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import sys
 import time
 
 
+CALL_STARTED = time.monotonic()
 CAPTURES = json.loads(Path(__file__).with_name("captures.json").read_text())["captures"]
 HOME = Path(os.environ["HOME"])
 ARGS = sys.argv[1:]
@@ -21,6 +23,7 @@ COMMAND = ARGS[2:4]
 TAIL = ARGS[4:]
 CODEX_DIALOG = SCENARIO == "codex-dialog"
 COORDINATOR = SCENARIO.startswith("coordinator-")
+CLAUDE_DOUBLE_INTERRUPT = os.environ.get("CLAUDE_DOUBLE_INTERRUPT")
 if COORDINATOR:
     WORKER = "wgc-13579bdf02"
 else:
@@ -50,6 +53,11 @@ def save():
     STATE.write_text(json.dumps(state))
 
 
+def record_call_timing():
+    state["last_call"] = {"start": CALL_STARTED, "end": time.monotonic()}
+    save()
+
+
 def reject(code, message):
     print(json.dumps({"error": {"code": code, "message": message}}), file=sys.stderr)
     raise SystemExit(1)
@@ -63,6 +71,14 @@ def git(cwd, *args):
     return subprocess.check_output(["git", "-C", cwd, *args], text=True, stderr=subprocess.PIPE).strip()
 
 
+state = json.loads(STATE.read_text()) if STATE.exists() else {}
+pending_interrupt = state.get("pending_interrupt")
+if CLAUDE_DOUBLE_INTERRUPT:
+    atexit.register(record_call_timing)
+    if pending_interrupt is not None:
+        gap = CALL_STARTED - state["last_call"]["end"]
+        pending_interrupt["max_idle_gap"] = max(pending_interrupt["max_idle_gap"], gap)
+
 if ARGS == ["--version"]:
     print("herdr 0.9.5")
     raise SystemExit(0)
@@ -70,7 +86,6 @@ if ARGS == ["--version"]:
 with TRAIL.open("a") as file:
     file.write(json.dumps(ARGS) + "\n")
 
-state = json.loads(STATE.read_text()) if STATE.exists() else {}
 agent = state.get("agent")
 
 if COMMAND[0] == "worktree":
@@ -196,23 +211,22 @@ if COMMAND == ["agent", "read"]:
     respond(f"{AGENT_KIND}-dialog")
 
 if COMMAND == ["agent", "send-keys"]:
-    if os.environ.get("CLAUDE_DOUBLE_INTERRUPT") and TAIL[1:] == ["ctrl+c"]:
+    if CLAUDE_DOUBLE_INTERRUPT and TAIL[1:] == ["ctrl+c"]:
         assert agent["agent"] == "claude"
         assert TAIL[0] == (PANE if COORDINATOR else WORKER)
         now = time.monotonic()
-        last = state.get("last_interrupt")
-        if last is not None:
-            elapsed = now - last
+        if pending_interrupt is not None:
+            elapsed = now - pending_interrupt["pressed_at"]
             assert elapsed >= 0.3, "second interrupt arrived before the settling delay"
-            # Stop rounds sleep for two seconds between attempts. The fixture
-            # allows 1.6 seconds for Python startup after the 0.3-second delay.
+            # The two-second wait between stop rounds falls in one idle gap.
+            # After the 0.3-second settling delay, the gap allows about 1.6
+            # seconds for one Python startup, regardless of intervening calls.
             # The live herdr check covers the real one-second window.
-            assert elapsed < 1.9, "second interrupt came only in a later stop round"
+            assert pending_interrupt["max_idle_gap"] < 1.9, "second interrupt came only in a later stop round"
             del state["agent"]
-            del state["last_interrupt"]
+            del state["pending_interrupt"]
         else:
-            state["last_interrupt"] = now
-        save()
+            state["pending_interrupt"] = {"pressed_at": now, "max_idle_gap": 0.0}
         respond("claude-escape")
     if SCENARIO == "health-repeat":
         assert TAIL == [WORKER, "ctrl+c"]

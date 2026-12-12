@@ -379,6 +379,17 @@ impl Mailbox {
         Ok(())
     }
 
+    /// The ID of a `worker_done` from the row's worker for its current job that
+    /// `wg done` has not settled yet. A restart first would make it stale.
+    fn unsettled_done(&self, row: &Value) -> Result<Option<String>> {
+        let handled = self.handled()?;
+        Ok(current_done(self.inbox()?, row, |id| {
+            handled.get(id).is_none_or(|entry| {
+                entry.effect == Effect::Done && entry.state == EffectState::Acting
+            })
+        }))
+    }
+
     pub(crate) fn handled(&self) -> Result<BTreeMap<String, Handled>> {
         Ok(read(&self.0.join("handled.json"))?.unwrap_or_default())
     }
@@ -517,9 +528,96 @@ pub(super) fn write_job(
     ))
 }
 
+/// The ID of a `worker_done` for the row's current job that the worker has
+/// queued or the coordinator has not settled with `wg done`.
+pub(crate) fn unsettled_completion(effort: &Path, row: &Value) -> Result<Option<String>> {
+    // Delivery copies the message to the coordinator inbox before it moves it
+    // out of the worker outbox, so this order cannot miss a moving message.
+    let queued = match row["path"].as_str() {
+        Some(path) => current_done(Mailbox::at(Path::new(path)).messages("out")?, row, |_| true),
+        None => None,
+    };
+    match queued {
+        Some(id) => Ok(Some(id)),
+        None => Mailbox::at(effort).unsettled_done(row),
+    }
+}
+
+fn current_done(
+    messages: Vec<Message>,
+    row: &Value,
+    unsettled: impl Fn(&str) -> bool,
+) -> Option<String> {
+    messages
+        .into_iter()
+        .find(|message| {
+            message.kind == Kind::WorkerDone
+                && message.from == row["dispatch"]
+                && matches!(message.completion(row), Completion::Current)
+                && unsettled(&message.id)
+        })
+        .map(|message| message.id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_current_worker_done_before_wg_done_is_unsettled() {
+        let effort = tempfile::tempdir().unwrap();
+        let mailbox = Mailbox::at(effort.path());
+        let dispatch = "wg-0123456789ab";
+        let done = |id: &str, from: &str, kind, job: &str| {
+            Message::new(id.into(), kind, from, false, json!({"job":job}))
+        };
+        let row = json!({"state":"running","dispatch":dispatch,"mail_job":"bbbbbbbbbbbb"});
+        assert_eq!(mailbox.unsettled_done(&row).unwrap(), None);
+        for message in [
+            done("dddddddddddd", dispatch, Kind::WorkerDone, "aaaaaaaaaaaa"),
+            done("eeeeeeeeeeee", dispatch, Kind::Question, "bbbbbbbbbbbb"),
+            done(
+                "ffffffffffff",
+                "wg-ba9876543210",
+                Kind::WorkerDone,
+                "bbbbbbbbbbbb",
+            ),
+        ] {
+            mailbox.receive(&message).unwrap();
+        }
+        assert_eq!(mailbox.unsettled_done(&row).unwrap(), None);
+        let id = "cccccccccccc";
+        let current = done(id, dispatch, Kind::WorkerDone, "bbbbbbbbbbbb");
+        mailbox.receive(&current).unwrap();
+        for (handled, unsettled) in [
+            (None, true),
+            (Some((Effect::Done, EffectState::Acting)), true),
+            (Some((Effect::Claim, EffectState::Acting)), false),
+            (Some((Effect::Done, EffectState::Done)), false),
+            (Some((Effect::Done, EffectState::Stale)), false),
+        ] {
+            if let Some((effect, state)) = handled {
+                mailbox.mark(id, effect, state).unwrap();
+            }
+            assert_eq!(
+                mailbox.unsettled_done(&row).unwrap().is_some(),
+                unsettled,
+                "{handled:?}"
+            );
+        }
+
+        let worker = tempfile::tempdir().unwrap();
+        let mut row = row;
+        row["path"] = json!(worker.path());
+        assert_eq!(unsettled_completion(effort.path(), &row).unwrap(), None);
+        Mailbox::at(worker.path()).enqueue(&current).unwrap();
+        assert_eq!(
+            unsettled_completion(effort.path(), &row)
+                .unwrap()
+                .as_deref(),
+            Some(id)
+        );
+    }
 
     #[test]
     fn a_completion_can_arrive_before_the_follow_up_is_recorded() {

@@ -560,17 +560,20 @@ impl Actions {
                 let exited =
                     row["host"] == "herdr" && crate::host::herdr_worker_live(row) == Ok(false);
                 // A restart before `wg done` would make the finished result stale.
-                let unsettled_done = exited
-                    .then(|| crate::host::mailbox::Mailbox::at(e.dir).unsettled_done(row))
-                    .and_then(|found| found.ok().flatten());
-                if let Some(id) = unsettled_done {
-                    (
-                        "wait",
-                        "worker",
-                        format!(
-                            "{detail}; the worker exited after worker_done --mail {id}: run its wg done first"
-                        ),
-                    )
+                let unsettled_done = if exited {
+                    crate::host::mailbox::Mailbox::at(e.dir)
+                        .unsettled_done(row)
+                        .map_err(|error| format!("cannot read the coordinator mail: {error}"))
+                        .transpose()
+                } else {
+                    None
+                };
+                if let Some(found) = unsettled_done {
+                    let reason = found.map_or_else(
+                        |error| error,
+                        |id| format!("the worker exited after worker_done --mail {id}: run its wg done first"),
+                    );
+                    ("wait", "worker", format!("{detail}; {reason}"))
                 } else if exited {
                     let dir = crate::jobs::launch::quote(&e.dir.to_string_lossy());
                     let key = crate::jobs::launch::quote(key);

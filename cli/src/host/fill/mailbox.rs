@@ -379,21 +379,20 @@ impl Mailbox {
         Ok(())
     }
 
-    /// The ID of a `worker_done` for the row's current job that `wg done` has
-    /// not settled yet. A restart before `wg done` would make it stale.
+    /// The ID of a `worker_done` from the row's worker for its current job that
+    /// `wg done` has not settled yet. A restart first would make it stale.
     pub(crate) fn unsettled_done(&self, row: &Value) -> Result<Option<String>> {
         let handled = self.handled()?;
-        Ok(self
-            .inbox()?
-            .into_iter()
-            .find(|message| {
-                message.kind == Kind::WorkerDone
-                    && matches!(message.completion(row), Completion::Current)
-                    && handled
-                        .get(&message.id)
-                        .is_none_or(|entry| entry.state == EffectState::Acting)
+        Ok(current_done(self.inbox()?, row, |id| {
+            handled.get(id).is_none_or(|entry| {
+                entry.effect == Effect::Done && entry.state == EffectState::Acting
             })
-            .map(|message| message.id))
+        }))
+    }
+
+    /// The ID of such a `worker_done` that is still in this worker's outbox.
+    pub(crate) fn queued_done(&self, row: &Value) -> Result<Option<String>> {
+        Ok(current_done(self.messages("out")?, row, |_| true))
     }
 
     pub(crate) fn handled(&self) -> Result<BTreeMap<String, Handled>> {
@@ -534,6 +533,22 @@ pub(super) fn write_job(
     ))
 }
 
+fn current_done(
+    messages: Vec<Message>,
+    row: &Value,
+    unsettled: impl Fn(&str) -> bool,
+) -> Option<String> {
+    messages
+        .into_iter()
+        .find(|message| {
+            message.kind == Kind::WorkerDone
+                && message.from == row["dispatch"]
+                && matches!(message.completion(row), Completion::Current)
+                && unsettled(&message.id)
+        })
+        .map(|message| message.id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,48 +557,50 @@ mod tests {
     fn only_a_current_worker_done_before_wg_done_is_unsettled() {
         let effort = tempfile::tempdir().unwrap();
         let mailbox = Mailbox::at(effort.path());
-        let id = "cccccccccccc";
-        let row = json!({"state":"running","mail_job":"bbbbbbbbbbbb"});
+        let dispatch = "wg-0123456789ab";
+        let done = |id: &str, from: &str, kind, job: &str| {
+            Message::new(id.into(), kind, from, false, json!({"job":job}))
+        };
+        let row = json!({"state":"running","dispatch":dispatch,"mail_job":"bbbbbbbbbbbb"});
         assert_eq!(mailbox.unsettled_done(&row).unwrap(), None);
-        for (message, job, kind) in [
-            ("dddddddddddd", "aaaaaaaaaaaa", Kind::WorkerDone),
-            ("eeeeeeeeeeee", "bbbbbbbbbbbb", Kind::Question),
+        for message in [
+            done("dddddddddddd", dispatch, Kind::WorkerDone, "aaaaaaaaaaaa"),
+            done("eeeeeeeeeeee", dispatch, Kind::Question, "bbbbbbbbbbbb"),
+            done(
+                "ffffffffffff",
+                "wg-ba9876543210",
+                Kind::WorkerDone,
+                "bbbbbbbbbbbb",
+            ),
         ] {
-            mailbox
-                .receive(&Message::new(
-                    message.into(),
-                    kind,
-                    "wg-0123456789ab",
-                    false,
-                    json!({"job":job}),
-                ))
-                .unwrap();
+            mailbox.receive(&message).unwrap();
         }
         assert_eq!(mailbox.unsettled_done(&row).unwrap(), None);
-        mailbox
-            .receive(&Message::new(
-                id.into(),
-                Kind::WorkerDone,
-                "wg-0123456789ab",
-                false,
-                json!({"job":"bbbbbbbbbbbb"}),
-            ))
-            .unwrap();
-        for (state, unsettled) in [
+        let id = "cccccccccccc";
+        let current = done(id, dispatch, Kind::WorkerDone, "bbbbbbbbbbbb");
+        mailbox.receive(&current).unwrap();
+        for (handled, unsettled) in [
             (None, true),
-            (Some(EffectState::Acting), true),
-            (Some(EffectState::Done), false),
-            (Some(EffectState::Stale), false),
+            (Some((Effect::Done, EffectState::Acting)), true),
+            (Some((Effect::Claim, EffectState::Acting)), false),
+            (Some((Effect::Done, EffectState::Done)), false),
+            (Some((Effect::Done, EffectState::Stale)), false),
         ] {
-            if let Some(state) = state {
-                mailbox.mark(id, Effect::Done, state).unwrap();
+            if let Some((effect, state)) = handled {
+                mailbox.mark(id, effect, state).unwrap();
             }
             assert_eq!(
                 mailbox.unsettled_done(&row).unwrap().is_some(),
                 unsettled,
-                "{state:?}"
+                "{handled:?}"
             );
         }
+
+        let worker = tempfile::tempdir().unwrap();
+        let outbox = Mailbox::at(worker.path());
+        assert_eq!(outbox.queued_done(&row).unwrap(), None);
+        outbox.enqueue(&current).unwrap();
+        assert_eq!(outbox.queued_done(&row).unwrap().as_deref(), Some(id));
     }
 
     #[test]

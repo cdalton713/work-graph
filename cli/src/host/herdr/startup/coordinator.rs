@@ -149,7 +149,15 @@ impl<'a> Coordinator<'a> {
     }
 
     pub(super) fn observe_launch(&self, recovered: bool, pane_busy: bool) {
-        if let Err(error) = self.record_launch(recovered, pane_busy) {
+        let recorded = self.record_launch(recovered, pane_busy);
+        // A launch that wg cannot identify must not keep the identity of an
+        // earlier one: recovery and doctor then treat it as unknown.
+        let forgotten = if pane_busy || matches!(recorded, Ok(true)) {
+            Ok(())
+        } else {
+            self.forget_launch()
+        };
+        if let Err(error) = recorded.and(forgotten) {
             eprintln!(
                 "warn herdr coordinator {}: cannot record launch: {}",
                 self.binding.name,
@@ -158,11 +166,25 @@ impl<'a> Coordinator<'a> {
         }
     }
 
-    fn record_launch(&self, recovered: bool, pane_busy: bool) -> Result<()> {
+    fn forget_launch(&self) -> Result<()> {
+        let mut record = self.read_record()?;
+        if record
+            .as_object_mut()
+            .expect("launch state")
+            .remove("launch")
+            .is_some()
+        {
+            machine::save_state(self.record, &record).map_err(Error::unavailable)?;
+        }
+        Ok(())
+    }
+
+    /// Record the launched process; `false` when it cannot be identified.
+    fn record_launch(&self, recovered: bool, pane_busy: bool) -> Result<bool> {
         let Some(agent) = self.occupant()?.filter(|agent| {
             self.matches(agent) && (agent["name"].is_null() || agent["name"] == self.binding.name)
         }) else {
-            return Ok(());
+            return Ok(false);
         };
         // A busy reply rejects the request before creating a process. A
         // different occupant won the race with the empty-pane check.
@@ -180,8 +202,9 @@ impl<'a> Coordinator<'a> {
                 "recovered": recovered
             });
             machine::save_state(self.record, &record).map_err(Error::unavailable)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn occupant(&self) -> Result<Option<Value>> {
@@ -454,7 +477,7 @@ fn launch_runs(launch: &Value) -> Option<bool> {
         if !session["connection_error"].is_null() {
             return None;
         }
-        if session["running"] != true {
+        if !session["running"].as_bool()? {
             continue;
         }
         let target = Target::Session(field(session, "name").ok()?.into());
@@ -469,7 +492,7 @@ fn launch_runs(launch: &Value) -> Option<bool> {
                 return Some(true);
             };
             let info = process_info(&target, pane, READ_TIMEOUT).ok()?;
-            return Some(info["foreground_process_group_id"].as_u64() == Some(group));
+            return Some(info["foreground_process_group_id"].as_u64()? == group);
         }
     }
     Some(false)

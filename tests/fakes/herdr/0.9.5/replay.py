@@ -128,6 +128,10 @@ if COMMAND == ["session", "list"]:
         respond("sessions", unreachable)
     respond("sessions")
 
+if COMMAND == ["agent", "list"] and state.get("agent_list") == "unreadable":
+    print("unparseable reply")
+    raise SystemExit(0)
+
 if COMMAND == ["agent", "list"]:
     def agents(reply):
         example = CAPTURES["claude-retry"]["output"]["result"]["agent"]
@@ -196,6 +200,9 @@ if COMMAND == ["pane", "process-info"]:
         if COORDINATOR and agent and "group" in state and not state.get("stale_row"):
             info["foreground_process_group_id"] = state["group"]
             info["foreground_processes"][0]["pid"] = state["group"]
+        if state.get("no_group"):
+            # herdr omits the group when the OS probe cannot read it.
+            del info["foreground_process_group_id"]
     if CODEX_DIALOG:
         respond("codex-busy" if agent else "codex-shell", pane_cwd)
     respond("claude-exiting" if agent and not state.get("stale_row") else "claude-shell", pane_cwd)

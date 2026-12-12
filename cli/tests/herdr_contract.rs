@@ -998,6 +998,17 @@ fn herdr_start_fixture() {
             assert!(doctor_coordinator_failures().is_empty());
             edit(&|state| state["group"] = json!(group));
             assert_doctor_coordinator_failure(unknown);
+            // Unreadable liveness data keeps the problem.
+            edit(&|state| state["no_group"] = json!(true));
+            assert_doctor_coordinator_failure(unknown);
+            edit(&|state| {
+                state.as_object_mut().unwrap().remove("no_group");
+                state["agent_list"] = json!("unreadable");
+            });
+            assert_doctor_coordinator_failure(unknown);
+            edit(&|state| {
+                state.as_object_mut().unwrap().remove("agent_list");
+            });
             edit(&|state| {
                 state.as_object_mut().unwrap().remove("agent");
             });
@@ -1053,6 +1064,19 @@ fn herdr_start_fixture() {
             assert!(fs::read_to_string(log).unwrap().contains("setup-fixture"));
         }
         _ => {
+            if scenario == "coordinator-record-error" {
+                // The launch could not be observed, so no earlier launch identifies it.
+                let records = PathBuf::from(env::var_os("HOME").unwrap())
+                    .join(".local/state/work-graph/herdr-start");
+                for record in fs::read_dir(records).unwrap() {
+                    let path = record.unwrap().path();
+                    if path.extension().is_some_and(|ext| ext == "json") {
+                        let record: Value =
+                            serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                        assert!(record["launch"].is_null(), "{record}");
+                    }
+                }
+            }
             let binding = result.into_result().unwrap();
             assert_eq!(
                 binding["tab"],

@@ -3,6 +3,7 @@ use chrono::Utc;
 
 const NOT_READY: &str = "coordinator started without herdr readiness; wg cannot prompt it";
 const PROMPT_NOT_SENT: &str = "coordinator first prompt was not sent";
+const STOPPED: &str = "wg stopped the coordinator";
 const PROMPT_REFUSALS: [&str; 4] = [
     "agent_not_found",
     "agent_blocked",
@@ -147,8 +148,18 @@ impl<'a> Coordinator<'a> {
         }))
     }
 
-    pub(super) fn observe_launch(&self, recovered: bool, pane_busy: bool) {
-        if let Err(error) = self.record_launch(recovered, pane_busy) {
+    /// `refused`: herdr refused the request before it started a process.
+    pub(super) fn observe_launch(&self, recovered: bool, refused: bool) {
+        let recorded = self.record_launch(recovered, refused);
+        // A launched process that wg cannot identify must not keep the identity
+        // of an earlier one: recovery and doctor then treat it as unknown. A
+        // request that started no process keeps the earlier launch.
+        let forgotten = if refused || matches!(recorded, Ok(None | Some(true))) {
+            Ok(())
+        } else {
+            self.forget_launch()
+        };
+        if let Err(error) = recorded.and(forgotten) {
             eprintln!(
                 "warn herdr coordinator {}: cannot record launch: {}",
                 self.binding.name,
@@ -157,15 +168,30 @@ impl<'a> Coordinator<'a> {
         }
     }
 
-    fn record_launch(&self, recovered: bool, pane_busy: bool) -> Result<()> {
+    fn forget_launch(&self) -> Result<()> {
+        let mut record = self.read_record()?;
+        if record
+            .as_object_mut()
+            .expect("launch state")
+            .remove("launch")
+            .is_some()
+        {
+            machine::save_state(self.record, &record).map_err(Error::unavailable)?;
+        }
+        Ok(())
+    }
+
+    /// Record the launched process: `None` when the pane holds no process of
+    /// this launch, `Some(false)` when wg cannot identify it.
+    fn record_launch(&self, recovered: bool, refused: bool) -> Result<Option<bool>> {
         let Some(agent) = self.occupant()?.filter(|agent| {
             self.matches(agent) && (agent["name"].is_null() || agent["name"] == self.binding.name)
         }) else {
-            return Ok(());
+            return Ok(None);
         };
         // A busy reply rejects the request before creating a process. A
         // different occupant won the race with the empty-pane check.
-        if !pane_busy
+        if !refused
             && let (Ok(terminal), Some(group)) =
                 (field(&agent, "terminal_id"), self.foreground_group()?)
         {
@@ -179,8 +205,9 @@ impl<'a> Coordinator<'a> {
                 "recovered": recovered
             });
             machine::save_state(self.record, &record).map_err(Error::unavailable)?;
+            return Ok(Some(true));
         }
-        Ok(())
+        Ok(Some(false))
     }
 
     fn occupant(&self) -> Result<Option<Value>> {
@@ -374,7 +401,9 @@ impl<'a> Coordinator<'a> {
             }
         };
         let stopped = match stop(self.binding.clone()) {
-            Ok(()) => "wg stopped the coordinator".to_owned(),
+            // Doctor keeps reporting this problem until a later start launches
+            // the coordinator again.
+            Ok(()) => STOPPED.to_owned(),
             Err(error) => format!("wg could not stop the coordinator: {}", reason(&error)),
         };
         Err(Error::Unconfirmed(
@@ -409,6 +438,11 @@ fn reason(error: &Error) -> &str {
     }
 }
 
+/// Report each recorded startup problem while it still applies. A problem
+/// whose launched process (recorded pane, terminal and foreground process
+/// group) no longer runs in a running local session is stale: that
+/// coordinator is gone. A problem is reported when wg stopped the coordinator
+/// itself, when no launch is recorded, or when herdr cannot be read.
 pub(in crate::host::herdr) fn diagnostics() -> machine::Result<crate::diagnostics::Lines> {
     let files = match fs::read_dir(records_dir()?) {
         Ok(files) => files,
@@ -422,10 +456,47 @@ pub(in crate::host::herdr) fn diagnostics() -> machine::Result<crate::diagnostic
             continue;
         }
         let record = machine::read_state(&path)?;
-        if let Some(problem) = record["problem"].as_str() {
+        let Some(problem) = record["problem"].as_str() else {
+            continue;
+        };
+        // Records of wg 0.9.6 keep the launch after wg stops the coordinator.
+        if problem.contains(STOPPED) || launch_runs(&record["launch"]) != Some(false) {
             lines.push(("FAIL".into(), problem.into()));
         }
     }
     lines.sort();
     Ok(lines)
+}
+
+/// Whether the recorded launch still runs; `None` when that is unknown.
+fn launch_runs(launch: &Value) -> Option<bool> {
+    let (Some(terminal), Some(pane)) = (launch["terminal"].as_str(), launch["pane"].as_str())
+    else {
+        return None;
+    };
+    let reply = Target::caller().read(&["session", "list", "--json"]).ok()?;
+    for session in array(&reply, "sessions").ok()? {
+        // herdr lists a session that it cannot reach as not running.
+        if !session["connection_error"].is_null() {
+            return None;
+        }
+        if !session["running"].as_bool()? {
+            continue;
+        }
+        let target = Target::Session(field(session, "name").ok()?.into());
+        if target
+            .agent_list()
+            .ok()?
+            .iter()
+            .any(|agent| agent["terminal_id"] == terminal && agent["pane_id"] == pane)
+        {
+            // A later agent in the same shell shares the pane and terminal.
+            let Some(group) = launch["group"].as_u64() else {
+                return Some(true);
+            };
+            let info = process_info(&target, pane, READ_TIMEOUT).ok()?;
+            return Some(info["foreground_process_group_id"].as_u64()? == group);
+        }
+    }
+    Some(false)
 }

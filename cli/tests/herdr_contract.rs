@@ -344,10 +344,10 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
         ("coordinator-record-error", 2, 1, 1),
         ("coordinator-stale-row", 2, 1, 1),
         ("coordinator-prompt-lost", 3, 2, 2),
-        ("coordinator-prompt-unconfirmed", 2, 1, 1),
-        ("coordinator-prompt-failed", 2, 1, 1),
+        ("coordinator-prompt-unconfirmed", 4, 1, 1),
+        ("coordinator-prompt-failed", 4, 1, 1),
         ("coordinator-prompt-foreign", 2, 1, 0),
-        ("coordinator-prompt-unknown", 2, 1, 1),
+        ("coordinator-prompt-unknown", 4, 1, 1),
         ("coordinator-busy", 1, 0, 0),
         ("trust-overwritten", 1, 0, 0),
         ("other-dialog", 1, 0, 0),
@@ -983,6 +983,52 @@ fn herdr_start_fixture() {
             assert_doctor_coordinator_failure(unknown);
             assert!(host.start_agent(&request).into_result().is_ok());
             assert_doctor_coordinator_failure(unknown);
+
+            // The problem applies only while the launched process runs.
+            let state_file = PathBuf::from(env::var_os("HOME").unwrap()).join("fixture-state.json");
+            let edit = |change: &dyn Fn(&mut Value)| {
+                let mut state: Value =
+                    serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+                change(&mut state);
+                fs::write(&state_file, state.to_string()).unwrap();
+            };
+            let group = read_group(&state_file);
+            // A later process in the same shell has another foreground group.
+            edit(&|state| state["group"] = json!(group + 100));
+            assert!(doctor_coordinator_failures().is_empty());
+            edit(&|state| state["group"] = json!(group));
+            assert_doctor_coordinator_failure(unknown);
+            // Unreadable liveness data keeps the problem.
+            edit(&|state| state["no_group"] = json!(true));
+            assert_doctor_coordinator_failure(unknown);
+            edit(&|state| {
+                state.as_object_mut().unwrap().remove("no_group");
+                state["agent_list"] = json!("unreadable");
+            });
+            assert_doctor_coordinator_failure(unknown);
+            edit(&|state| {
+                state.as_object_mut().unwrap().remove("agent_list");
+            });
+            edit(&|state| {
+                state.as_object_mut().unwrap().remove("agent");
+            });
+            assert!(doctor_coordinator_failures().is_empty());
+            // A retry that herdr rejects before it starts a process keeps the
+            // identity of the earlier launch.
+            edit(&|state| state["reject_start"] = json!("invalid_agent_argument"));
+            let retry = host.start_agent(&request);
+            assert!(!matches!(retry, Outcome::Done(_)), "{retry:?}");
+            assert!(doctor_coordinator_failures().is_empty());
+            // It does so also when herdr cannot be read right after the refusal.
+            edit(&|state| state["unreadable_after_reject"] = json!(true));
+            let retry = host.start_agent(&request);
+            assert!(!matches!(retry, Outcome::Done(_)), "{retry:?}");
+            assert!(doctor_coordinator_failures().is_empty());
+            // When herdr cannot be read, the problem stays.
+            for list in ["connection-error", "unreadable"] {
+                edit(&|state| state["session_list"] = json!(list));
+                assert_doctor_coordinator_failure(unknown);
+            }
         }
         "coordinator-prompt-foreign" => {
             let foreign = "coordinator first prompt was not sent (the launched agent is no longer in its pane)";
@@ -1029,6 +1075,19 @@ fn herdr_start_fixture() {
             assert!(fs::read_to_string(log).unwrap().contains("setup-fixture"));
         }
         _ => {
+            if scenario == "coordinator-record-error" {
+                // The launch could not be observed, so no earlier launch identifies it.
+                let records = PathBuf::from(env::var_os("HOME").unwrap())
+                    .join(".local/state/work-graph/herdr-start");
+                for record in fs::read_dir(records).unwrap() {
+                    let path = record.unwrap().path();
+                    if path.extension().is_some_and(|ext| ext == "json") {
+                        let record: Value =
+                            serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                        assert!(record["launch"].is_null(), "{record}");
+                    }
+                }
+            }
             let binding = result.into_result().unwrap();
             assert_eq!(
                 binding["tab"],
@@ -1050,6 +1109,11 @@ fn herdr_start_fixture() {
             assert_eq!(host.start_agent(&request).into_result().unwrap(), binding);
         }
     }
+}
+
+fn read_group(state_file: &Path) -> u64 {
+    let state: Value = serde_json::from_slice(&fs::read(state_file).unwrap()).unwrap();
+    state["group"].as_u64().unwrap()
 }
 
 fn assert_doctor_coordinator_failure(reason: &str) {

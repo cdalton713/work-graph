@@ -118,10 +118,21 @@ if COMMAND[0] == "worktree":
             respond("worktree-create", created)
 
 if COMMAND == ["session", "list"]:
-    if SCENARIO.startswith("wake-unreadable"):
+    if SCENARIO.startswith("wake-unreadable") or state.get("session_list") == "unreadable":
         print("unparseable reply")
         raise SystemExit(0)
+    if state.get("session_list") == "connection-error":
+        def unreachable(reply):
+            for session in reply["sessions"]:
+                session.update(running=False, connection_error="Permission denied")
+        respond("sessions", unreachable)
     respond("sessions")
+
+if COMMAND == ["agent", "list"] and (state.get("agent_list") == "unreadable"
+                                    or state.pop("agent_list_fails_once", False)):
+    save()
+    print("unparseable reply")
+    raise SystemExit(0)
 
 if COMMAND == ["agent", "list"]:
     def agents(reply):
@@ -191,6 +202,9 @@ if COMMAND == ["pane", "process-info"]:
         if COORDINATOR and agent and "group" in state and not state.get("stale_row"):
             info["foreground_process_group_id"] = state["group"]
             info["foreground_processes"][0]["pid"] = state["group"]
+        if state.get("no_group"):
+            # herdr omits the group when the OS probe cannot read it.
+            del info["foreground_process_group_id"]
     if CODEX_DIALOG:
         respond("codex-busy" if agent else "codex-shell", pane_cwd)
     respond("claude-exiting" if agent and not state.get("stale_row") else "claude-shell", pane_cwd)
@@ -291,6 +305,13 @@ if COMMAND == ["agent", "prompt"]:
         raise SystemExit(0)
     print(json.dumps({"id": "cli:agent:prompt", "result": {"agent": agent, "type": "agent_prompted"}}))
     raise SystemExit(0)
+
+if COMMAND == ["agent", "start"] and state.get("reject_start"):
+    # herdr checks the arguments before it starts a process.
+    if state.pop("unreadable_after_reject", False):
+        state["agent_list_fails_once"] = True
+        save()
+    reject(state["reject_start"], "agent argument is invalid")
 
 if COMMAND == ["agent", "start"]:
     assert not agent, "started a second agent"

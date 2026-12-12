@@ -325,6 +325,8 @@ impl<'a> Coordinator<'a> {
         if record[PROMPT_PENDING] != true {
             return Ok(());
         }
+        let unconfirmed =
+            |reason: String| Error::Unconfirmed(reason, Some(self.binding.name.clone()));
         let agent = self
             .target
             .agent(&self.binding.name)?
@@ -333,26 +335,16 @@ impl<'a> Coordinator<'a> {
             .as_ref()
             .is_some_and(|agent| agent["interactive_ready"] != true)
         {
-            return Err(Error::Unconfirmed(
-                NOT_READY.into(),
-                Some(self.binding.name.clone()),
-            ));
+            return Err(unconfirmed(NOT_READY.into()));
         }
         if !agent.as_ref().is_some_and(ready) {
-            return Err(Error::Unconfirmed(
-                format!("{PROMPT_NOT_SENT} (the agent is not ready for input)"),
-                Some(self.binding.name.clone()),
-            ));
+            return Err(unconfirmed(format!(
+                "{PROMPT_NOT_SENT} (the agent is not ready for input)"
+            )));
         }
-        if let Err(error) = self
-            .target
+        self.target
             .invoke(&["agent", "prompt", &self.binding.name, prompt])
-        {
-            return Err(Error::Unconfirmed(
-                format!("{PROMPT_NOT_SENT} ({})", reason(&error)),
-                Some(self.binding.name.clone()),
-            ));
-        }
+            .map_err(|error| unconfirmed(format!("{PROMPT_NOT_SENT} ({})", reason(&error))))?;
         record
             .as_object_mut()
             .expect("launch state")

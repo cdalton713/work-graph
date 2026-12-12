@@ -201,7 +201,9 @@ if COMMAND == ["agent", "send-keys"]:
         assert TAIL[0] == (PANE if COORDINATOR else WORKER)
         now = time.monotonic()
         last = state.get("last_interrupt")
-        if last is not None and now - last <= 1:
+        # The live herdr check covers the one-second window. Python startup can
+        # push the interval between fixture calls past that window on slow runners.
+        if last is not None:
             assert now - last >= 0.3, "second interrupt arrived before the settling delay"
             del state["agent"]
             del state["last_interrupt"]

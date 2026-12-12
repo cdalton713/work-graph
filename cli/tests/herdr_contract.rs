@@ -13,6 +13,23 @@ use wg::{
 };
 
 #[test]
+fn herdr_recovers_worker_jobs_after_a_session_restart() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/cli-parity/herdr_workers.py");
+    let output = Command::new("python3")
+        .args(["-IB"])
+        .arg(script)
+        .arg(env!("CARGO_BIN_EXE_wg"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn herdr_can_store_an_agent_binding_before_the_tab_exists() {
     let host = for_row(&json!({"host": "herdr"})).expect("registered herdr host");
     let worker = Regex::new(r"^wg-[a-f0-9]{12}$").unwrap();

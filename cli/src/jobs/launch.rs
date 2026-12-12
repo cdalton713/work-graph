@@ -439,6 +439,9 @@ pub(super) fn dispatch(
     let entry = &km["nodes"][k];
     let issue = snap.live.get(id).ok_or("issue not found")?;
     let row = &km["run"]["nodes"][k];
+    if run && crate::host::resume_herdr_worker(ctx, k, "dispatch", row)? {
+        return Ok(0);
+    }
     let mine =
         row["job"] == "dispatch" && matches!(row["state"].as_str(), Some("creating" | "starting"));
     if hosted && run && row["job"] == "dispatch" && row["state"] == "running" {
@@ -817,6 +820,8 @@ fn spec(
         write_spec(&first_path, &body)?;
     }
     if let Some((_, work, _, fresh)) = follow {
+        // A herdr follow-up can become the first job of a replacement process.
+        let fresh = fresh || row["host"] == "herdr";
         let mut body = if fresh {
             format!("{task}\n\n")
         } else {
@@ -979,6 +984,12 @@ pub(super) fn claim(
         && (input.mail.is_none() || row["mail_claim"].as_str() == input.mail)
     {
         reservation.release = false;
+        if crate::host::resume_herdr_worker(ctx, k, "claim", &km["run"]["nodes"][k])? {
+            if let Some(effect) = effect {
+                effect.finish()?;
+            }
+            return Ok(0);
+        }
         if row["step"] == "receipt" {
             crate::host::finish_receipt(ctx, k, "claim")?;
         }

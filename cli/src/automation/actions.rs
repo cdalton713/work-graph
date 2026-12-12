@@ -557,7 +557,15 @@ impl Actions {
                     row["job"].as_str().unwrap_or("?"),
                     row["dispatch"].as_str().unwrap_or("?")
                 );
-                if row["step"] == "receipt" {
+                if row["host"] == "herdr" && crate::host::herdr_worker_live(row) == Ok(false) {
+                    let dir = crate::jobs::launch::quote(&e.dir.to_string_lossy());
+                    let key = crate::jobs::launch::quote(key);
+                    (
+                        "do",
+                        "reconcile",
+                        format!("the herdr worker exited: run wg dispatch {dir} {key} --run"),
+                    )
+                } else if row["step"] == "receipt" {
                     (
                         "do",
                         "reconcile",

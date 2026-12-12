@@ -52,7 +52,18 @@ pub(super) fn start(request: &Value) -> Result<Value> {
 
     let config = crate::state::Config::discover().map_err(Error::unavailable)?;
     let prepare_access = || trust::arguments(kind, &path, ssh_alias).map_err(Error::Refused);
-    let location = find_tab(&target, &workspace, &binding.name)?;
+    let (label, location) = if let Some(job) = request["restart_job"].as_str() {
+        let label = format!("{}-{job}", binding.name);
+        let location = recovery_location(&target, &binding, &workspace, cwd, &label)?;
+        binding.tab = None;
+        binding.pane = None;
+        (label, location)
+    } else {
+        (
+            binding.name.clone(),
+            find_tab(&target, &workspace, &binding.name)?,
+        )
+    };
     let ((tab, pane), access_args) = match location {
         Some(location) => (location, None),
         None => {
@@ -69,7 +80,7 @@ pub(super) fn start(request: &Value) -> Result<Value> {
                 setup::run(&path, &binding.name)?;
             }
             (
-                create_tab(&target, &workspace, cwd, &binding.name)?,
+                create_tab(&target, &workspace, cwd, &label)?,
                 Some(access_args),
             )
         }
@@ -254,6 +265,40 @@ fn repeat_claude_interrupt(
         target.invoke(&["agent", "send-keys", &binding.name, "ctrl+c"])?;
     }
     Ok(())
+}
+
+fn recovery_location(
+    target: &Target,
+    binding: &Binding,
+    workspace: &str,
+    cwd: &str,
+    restart_label: &str,
+) -> Result<Option<(String, String)>> {
+    if let Some(found) = find_tab(target, workspace, restart_label)? {
+        return Ok(Some(found));
+    }
+    if let (Some(tab), Some(pane)) = (&binding.tab, &binding.pane) {
+        let reply = target.read(&["pane", "list", "--workspace", workspace])?;
+        if array(&reply["result"], "panes")?
+            .iter()
+            .any(|row| row["pane_id"] == *pane && row["tab_id"] == *tab)
+        {
+            if target
+                .agent(&binding.name)?
+                .is_some_and(|agent| binding.matches(&agent))
+            {
+                return Ok(Some((tab.clone(), pane.clone())));
+            }
+            if !pane_has_agent(target, pane)? {
+                match shell(target, pane, cwd, READ_TIMEOUT) {
+                    Ok(true) => return Ok(Some((tab.clone(), pane.clone()))),
+                    Ok(false) | Err(Error::Refused(_)) => (),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn location(tab: &Value, pane: &Value) -> Result<(String, String)> {

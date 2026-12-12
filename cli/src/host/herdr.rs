@@ -254,6 +254,17 @@ impl Binding {
     }
 }
 
+pub(crate) fn worker_live(row: &Value) -> std::result::Result<bool, String> {
+    let result = (|| {
+        let binding = Binding::read(&row["binding"])?;
+        let agents = binding.target().agent_list()?;
+        Ok(agents.iter().any(|agent| binding.matches(agent)))
+    })();
+    Error::outcome(result)
+        .into_result()
+        .map_err(|error| error.to_string())
+}
+
 fn state(agent: &Value) -> Result<&str> {
     let state = field(agent, "agent_status")?;
     match state {

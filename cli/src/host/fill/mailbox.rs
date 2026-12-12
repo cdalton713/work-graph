@@ -394,6 +394,19 @@ impl Mailbox {
         Ok(read(&self.0.join("handled.json"))?.unwrap_or_default())
     }
 
+    /// Remove an effect that is still acting, so that another command can bind the mail.
+    pub(crate) fn unmark_acting(&self, id: &str, effect: Effect) -> Result<()> {
+        let mut handled = self.handled()?;
+        if handled
+            .get(id)
+            .is_some_and(|entry| entry.effect == effect && entry.state == EffectState::Acting)
+        {
+            handled.remove(id);
+            save(&self.0.join("handled.json"), &handled)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn mark(&self, id: &str, effect: Effect, state: EffectState) -> Result<()> {
         let mut handled = self.handled()?;
         handled.insert(id.into(), Handled { effect, state });

@@ -885,6 +885,30 @@ struct ClaimReservation<'a> {
     key: &'a str,
     release: bool,
 }
+// A claim that stops before it changes the issue or the run row unbinds the
+// mail that it bound, so that `wg done --mail` can still use it. A run row that
+// records the mail keeps it, even when its write reported an error.
+struct ClaimMail<'a> {
+    effect: Option<&'a crate::local::mail::MailEffect>,
+    ctx: &'a Context<'a>,
+    key: &'a str,
+}
+impl Drop for ClaimMail<'_> {
+    fn drop(&mut self) {
+        if let Some(effect) = self.effect
+            && !self.ctx.km().is_ok_and(|km| {
+                km["run"]["nodes"][self.key]["mail_claim"] == effect.message.id.as_str()
+            })
+            && let Err(error) = effect.release()
+        {
+            eprintln!(
+                "warn mail {}: could not release it: {error}",
+                effect.message.id
+            );
+        }
+    }
+}
+
 impl Drop for ClaimReservation<'_> {
     fn drop(&mut self) {
         if self.release
@@ -946,6 +970,11 @@ pub(super) fn claim(
     if effect.as_ref().is_some_and(|effect| effect.done) {
         return Ok(0);
     }
+    let mut claim_mail = ClaimMail {
+        effect: effect.as_ref(),
+        ctx,
+        key: k,
+    };
     let km = crate::host::view(&stored);
     if !takeover {
         ctx.lease(&km, k)?;
@@ -984,8 +1013,9 @@ pub(super) fn claim(
         && (input.mail.is_none() || row["mail_claim"].as_str() == input.mail)
     {
         reservation.release = false;
+        claim_mail.effect = None;
         if crate::host::resume_herdr_worker(ctx, k, "claim", &km["run"]["nodes"][k])? {
-            if let Some(effect) = effect {
+            if let Some(effect) = &effect {
                 effect.finish()?;
             }
             return Ok(0);
@@ -993,13 +1023,14 @@ pub(super) fn claim(
         if row["step"] == "receipt" {
             crate::host::finish_receipt(ctx, k, "claim")?;
         }
-        if let Some(effect) = effect {
+        if let Some(effect) = &effect {
             effect.finish()?;
         }
         return Ok(0);
     }
     if !hosted && same && row["state"] == "running" && row["step"] == "receipt" {
         reservation.release = false;
+        claim_mail.effect = None;
         print_started(k, &receipt(ctx, k, "claim")?, job);
         return Ok(0);
     }
@@ -1011,6 +1042,7 @@ pub(super) fn claim(
                 && row["job"] == job);
     if resume && row["step"] == "send" {
         reservation.release = false;
+        claim_mail.effect = None;
     }
     if resume && let Err(e) = pending(k, row, "send") {
         eprintln!("{e}");
@@ -1135,10 +1167,27 @@ pub(super) fn claim(
     if action == "taken_over" {
         let labels = held(&issue)?;
         if !labels.is_empty() {
-            ctx.labels(
+            let removed = ctx.labels(
                 id,
                 json!({"removedLabelIds":labels.iter().map(|l|&l["id"]).collect::<Vec<_>>()}),
-            )?;
+            );
+            // Release the mail only when the issue still has each label that
+            // the takeover tried to remove.
+            let unchanged = removed.is_err()
+                && crate::workflow::snapshot(ctx.install, ctx.plan, &km)
+                    .ok()
+                    .and_then(|mut snap| snap.live.remove(id))
+                    .is_some_and(|issue| {
+                        held(&issue).is_ok_and(|now| {
+                            labels
+                                .iter()
+                                .all(|old| now.iter().any(|label| label["id"] == old["id"]))
+                        })
+                    });
+            if !unchanged {
+                claim_mail.effect = None;
+            }
+            removed?;
             ctx.claim_event("claim", k, Some(field(labels[0], "name")?), None);
             issue = crate::workflow::snapshot(ctx.install, ctx.plan, &km)?
                 .live
@@ -1152,6 +1201,7 @@ pub(super) fn claim(
         return Ok(1);
     }
     if !send && !resume && !hosted {
+        claim_mail.effect = None;
         claim_label(ctx, &issue, worker)?;
         ctx.claim_event("claim", k, None, Some(&format!("agent:{worker}")));
     }
@@ -1195,6 +1245,7 @@ pub(super) fn claim(
             Ok(())
         })?;
     }
+    claim_mail.effect = None;
     if (send || hosted)
         && !labels
             .iter()
@@ -1257,13 +1308,15 @@ pub(super) fn claim(
     if !send {
         print!("{}", host.printed_follow_up(ctx.dir, k, &command));
         reservation.release = false;
-        if let Some(effect) = effect {
+        claim_mail.effect = None;
+        if let Some(effect) = &effect {
             effect.finish()?;
         }
         return Ok(0);
     }
     let newly_acquired = reservation.release;
     reservation.release = false;
+    claim_mail.effect = None;
     let result = match command {
         WorkerCommand::Start(request) => host.start_worker(ctx, k, &request),
         WorkerCommand::FollowUp(request) => host.follow_up(ctx, k, &request),
@@ -1274,7 +1327,7 @@ pub(super) fn claim(
         reservation.release = true;
     }
     if matches!(result, Ok(0))
-        && let Some(effect) = effect
+        && let Some(effect) = &effect
     {
         effect.finish()?;
     }

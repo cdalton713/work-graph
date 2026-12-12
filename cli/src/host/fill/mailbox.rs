@@ -494,6 +494,10 @@ pub(super) fn write_job(
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     if !spec.try_exists().map_err(|e| e.to_string())? {
         let body = fs::read_to_string(source).map_err(|e| e.to_string())?;
+        let body = body
+            .strip_prefix(PROTOCOL)
+            .and_then(|body| body.strip_prefix("\n\n"))
+            .unwrap_or(&body);
         let file = tempfile::NamedTempFile::new_in(&folder).map_err(|e| e.to_string())?;
         fs::write(file.path(), format!("{PROTOCOL}\n\n{body}")).map_err(|e| e.to_string())?;
         file.as_file().sync_all().map_err(|e| e.to_string())?;

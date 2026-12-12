@@ -24,6 +24,12 @@ pub(in crate::host) fn start(
         StartKind::Review { prefix, .. } => return start_review(host, ctx, request, prefix),
     };
     let row = request.row;
+    if (row["fresh_worker"] == true && row["mail_start"].is_null()
+        || row["step"] == "restart-agent")
+        && restart_if_dead(host, ctx, key, command, row, Some(request.spec))?
+    {
+        return Ok(0);
+    }
     let dir = canonical(Path::new(field(row, "path")?))?;
     let effort = canonical(ctx.dir)?;
     let agent = field(row, "agent")?;
@@ -78,7 +84,7 @@ pub(in crate::host) fn start(
     let km = ctx.km()?;
     let row = &km["run"]["nodes"][key];
     let binding = start_agent(host, row["binding"].clone(), row, &dir, request.title)?;
-    settle_start(ctx, key, command, &dispatch, Some(binding))?;
+    settle_start(ctx, key, command, &dispatch, Some(binding), None)?;
     Ok(0)
 }
 
@@ -213,6 +219,7 @@ fn settle_start(
     command: &str,
     dispatch: &str,
     binding: Option<Value>,
+    recovered_job: Option<&str>,
 ) -> Result<()> {
     ctx.change(key, command, |row| {
         if row["dispatch"] != dispatch {
@@ -220,6 +227,10 @@ fn settle_start(
         }
         if let Some(binding) = binding {
             row["binding"] = binding;
+        }
+        if let Some(job) = recovered_job {
+            row["mail_job"] = json!(job);
+            row.as_object_mut().unwrap().remove("restart_spec");
         }
         row["state"] = json!("running");
         row["step"] = json!("receipt");
@@ -257,9 +268,143 @@ pub(in crate::host) fn follow_up(
     key: &str,
     request: &FollowUp<'_>,
 ) -> Result<u8> {
+    if restart_if_dead(host, ctx, key, "claim", request.row, Some(request.spec))? {
+        return Ok(0);
+    }
     queue_follow_up(host, ctx, key, request.dispatch, request.spec)?;
-    settle_start(ctx, key, "claim", request.dispatch, None)?;
+    settle_start(ctx, key, "claim", request.dispatch, None, None)?;
     Ok(0)
+}
+
+pub(crate) fn resume_herdr_worker(
+    ctx: &Context<'_>,
+    key: &str,
+    command: &str,
+    row: &Value,
+) -> Result<bool> {
+    if row["host"] != "herdr"
+        || !(row["state"] == "running"
+            || row["state"] == "starting"
+                && (row["step"] == "restart-agent" || row["mail_pending"].is_string()))
+    {
+        return Ok(false);
+    }
+    let recovered = restart_if_dead(host::for_caller(), ctx, key, command, row, None)?;
+    if !recovered && command == "dispatch" && row["step"] == "receipt" {
+        ctx.lease(&ctx.km()?, key)?;
+        finish_receipt(ctx, key, command)?;
+        return Ok(true);
+    }
+    Ok(recovered)
+}
+
+fn restart_if_dead(
+    host: &(impl Host + ?Sized),
+    ctx: &Context<'_>,
+    key: &str,
+    command: &str,
+    row: &Value,
+    spec: Option<&Path>,
+) -> Result<bool> {
+    if host.name() != "herdr" || !row["binding"].is_object() {
+        return Ok(false);
+    }
+    let retry = row["step"] == "restart-agent";
+    if !retry && host::herdr_worker_live(row)? {
+        return Ok(false);
+    }
+    if command == "dispatch" && spec.is_none() {
+        ctx.lease(&ctx.km()?, key)?;
+    }
+    let effort = canonical(ctx.dir)?;
+    let dir = canonical(Path::new(field(row, "path")?))?;
+    let dispatch = field(row, "dispatch")?;
+    let inbox = Mailbox::at(&dir);
+    let (id, spec) = if retry {
+        (
+            field(row, "mail_pending")?.to_owned(),
+            field(row, "restart_spec")?.into(),
+        )
+    } else {
+        let pending = row["mail_pending"].as_str();
+        let replay = if row["state"] == "running" {
+            row["mail_job"].as_str()
+        } else {
+            pending
+        };
+        // Keep unread mail idempotent. Reissue read mail under a new job ID so
+        // the replacement can read it and a late result cannot settle it.
+        let id = match replay {
+            Some(id) if !inbox.sent_or_queued(&format!("r-{id}"))? => id.to_owned(),
+            _ => mailbox::random_id(),
+        };
+        let source = match spec {
+            Some(path) => path.to_path_buf(),
+            None => {
+                let job = replay.ok_or("no saved job to restart")?;
+                let saved = dir.join(".wg/specs").join(format!("{job}.md"));
+                if saved.is_file() {
+                    saved
+                } else {
+                    let kind = field(row, "job")?;
+                    crate::state::files(&effort)
+                        .join("specs")
+                        .join(format!("{key}-{kind}.md"))
+                }
+            }
+        };
+        if !source.is_file() {
+            return Err(format!(
+                "the saved job spec is missing: {}",
+                source.display()
+            ));
+        }
+        ctx.change(key, command, |row| {
+            row["state"] = json!("starting");
+            row["step"] = json!("restart-agent");
+            row["mail_pending"] = json!(id);
+            row["restart_spec"] = json!(source);
+            Ok(())
+        })?;
+        (id, source)
+    };
+    crate::workflow::settings::safe_target(&dir, ".wg/").map_err(|error| error.to_string())?;
+    {
+        let _lock = inbox.lock()?;
+        bound_worker(host, &dir, &effort, key, dispatch)?;
+        let message = mailbox::write_job(&dir, &spec, &id, dispatch, Kind::Job)?;
+        inbox.receive(&message)?;
+        inbox.record_nudge(Utc::now().timestamp())?;
+    }
+    let entry = &ctx.km()?["nodes"][key];
+    let title = format!(
+        "{}: {}",
+        field(entry, "identifier")?,
+        field(ctx.node(key)?, "title")?
+    );
+    let mut binding = row["binding"].clone();
+    binding["restart_job"] = json!(id);
+    let binding = start_agent(host, binding, row, &dir, &title)?;
+    settle_start(ctx, key, command, dispatch, Some(binding), Some(&id))?;
+    Ok(true)
+}
+
+fn bound_worker(
+    host: &(impl Host + ?Sized),
+    dir: &Path,
+    effort: &Path,
+    key: &str,
+    dispatch: &str,
+) -> Result<()> {
+    let worker = Worker::at(dir)?.ok_or("the worktree has no worker file")?;
+    if worker.dispatch != dispatch
+        || worker.host != host.name()
+        || worker.node != key
+        || worker.effort != effort
+    {
+        return Err("the worker file does not match the run row".into());
+    }
+    Ok(())
 }
 
 fn queue_follow_up(
@@ -288,14 +433,7 @@ fn queue_follow_up(
     let coordinator = Mailbox::at(&effort);
     {
         let _lock = coordinator.lock()?;
-        let worker = Worker::at(&dir)?.ok_or("the worktree has no worker file")?;
-        if worker.dispatch != dispatch
-            || worker.host != host.name()
-            || worker.node != key
-            || worker.effort != effort
-        {
-            return Err("the worker file does not match the run row".into());
-        }
+        bound_worker(host, &dir, &effort, key, dispatch)?;
         let message = mailbox::write_job(&dir, spec, &id, dispatch, Kind::FollowUp)?;
         coordinator.enqueue(&message)?;
     }

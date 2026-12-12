@@ -207,8 +207,9 @@ pub(super) fn start(request: &Value) -> Result<Value> {
     })();
     // Only the agent that this call launched gets the first prompt. An agent
     // that was already running keeps its own turns.
+    let launched = launched.into_inner();
     let result = match (&coordinator, request["prompt"].as_str()) {
-        (Some(coordinator), Some(prompt)) if let Some(terminal) = launched.into_inner() => result
+        (Some(coordinator), Some(prompt)) if let Some(terminal) = launched.clone() => result
             .and_then(|binding| {
                 coordinator
                     .send_first_prompt(prompt, terminal)
@@ -220,7 +221,7 @@ pub(super) fn start(request: &Value) -> Result<Value> {
         .as_ref()
         .is_err_and(|error| error.code("agent_name_not_found"));
     match coordinator {
-        Some(coordinator) => coordinator.finish(result, recovered || lost_name),
+        Some(coordinator) => coordinator.finish(result, recovered || lost_name, launched.is_some()),
         None => result,
     }
 }

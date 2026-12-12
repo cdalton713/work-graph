@@ -282,12 +282,15 @@ if COMMAND == ["agent", "prompt"]:
         # herdr delivers the prompt, the turn ends at once, and the reply is lost.
         agent["state_change_seq"] += 2
         save()
-        reject("fixture_reply_lost", "reply lost")
+        raise SystemExit(0)
     if SCENARIO == "coordinator-prompt-unconfirmed":
         # herdr delivers the prompt, and the reply is lost.
         agent["agent_status"] = "working"
         save()
-        reject("fixture_reply_lost", "reply lost")
+        raise SystemExit(0)
+    if SCENARIO == "coordinator-prompt-unknown":
+        # The reply is lost, and the agent shows no change yet.
+        raise SystemExit(0)
     print(json.dumps({"id": "cli:agent:prompt", "result": {"agent": agent, "type": "agent_prompted"}}))
     raise SystemExit(0)
 

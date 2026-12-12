@@ -247,7 +247,14 @@ impl<'a> Coordinator<'a> {
         Ok(false)
     }
 
-    pub(super) fn finish(&self, result: Result<Value>, require_ready: bool) -> Result<Value> {
+    /// A start that launched nothing keeps a recorded problem: the agent that
+    /// it found is the one that the problem describes.
+    pub(super) fn finish(
+        &self,
+        result: Result<Value>,
+        require_ready: bool,
+        launched: bool,
+    ) -> Result<Value> {
         let mut result = result.and_then(|binding| {
             let agent = self.target.agent(&self.binding.name)?;
             if agent
@@ -297,6 +304,9 @@ impl<'a> Coordinator<'a> {
                 Some(problem)
             }
         };
+        if problem.is_none() && !launched {
+            return result;
+        }
         if let Err(error) = self.store_problem(problem.as_deref()) {
             eprintln!(
                 "warn herdr coordinator {}: cannot update startup problem: {}",
@@ -340,16 +350,23 @@ impl<'a> Coordinator<'a> {
         } else {
             match self.target.invoke(&["agent", "prompt", name, prompt]) {
                 Ok(_) => return Ok(()),
+                // herdr checks the agent before it writes the prompt, so a
+                // rejection is a confirmed refusal.
+                Err(Error::Rejected { reason, .. }) => reason,
                 Err(error) => {
-                    // A lost reply can hide a delivered prompt. A turn that started,
-                    // or any later state change, proves it.
+                    // Without a reply, the prompt may have arrived. A later state
+                    // change shows that it did. Otherwise report it: a stop and a
+                    // relaunch could send the prompt twice.
                     let seq = |agent: &Value| agent["state_change_seq"].as_u64();
                     if current().is_ok_and(|now| {
                         now.is_some_and(|now| !inactive(&now) || seq(&now) > seq(&agent))
                     }) {
                         return Ok(());
                     }
-                    reason(&error).to_owned()
+                    return Err(unsent(&format!(
+                        "delivery is unknown: {}; wg neither stops nor prompts it again",
+                        reason(&error)
+                    )));
                 }
             }
         };

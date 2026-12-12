@@ -304,6 +304,10 @@ if COMMAND == ["agent", "prompt"]:
     print(json.dumps({"id": "cli:agent:prompt", "result": {"agent": agent, "type": "agent_prompted"}}))
     raise SystemExit(0)
 
+if COMMAND == ["agent", "start"] and state.get("reject_start"):
+    # herdr checks the arguments before it starts a process.
+    reject(state["reject_start"], "agent argument is invalid")
+
 if COMMAND == ["agent", "start"]:
     assert not agent, "started a second agent"
     assert TAIL[:8] == [WORKER, "--kind", TAIL[2], "--pane", PANE, "--timeout", "60000", "--"]

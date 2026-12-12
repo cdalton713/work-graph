@@ -150,9 +150,10 @@ impl<'a> Coordinator<'a> {
 
     pub(super) fn observe_launch(&self, recovered: bool, pane_busy: bool) {
         let recorded = self.record_launch(recovered, pane_busy);
-        // A launch that wg cannot identify must not keep the identity of an
-        // earlier one: recovery and doctor then treat it as unknown.
-        let forgotten = if pane_busy || matches!(recorded, Ok(true)) {
+        // A launched process that wg cannot identify must not keep the identity
+        // of an earlier one: recovery and doctor then treat it as unknown. A
+        // request that started no process keeps the earlier launch.
+        let forgotten = if pane_busy || matches!(recorded, Ok(None | Some(true))) {
             Ok(())
         } else {
             self.forget_launch()
@@ -179,12 +180,13 @@ impl<'a> Coordinator<'a> {
         Ok(())
     }
 
-    /// Record the launched process; `false` when it cannot be identified.
-    fn record_launch(&self, recovered: bool, pane_busy: bool) -> Result<bool> {
+    /// Record the launched process: `None` when the pane holds no process of
+    /// this launch, `Some(false)` when wg cannot identify it.
+    fn record_launch(&self, recovered: bool, pane_busy: bool) -> Result<Option<bool>> {
         let Some(agent) = self.occupant()?.filter(|agent| {
             self.matches(agent) && (agent["name"].is_null() || agent["name"] == self.binding.name)
         }) else {
-            return Ok(false);
+            return Ok(None);
         };
         // A busy reply rejects the request before creating a process. A
         // different occupant won the race with the empty-pane check.
@@ -202,9 +204,9 @@ impl<'a> Coordinator<'a> {
                 "recovered": recovered
             });
             machine::save_state(self.record, &record).map_err(Error::unavailable)?;
-            return Ok(true);
+            return Ok(Some(true));
         }
-        Ok(false)
+        Ok(Some(false))
     }
 
     fn occupant(&self) -> Result<Option<Value>> {

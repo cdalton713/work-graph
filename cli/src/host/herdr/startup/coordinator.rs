@@ -374,13 +374,31 @@ impl<'a> Coordinator<'a> {
             }
         };
         let stopped = match stop(self.binding.clone()) {
-            Ok(()) => "wg stopped the coordinator".to_owned(),
+            Ok(()) => {
+                // The problem outlives this agent: doctor reports a problem with
+                // no launch until a later start launches the coordinator again.
+                self.forget_launch()?;
+                "wg stopped the coordinator".to_owned()
+            }
             Err(error) => format!("wg could not stop the coordinator: {}", reason(&error)),
         };
         Err(Error::Unconfirmed(
             format!("{PROMPT_NOT_SENT} ({detail}); {stopped}"),
             Some(name.clone()),
         ))
+    }
+
+    fn forget_launch(&self) -> Result<()> {
+        let mut record = self.read_record()?;
+        if record
+            .as_object_mut()
+            .expect("launch state")
+            .remove("launch")
+            .is_some()
+        {
+            machine::save_state(self.record, &record).map_err(Error::unavailable)?;
+        }
+        Ok(())
     }
 
     fn store_problem(&self, problem: Option<&str>) -> Result<()> {
@@ -409,12 +427,17 @@ fn reason(error: &Error) -> &str {
     }
 }
 
+/// Report each recorded startup problem while it still applies. A problem
+/// whose launched agent (recorded pane and terminal) no longer runs in any
+/// running local session is stale: that coordinator is gone. Without a
+/// recorded launch, or when herdr cannot be read, the problem is reported.
 pub(in crate::host::herdr) fn diagnostics() -> machine::Result<crate::diagnostics::Lines> {
     let files = match fs::read_dir(records_dir()?) {
         Ok(files) => files,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
+    let mut agents = None;
     let mut lines = Vec::new();
     for file in files {
         let path = file?.path();
@@ -422,10 +445,31 @@ pub(in crate::host::herdr) fn diagnostics() -> machine::Result<crate::diagnostic
             continue;
         }
         let record = machine::read_state(&path)?;
-        if let Some(problem) = record["problem"].as_str() {
-            lines.push(("FAIL".into(), problem.into()));
+        let Some(problem) = record["problem"].as_str() else {
+            continue;
+        };
+        let launch = &record["launch"];
+        if let (Some(terminal), Some(pane)) = (launch["terminal"].as_str(), launch["pane"].as_str())
+            && let Some(listed) = agents.get_or_insert_with(local_agents)
+            && !listed
+                .iter()
+                .any(|agent| agent["terminal_id"] == terminal && agent["pane_id"] == pane)
+        {
+            continue;
         }
+        lines.push(("FAIL".into(), problem.into()));
     }
     lines.sort();
     Ok(lines)
+}
+
+/// The agents of every running local herdr session, or `None` when one cannot be read.
+fn local_agents() -> Option<Vec<Value>> {
+    let mut agents = Vec::new();
+    for (session, running) in session_inventory().ok()? {
+        if running {
+            agents.extend(Target::Session(session).agent_list().ok()?);
+        }
+    }
+    Some(agents)
 }

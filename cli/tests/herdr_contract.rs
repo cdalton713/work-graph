@@ -983,6 +983,13 @@ fn herdr_start_fixture() {
             assert_doctor_coordinator_failure(unknown);
             assert!(host.start_agent(&request).into_result().is_ok());
             assert_doctor_coordinator_failure(unknown);
+
+            // The problem applies only while the launched agent runs.
+            let state_file = PathBuf::from(env::var_os("HOME").unwrap()).join("fixture-state.json");
+            let mut state: Value = serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+            state.as_object_mut().unwrap().remove("agent");
+            fs::write(&state_file, state.to_string()).unwrap();
+            assert!(doctor_coordinator_failures().is_empty());
         }
         "coordinator-prompt-foreign" => {
             let foreign = "coordinator first prompt was not sent (the launched agent is no longer in its pane)";

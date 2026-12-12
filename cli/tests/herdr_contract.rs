@@ -71,23 +71,16 @@ impl Drop for Fixture {
         let Some(home) = env::var_os("HOME") else {
             return;
         };
-        let Ok(bytes) = fs::read(Path::new(&home).join(".local/state/work-graph/hosts.json"))
+        let Ok(marker) =
+            fs::read_to_string(Path::new(&home).join(".local/state/work-graph/hosts.json"))
         else {
             return;
         };
-        let marker: Value = serde_json::from_slice(&bytes).unwrap_or_default();
         let root = self.home.path().canonicalize().unwrap();
-        let leaked: Vec<&str> = marker["hosts"]
-            .as_object()
-            .into_iter()
-            .flat_map(|hosts| hosts.values())
-            .flat_map(|host| host["plans"].as_array().into_iter().flatten())
-            .filter_map(Value::as_str)
-            .filter(|plan| Path::new(plan).starts_with(&root))
-            .collect();
         assert!(
-            leaked.is_empty(),
-            "the real hosts.json records fixture plans: {leaked:?}"
+            !marker.contains(root.to_str().unwrap()),
+            "the real hosts.json records a fixture plan under {}",
+            root.display()
         );
     }
 }

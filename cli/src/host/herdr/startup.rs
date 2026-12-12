@@ -49,16 +49,7 @@ pub(super) fn start(request: &Value) -> Result<Value> {
     lock.lock().map_err(Error::unavailable)?;
 
     let config = crate::state::Config::discover().map_err(Error::unavailable)?;
-    let prepare_access = || {
-        let mut args = trust::arguments(kind, &path, ssh_alias).map_err(Error::Refused)?;
-        if kind == "codex"
-            && let Some(git_access) =
-                trust::codex_git_access(&path, ssh_alias).map_err(Error::Refused)?
-        {
-            args.extend(git_access);
-        }
-        Ok(args)
-    };
+    let prepare_access = || trust::arguments(kind, &path, ssh_alias).map_err(Error::Refused);
     let location = find_tab(&target, &workspace, &binding.name)?;
     let ((tab, pane), access_args) = match location {
         Some(location) => (location, None),
@@ -141,6 +132,9 @@ pub(super) fn start(request: &Value) -> Result<Value> {
             ];
             command.extend(args.iter().map(String::as_str));
             command.extend(access_args.iter().map(String::as_str));
+            if kind == "codex" {
+                command.extend(["-c", "check_for_update_on_startup=false"]);
+            }
             command.extend(config.agent_args(kind).iter().map(String::as_str));
             if let Some(prompt) = request["prompt"].as_str() {
                 command.push(prompt);

@@ -8,14 +8,14 @@ When a worker is lost, run `wg host workers <plan-dir>` for the saved bindings. 
 
 ## Agent launch arguments
 
-`wg` gives Codex write access to the job worktree's Git common directory so
-that Codex can stage and commit changes from a linked worktree in
-workspace-write mode. Use `agent_args` in the [configuration](../../../README.md#config)
-to add arguments for `codex` or `claude`. These arguments apply to worker,
-reviewer, coordinator, and health starts. `wg doctor` shows the arguments in use.
+Use `agent_args` in the [configuration](../../../README.md#config) to add
+arguments for `codex` or `claude`. These arguments apply to worker, reviewer,
+coordinator, and health starts. `wg doctor` shows the arguments in use.
 
-With empty `agent_args.codex`, a herdr Codex worker uses the Codex default
-approval policy and stops at the first network or out-of-sandbox prompt.
+A herdr Codex worker needs an approval-free `agent_args.codex` setting to
+commit in a linked worktree. Without it, the worker stops at the first Git
+commit. For example, `--dangerously-bypass-approvals-and-sandbox` disables
+approvals and sandboxing, as does the Orca setting that bypasses approvals.
 
 ## Dispatch and follow-up jobs
 

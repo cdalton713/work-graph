@@ -245,7 +245,7 @@ fn herdr_workspace_fixture() {
 }
 
 #[test]
-fn herdr_starts_codex_without_git_access_args_in_a_plain_folder() {
+fn herdr_starts_codex_with_trust_and_updates_disabled_in_a_plain_folder() {
     let fixture = Fixture::new();
     let worktree = fixture.home.path().canonicalize().unwrap();
     fixture.run("codex-folder", "herdr_start_fixture", &worktree);
@@ -262,7 +262,13 @@ fn herdr_starts_codex_without_git_access_args_in_a_plain_folder() {
     );
     assert_eq!(
         call[separator + 1..],
-        ["-c", trust.as_str(), "first prompt"]
+        [
+            "-c",
+            trust.as_str(),
+            "-c",
+            "check_for_update_on_startup=false",
+            "first prompt",
+        ]
     );
 }
 
@@ -292,14 +298,14 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
         let fixture = Fixture::new();
         let dir = fixture.home.path().canonicalize().unwrap();
         let worktree = dir.join("worktree with spaces");
-        let common = if scenario.starts_with("codex") {
+        let codex = scenario.starts_with("codex");
+        if codex {
             let source = dir.join("source with spaces");
             fs::create_dir(&source).unwrap();
-            Some(linked_core(&source, &worktree).join(".git"))
+            linked_core(&source, &worktree);
         } else {
             fs::create_dir(&worktree).unwrap();
-            None
-        };
+        }
         if scenario == "codex" {
             fs::write(
                 dir.join("config.json"),
@@ -361,12 +367,17 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
                 .count()
         };
         assert_eq!(calls_to("agent", "start"), launches, "{scenario}");
-        if let Some(common) = common {
+        if codex {
             let trust = format!(
                 r#"projects={{{}={{trust_level="trusted"}}}}"#,
                 json!(worktree)
             );
-            let mut expected = vec!["-c", trust.as_str(), "--add-dir", common.to_str().unwrap()];
+            let mut expected = vec![
+                "-c",
+                trust.as_str(),
+                "-c",
+                "check_for_update_on_startup=false",
+            ];
             if scenario == "codex" {
                 expected.extend(["--sandbox", "workspace-write"]);
             }
@@ -753,7 +764,14 @@ fn herdr_start_fixture() {
     let path = if scenario == "remote" {
         PathBuf::from("/fixture/worktree with spaces")
     } else {
-        PathBuf::from(env::var_os("FIXTURE_WORKTREE").unwrap())
+        let path = PathBuf::from(env::var_os("FIXTURE_WORKTREE").unwrap());
+        if matches!(scenario.as_str(), "codex" | "lost") {
+            let link = path.with_file_name("worktree link");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            link
+        } else {
+            path
+        }
     };
     let request = json!({
         "host": "herdr", "herdr_session": "wg-fixture",
@@ -950,7 +968,7 @@ fn doctor_reports_herdr_agent_args() {
     )
     .unwrap();
     let output = doctor();
-    let warning = "warn herdr codex workers start with the Codex default approval policy; they stop at network and out-of-sandbox prompts. Set agent_args.codex (README Config).";
+    let warning = "warn herdr Codex workers stop at the first git commit in a linked worktree; set agent_args.codex (README Config)";
     assert!(output.lines().any(|line| line == warning), "{output}");
     assert!(
         output

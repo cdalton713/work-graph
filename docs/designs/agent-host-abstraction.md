@@ -487,7 +487,8 @@ Claude it sets `projects["<path>"].hasTrustDialogAccepted = true` in the active 
 file unchanged when the path is already trusted, and refuses when `projects` is not an object; for Codex it
 passes `-c projects={"<path>"={trust_level=...}}` on the command line.
 
-`host/fill/trust.rs` does the same for every worker that `wg` starts on a non-Orca host:
+`host/fill/trust.rs` scopes trust to the canonical worktree path for every worker that `wg` starts on a non-Orca host.
+If local canonicalization fails, it uses the given path. Remote starts use the path resolved on the worker's machine.
 
 *   **Claude:** find the config file (`$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`) on the machine
     that runs the worker. Under an exclusive lock on a sibling lock file, read it, set
@@ -496,13 +497,12 @@ passes `-c projects={"<path>"={trust_level=...}}` on the command line.
     For a remote worker, the same code runs on that machine as `ssh <alias> wg host trust --agent claude
     --path <path>`.
 *   **Codex:** pass `-c projects={"<path>"={trust_level="trusted"}}` as agent arguments for this start only.
-    Pass `--add-dir <git common dir>` next, using the absolute Git common directory of the job worktree.
-    Starts outside a Git repository omit `--add-dir`.
+    Pass `-c check_for_update_on_startup=false` to skip the startup update prompt.
 *   **Other kinds:** refuse the start with "no trust rule for agent <kind>" until a rule exists.
 *   **No global bypass.** `wg` never passes a flag that skips trust or permission checks for all folders.
     This rule applies to the flags `wg` selects on its own. The human's `agent_args` may contain such a flag.
-    For every non-Orca start, append the configured arguments for the agent kind after the trust and Git access
-    arguments, before the first prompt.
+    For every non-Orca start, append the configured arguments for the agent kind after the arguments that
+    `wg` selects, before the first prompt.
 
 *   **The lock covers `wg` only.** Running Claude processes rewrite their config without the lock, and can write
     an older copy over the new entry. Orca has the same race. `wg` reads the file again just before

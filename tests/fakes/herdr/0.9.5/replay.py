@@ -128,7 +128,9 @@ if COMMAND == ["session", "list"]:
         respond("sessions", unreachable)
     respond("sessions")
 
-if COMMAND == ["agent", "list"] and state.get("agent_list") == "unreadable":
+if COMMAND == ["agent", "list"] and (state.get("agent_list") == "unreadable"
+                                    or state.pop("agent_list_fails_once", False)):
+    save()
     print("unparseable reply")
     raise SystemExit(0)
 
@@ -306,6 +308,9 @@ if COMMAND == ["agent", "prompt"]:
 
 if COMMAND == ["agent", "start"] and state.get("reject_start"):
     # herdr checks the arguments before it starts a process.
+    if state.pop("unreadable_after_reject", False):
+        state["agent_list_fails_once"] = True
+        save()
     reject(state["reject_start"], "agent argument is invalid")
 
 if COMMAND == ["agent", "start"]:

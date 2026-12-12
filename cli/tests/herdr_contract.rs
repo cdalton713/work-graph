@@ -344,10 +344,10 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
         ("coordinator-record-error", 2, 1, 1),
         ("coordinator-stale-row", 2, 1, 1),
         ("coordinator-prompt-lost", 3, 2, 2),
-        ("coordinator-prompt-unconfirmed", 3, 1, 1),
-        ("coordinator-prompt-failed", 3, 1, 1),
+        ("coordinator-prompt-unconfirmed", 4, 1, 1),
+        ("coordinator-prompt-failed", 4, 1, 1),
         ("coordinator-prompt-foreign", 2, 1, 0),
-        ("coordinator-prompt-unknown", 3, 1, 1),
+        ("coordinator-prompt-unknown", 4, 1, 1),
         ("coordinator-busy", 1, 0, 0),
         ("trust-overwritten", 1, 0, 0),
         ("other-dialog", 1, 0, 0),
@@ -1016,6 +1016,11 @@ fn herdr_start_fixture() {
             // A retry that herdr rejects before it starts a process keeps the
             // identity of the earlier launch.
             edit(&|state| state["reject_start"] = json!("invalid_agent_argument"));
+            let retry = host.start_agent(&request);
+            assert!(!matches!(retry, Outcome::Done(_)), "{retry:?}");
+            assert!(doctor_coordinator_failures().is_empty());
+            // It does so also when herdr cannot be read right after the refusal.
+            edit(&|state| state["unreadable_after_reject"] = json!(true));
             let retry = host.start_agent(&request);
             assert!(!matches!(retry, Outcome::Done(_)), "{retry:?}");
             assert!(doctor_coordinator_failures().is_empty());

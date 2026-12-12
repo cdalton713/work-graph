@@ -162,10 +162,21 @@ pub(super) fn start(request: &Value) -> Result<Value> {
             launched.replace(Some(None));
             let reply = target.json(&command, Duration::from_secs(65), true);
             if let Some(coordinator) = &coordinator {
-                let busy = reply
-                    .as_ref()
-                    .is_err_and(|error| error.code("agent_pane_busy"));
-                coordinator.observe_launch(recovered, busy);
+                // herdr 0.9.5 returns these codes before it writes to the pane.
+                let refused = reply.as_ref().is_err_and(|error| {
+                    [
+                        "invalid_agent_name",
+                        "unsupported_agent_kind",
+                        "invalid_agent_argument",
+                        "invalid_agent_timeout",
+                        "agent_pane_not_found",
+                        "agent_pane_busy",
+                        "agent_name_taken",
+                    ]
+                    .iter()
+                    .any(|code| error.code(code))
+                });
+                coordinator.observe_launch(recovered, refused);
             }
             let reply = reply?;
             let agent = &reply["result"]["agent"];

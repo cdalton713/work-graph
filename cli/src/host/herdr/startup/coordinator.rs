@@ -148,12 +148,13 @@ impl<'a> Coordinator<'a> {
         }))
     }
 
-    pub(super) fn observe_launch(&self, recovered: bool, pane_busy: bool) {
-        let recorded = self.record_launch(recovered, pane_busy);
+    /// `refused`: herdr refused the request before it started a process.
+    pub(super) fn observe_launch(&self, recovered: bool, refused: bool) {
+        let recorded = self.record_launch(recovered, refused);
         // A launched process that wg cannot identify must not keep the identity
         // of an earlier one: recovery and doctor then treat it as unknown. A
         // request that started no process keeps the earlier launch.
-        let forgotten = if pane_busy || matches!(recorded, Ok(None | Some(true))) {
+        let forgotten = if refused || matches!(recorded, Ok(None | Some(true))) {
             Ok(())
         } else {
             self.forget_launch()
@@ -182,7 +183,7 @@ impl<'a> Coordinator<'a> {
 
     /// Record the launched process: `None` when the pane holds no process of
     /// this launch, `Some(false)` when wg cannot identify it.
-    fn record_launch(&self, recovered: bool, pane_busy: bool) -> Result<Option<bool>> {
+    fn record_launch(&self, recovered: bool, refused: bool) -> Result<Option<bool>> {
         let Some(agent) = self.occupant()?.filter(|agent| {
             self.matches(agent) && (agent["name"].is_null() || agent["name"] == self.binding.name)
         }) else {
@@ -190,7 +191,7 @@ impl<'a> Coordinator<'a> {
         };
         // A busy reply rejects the request before creating a process. A
         // different occupant won the race with the empty-pane check.
-        if !pane_busy
+        if !refused
             && let (Ok(terminal), Some(group)) =
                 (field(&agent, "terminal_id"), self.foreground_group()?)
         {

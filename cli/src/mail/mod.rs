@@ -304,6 +304,16 @@ impl MailEffect {
         self.mailbox
             .mark(&self.message.id, self.effect, EffectState::Done)
     }
+
+    /// Unbind the mail when this call bound it and the command was refused
+    /// before it had any effect.
+    pub(crate) fn release(&self) -> Result<(), String> {
+        if self.replay || self.done {
+            return Ok(());
+        }
+        let _lock = self.mailbox.lock()?;
+        self.mailbox.unmark_acting(&self.message.id, self.effect)
+    }
 }
 
 // The caller holds the job lock from validation through the effect and finish.

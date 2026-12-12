@@ -61,6 +61,47 @@ struct Fixture {
     home: tempfile::TempDir,
 }
 
+/// Fail when the marker under the real HOME lists a plan in the temporary directory. Every test
+/// effort lives there, and the herdr sender of this machine reads each listed plan. The live sender
+/// rewrites the marker, so the check looks for test plans rather than comparing bytes. A plan left
+/// by any test binary stays in the marker, so a later check (in this run or the next one) fails.
+fn assert_real_marker_has_no_test_plans() {
+    let Some(home) = env::var_os("HOME") else {
+        return;
+    };
+    let Ok(bytes) = fs::read(Path::new(&home).join(".local/state/work-graph/hosts.json")) else {
+        return;
+    };
+    let marker: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let temp = env::temp_dir().canonicalize().unwrap();
+    let leaked: Vec<&str> = marker["hosts"]
+        .as_object()
+        .into_iter()
+        .flat_map(|hosts| hosts.values())
+        .flat_map(|host| host["plans"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .filter(|plan| Path::new(plan).starts_with(&temp))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "the real hosts.json lists test plans: {leaked:?}; remove them from its plans lists"
+    );
+}
+
+#[test]
+fn the_real_hosts_json_lists_no_test_plans() {
+    assert_real_marker_has_no_test_plans();
+}
+
+/// Each fixture runs `wg` with its own HOME; check that nothing reached the real one.
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert_real_marker_has_no_test_plans();
+        }
+    }
+}
+
 fn write_executable(path: &Path, contents: &[u8]) {
     fs::write(path, contents).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -224,7 +265,9 @@ fn herdr_health_install_creates_a_sibling_of_the_linked_core_at_its_head() {
         git(&health, &["rev-parse", "HEAD"]),
         git(&core, &["rev-parse", "HEAD"])
     );
-    let keymap = wg::state::load_keymap(&core).unwrap();
+    // `load_keymap` records hosted plans under the HOME of this test process, which is the real one.
+    let keymap: Value =
+        serde_json::from_slice(&fs::read(core.join(".wg/keymap.json")).unwrap()).unwrap();
     assert_eq!(keymap["run"]["effort"]["health_worktree"], json!(health));
 }
 

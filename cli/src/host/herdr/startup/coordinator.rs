@@ -2,6 +2,13 @@ use super::*;
 use chrono::Utc;
 
 const NOT_READY: &str = "coordinator started without herdr readiness; wg cannot prompt it";
+const PROMPT_NOT_SENT: &str = "coordinator first prompt was not sent";
+const PROMPT_REFUSALS: [&str; 4] = [
+    "agent_not_found",
+    "agent_blocked",
+    "agent_not_ready",
+    "empty_agent_prompt",
+];
 
 pub(super) struct Coordinator<'a> {
     target: &'a Target,
@@ -246,7 +253,14 @@ impl<'a> Coordinator<'a> {
         Ok(false)
     }
 
-    pub(super) fn finish(&self, result: Result<Value>, require_ready: bool) -> Result<Value> {
+    /// A start that launched nothing keeps a recorded problem: the agent that
+    /// it found is the one that the problem describes.
+    pub(super) fn finish(
+        &self,
+        result: Result<Value>,
+        require_ready: bool,
+        launched: bool,
+    ) -> Result<Value> {
         let mut result = result.and_then(|binding| {
             let agent = self.target.agent(&self.binding.name)?;
             if agent
@@ -273,7 +287,7 @@ impl<'a> Coordinator<'a> {
                         })
                     })
                 };
-                if !readiness && !anonymous() {
+                if !readiness && !detail.starts_with(PROMPT_NOT_SENT) && !anonymous() {
                     return result;
                 }
                 let detail = if readiness && detail != NOT_READY {
@@ -296,6 +310,9 @@ impl<'a> Coordinator<'a> {
                 Some(problem)
             }
         };
+        if problem.is_none() && !launched {
+            return result;
+        }
         if let Err(error) = self.store_problem(problem.as_deref()) {
             eprintln!(
                 "warn herdr coordinator {}: cannot update startup problem: {}",
@@ -304,6 +321,66 @@ impl<'a> Coordinator<'a> {
             );
         }
         result
+    }
+
+    /// Send the first prompt to the coordinator that this start launched. When
+    /// it cannot be sent, stop that coordinator: the next sender pass starts it
+    /// again with the prompt, and no prompt is ever sent twice. `terminal` comes
+    /// from the launch reply; after a lost reply, the recorded launch gives it.
+    pub(super) fn send_first_prompt(&self, prompt: &str, terminal: Option<String>) -> Result<()> {
+        let name = &self.binding.name;
+        let unsent = |detail: &str| {
+            Error::Unconfirmed(format!("{PROMPT_NOT_SENT} ({detail})"), Some(name.clone()))
+        };
+        let terminal = match terminal {
+            Some(terminal) => terminal,
+            None => match self.read_record()?["launch"]["terminal"].as_str() {
+                Some(terminal) => terminal.to_owned(),
+                None => return Err(unsent("wg cannot tell which agent it launched")),
+            },
+        };
+        // Only the launched process gets the prompt or the stop.
+        let current =
+            || {
+                Ok::<_, Error>(self.target.agent(name)?.filter(|agent| {
+                    self.matches(agent) && agent["terminal_id"] == terminal.as_str()
+                }))
+            };
+        let Some(agent) = current().map_err(|error| unsent(reason(&error)))? else {
+            return Err(unsent("the launched agent is no longer in its pane"));
+        };
+        let detail = if agent["interactive_ready"] != true {
+            NOT_READY.to_owned()
+        } else if !ready(&agent) {
+            "the agent is not ready for input".to_owned()
+        } else {
+            match self.target.invoke(&["agent", "prompt", name, prompt]) {
+                Ok(_) => return Ok(()),
+                // herdr 0.9.5 returns these codes only from checks that run
+                // before it writes to the pane.
+                Err(Error::Rejected { code, reason })
+                    if PROMPT_REFUSALS.contains(&code.as_str()) =>
+                {
+                    reason
+                }
+                // Any other failure may follow a partial or full write. A stop and
+                // a relaunch could repeat the first turn, so only report it.
+                Err(error) => {
+                    return Err(unsent(&format!(
+                        "delivery is unknown: {}; wg neither stops nor prompts it again",
+                        reason(&error)
+                    )));
+                }
+            }
+        };
+        let stopped = match stop(self.binding.clone()) {
+            Ok(()) => "wg stopped the coordinator".to_owned(),
+            Err(error) => format!("wg could not stop the coordinator: {}", reason(&error)),
+        };
+        Err(Error::Unconfirmed(
+            format!("{PROMPT_NOT_SENT} ({detail}); {stopped}"),
+            Some(name.clone()),
+        ))
     }
 
     fn store_problem(&self, problem: Option<&str>) -> Result<()> {

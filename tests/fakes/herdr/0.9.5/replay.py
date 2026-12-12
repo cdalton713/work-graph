@@ -239,6 +239,12 @@ if COMMAND == ["agent", "send-keys"]:
         save()
         respond("claude-escape")
     if COORDINATOR:
+        if TAIL == [WORKER, "ctrl+c"]:
+            # wg stops a named coordinator that did not get its first prompt.
+            assert agent["name"] == WORKER and SCENARIO in ("coordinator-prompt-lost", "coordinator-not-ready")
+            del state["agent"]
+            save()
+            respond("claude-escape")
         if TAIL == [PANE, "ctrl+c"]:
             assert "name" not in agent
             del state["agent"]
@@ -264,10 +270,33 @@ if COMMAND == ["agent", "send-keys"]:
     save()
     respond("codex-ctrl-c" if CODEX_DIALOG else "claude-escape")
 
+if COMMAND == ["agent", "prompt"]:
+    assert COORDINATOR and TAIL == [WORKER, "first prompt"], TAIL
+    assert agent and agent.get("name") == WORKER and agent.get("interactive_ready") is True
+    assert agent["agent_status"] in ("idle", "done")
+    if SCENARIO == "coordinator-prompt-lost" and not state.get("prompt_failed"):
+        state["prompt_failed"] = True
+        save()
+        reject("agent_not_ready", "agent is not ready")
+    if SCENARIO == "coordinator-prompt-failed":
+        # herdr may have written part of the prompt before this failure.
+        reject("agent_prompt_failed", "pty write failed")
+    if SCENARIO == "coordinator-prompt-unconfirmed":
+        # The reply is lost, and the agent starts a turn (maybe from other input).
+        agent["agent_status"] = "working"
+        save()
+        raise SystemExit(0)
+    if SCENARIO == "coordinator-prompt-unknown":
+        # The reply is lost, and the agent shows no change yet.
+        raise SystemExit(0)
+    print(json.dumps({"id": "cli:agent:prompt", "result": {"agent": agent, "type": "agent_prompted"}}))
+    raise SystemExit(0)
+
 if COMMAND == ["agent", "start"]:
     assert not agent, "started a second agent"
     assert TAIL[:8] == [WORKER, "--kind", TAIL[2], "--pane", PANE, "--timeout", "60000", "--"]
-    assert TAIL[-1] == "first prompt"
+    # A coordinator start leaves its first prompt for `agent prompt` after readiness.
+    assert ("first prompt" not in TAIL) if COORDINATOR else TAIL[-1] == "first prompt"
     assert TARGET == (["--machine", "remote"] if SCENARIO == "remote" else ["--session", "wg-fixture"])
     kind = TAIL[2]
     if kind == "codex":
@@ -322,6 +351,9 @@ if COMMAND == ["agent", "start"]:
             if SCENARIO == "coordinator-record-error":
                 state["fail_process_info"] = True
             state["agent"] = agent
+            if SCENARIO == "coordinator-prompt-foreign":
+                # Another process takes the pane before wg sends the prompt.
+                state["agent"] = dict(agent, terminal_id="term_other")
             save()
         respond("claude-retry", relaunched)
     if SCENARIO == "health-repeat":

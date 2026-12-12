@@ -561,8 +561,7 @@ impl Actions {
                     row["host"] == "herdr" && crate::host::herdr_worker_live(row) == Ok(false);
                 // A restart before `wg done` would make the finished result stale.
                 let unsettled_done = if exited {
-                    crate::host::mailbox::Mailbox::at(e.dir)
-                        .unsettled_done(row)
+                    crate::host::mailbox::unsettled_completion(e.dir, row)
                         .map_err(|error| format!("cannot read the coordinator mail: {error}"))
                         .transpose()
                 } else {

@@ -381,18 +381,13 @@ impl Mailbox {
 
     /// The ID of a `worker_done` from the row's worker for its current job that
     /// `wg done` has not settled yet. A restart first would make it stale.
-    pub(crate) fn unsettled_done(&self, row: &Value) -> Result<Option<String>> {
+    fn unsettled_done(&self, row: &Value) -> Result<Option<String>> {
         let handled = self.handled()?;
         Ok(current_done(self.inbox()?, row, |id| {
             handled.get(id).is_none_or(|entry| {
                 entry.effect == Effect::Done && entry.state == EffectState::Acting
             })
         }))
-    }
-
-    /// The ID of such a `worker_done` that is still in this worker's outbox.
-    pub(crate) fn queued_done(&self, row: &Value) -> Result<Option<String>> {
-        Ok(current_done(self.messages("out")?, row, |_| true))
     }
 
     pub(crate) fn handled(&self) -> Result<BTreeMap<String, Handled>> {
@@ -533,6 +528,21 @@ pub(super) fn write_job(
     ))
 }
 
+/// The ID of a `worker_done` for the row's current job that the worker has
+/// queued or the coordinator has not settled with `wg done`.
+pub(crate) fn unsettled_completion(effort: &Path, row: &Value) -> Result<Option<String>> {
+    // Delivery copies the message to the coordinator inbox before it moves it
+    // out of the worker outbox, so this order cannot miss a moving message.
+    let queued = match row["path"].as_str() {
+        Some(path) => current_done(Mailbox::at(Path::new(path)).messages("out")?, row, |_| true),
+        None => None,
+    };
+    match queued {
+        Some(id) => Ok(Some(id)),
+        None => Mailbox::at(effort).unsettled_done(row),
+    }
+}
+
 fn current_done(
     messages: Vec<Message>,
     row: &Value,
@@ -597,10 +607,16 @@ mod tests {
         }
 
         let worker = tempfile::tempdir().unwrap();
-        let outbox = Mailbox::at(worker.path());
-        assert_eq!(outbox.queued_done(&row).unwrap(), None);
-        outbox.enqueue(&current).unwrap();
-        assert_eq!(outbox.queued_done(&row).unwrap().as_deref(), Some(id));
+        let mut row = row;
+        row["path"] = json!(worker.path());
+        assert_eq!(unsettled_completion(effort.path(), &row).unwrap(), None);
+        Mailbox::at(worker.path()).enqueue(&current).unwrap();
+        assert_eq!(
+            unsettled_completion(effort.path(), &row)
+                .unwrap()
+                .as_deref(),
+            Some(id)
+        );
     }
 
     #[test]

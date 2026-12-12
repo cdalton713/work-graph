@@ -144,12 +144,18 @@ def check(root, binary, settings):
         state = read(state_file)
         state.pop("agent")
         write(state_file, state)
+        starts = calls("agent", "start")
+        # Put the completion back in the worker outbox, as if its delivery had failed.
+        sent, = (path for path in (fixture.work / ".wg/mail/sent").glob("*.json")
+                 if read(path)["type"] == "worker_done")
+        (fixture.core / ".wg/mail/in" / sent.name).unlink()
+        sent.rename(fixture.work / ".wg/mail/out" / sent.name)
+        assert "wg done for it" in run(*dispatch, code=2)
         next_steps = run(*next_cmd)
         assert f"wg done {fixture.core} a --mail" in next_steps
         assert "the worker exited after worker_done" in next_steps
         assert f"run wg dispatch {fixture.core} a --run" not in next_steps
-        starts = calls("agent", "start")
-        assert "run wg done for it first" in run(*dispatch, code=2)
+        assert "wg done for it" in run(*dispatch, code=2)
         assert calls("agent", "start") == starts
 
     assert not service.errors, service.errors

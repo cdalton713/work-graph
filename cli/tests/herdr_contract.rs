@@ -480,6 +480,62 @@ fn coordinator_recovery_requires_the_original_launch_across_invocations() {
 }
 
 #[test]
+fn herdr_recovers_coordinator_and_replaces_health_check_after_claude_exit() {
+    for (scenario, test, case) in [
+        (
+            "coordinator-timeout",
+            "herdr_wake_recovery_fixture",
+            "RECOVERY_CASE",
+        ),
+        (
+            "health-repeat",
+            "herdr_health_repeat_fixture",
+            "HEALTH_STATE",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        marked_home(&fixture);
+        let dir = plan(fixture.home.path(), "core");
+        let output = fixture
+            .command(scenario, test, &dir)
+            .env("HERDR_ENV", "1")
+            .env(case, "done")
+            .env("CLAUDE_DOUBLE_INTERRUPT", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{scenario}: {output:?}");
+    }
+}
+
+#[test]
+fn herdr_stops_a_claude_worker_after_two_interrupts() {
+    let fixture = Fixture::new();
+    let dir = fixture.home.path().canonicalize().unwrap();
+    let output = fixture
+        .command("worker-double-interrupt", "herdr_stop_worker_fixture", &dir)
+        .env("CLAUDE_DOUBLE_INTERRUPT", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn herdr_stop_worker_fixture() {
+    if env::var("HERDR_FIXTURE").as_deref() != Ok("worker-double-interrupt") {
+        return;
+    }
+    let host = for_row(&json!({"host": "herdr"})).unwrap();
+    let request = json!({
+        "host": "herdr", "herdr_session": "wg-fixture", "agent_name": "wg-13579bdf0246",
+        "workspace": "w5", "path": env::var("FIXTURE_WORKTREE").unwrap(),
+        "agent": "claude", "prompt": "first prompt"
+    });
+    let binding = host.start_agent(&request).into_result().unwrap();
+    host.stop_worker(&binding).into_result().unwrap();
+    assert!(!host.ready_for_input(&binding));
+}
+
+#[test]
 fn herdr_wake_recovers_only_the_recorded_inactive_coordinator() {
     for case in [
         "done",

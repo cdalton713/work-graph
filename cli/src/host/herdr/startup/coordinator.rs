@@ -217,6 +217,13 @@ impl<'a> Coordinator<'a> {
                 self.target
                     .invoke(&["agent", "send-keys", self.pane(), "ctrl+c"])?;
                 interrupted = true;
+                thread::sleep(CLAUDE_INTERRUPT_DELAY);
+                if self.foreground_group()? == Some(group)
+                    && self.occupant()?.as_ref().is_some_and(eligible)
+                {
+                    self.target
+                        .invoke(&["agent", "send-keys", self.pane(), "ctrl+c"])?;
+                }
             } else if !interrupted {
                 return Ok(false);
             }

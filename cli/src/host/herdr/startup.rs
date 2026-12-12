@@ -6,6 +6,8 @@ pub(super) mod coordinator;
 pub(super) mod setup;
 use coordinator::Coordinator;
 
+const CLAUDE_INTERRUPT_DELAY: Duration = Duration::from_millis(300);
+
 /// The saved binding is filled with the tab and pane after herdr confirms them.
 /// The request adds a worktree path, agent kind, arguments, and optional first prompt.
 pub(super) fn start(request: &Value) -> Result<Value> {
@@ -214,6 +216,11 @@ fn stop_finished_health(
             )));
         }
         let sent = target.invoke(&["agent", "send-keys", &binding.name, "ctrl+c"]);
+        let sent = sent.and_then(|_| {
+            repeat_claude_interrupt(target, binding, &agent, |current| {
+                current["cwd"] == cwd && finished_health(current)
+            })
+        });
         thread::sleep(Duration::from_secs(2));
         current = target.agent(&binding.name)?;
         if current.is_none() {
@@ -225,6 +232,28 @@ fn stop_finished_health(
         "stop_unknown: herdr still lists the status check agent".into(),
         Some(binding.name.clone()),
     ))
+}
+
+fn repeat_claude_interrupt(
+    target: &Target,
+    binding: &Binding,
+    agent: &Value,
+    eligible: impl FnOnce(&Value) -> bool,
+) -> Result<()> {
+    if agent["agent"] != "claude" {
+        return Ok(());
+    }
+    let terminal = field(agent, "terminal_id")?;
+    thread::sleep(CLAUDE_INTERRUPT_DELAY);
+    if let Some(current) = target.agent(&binding.name)?
+        && binding.matches(&current)
+        && current["agent"] == "claude"
+        && current["terminal_id"] == terminal
+        && eligible(&current)
+    {
+        target.invoke(&["agent", "send-keys", &binding.name, "ctrl+c"])?;
+    }
+    Ok(())
 }
 
 fn location(tab: &Value, pane: &Value) -> Result<(String, String)> {
@@ -462,6 +491,7 @@ pub(super) fn stop(mut binding: Binding) -> Result<()> {
             ));
         }
         let sent = target.invoke(&["agent", "send-keys", &binding.name, "ctrl+c"]);
+        let sent = sent.and_then(|_| repeat_claude_interrupt(&target, &binding, &agent, |_| true));
         thread::sleep(Duration::from_secs(2));
         let Some(current) = target.agent(&binding.name)? else {
             return Ok(());

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 
 CAPTURES = json.loads(Path(__file__).with_name("captures.json").read_text())["captures"]
@@ -195,6 +196,19 @@ if COMMAND == ["agent", "read"]:
     respond(f"{AGENT_KIND}-dialog")
 
 if COMMAND == ["agent", "send-keys"]:
+    if os.environ.get("CLAUDE_DOUBLE_INTERRUPT") and TAIL[1:] == ["ctrl+c"]:
+        assert agent["agent"] == "claude"
+        assert TAIL[0] == (PANE if COORDINATOR else WORKER)
+        now = time.monotonic()
+        last = state.get("last_interrupt")
+        if last is not None and now - last <= 1:
+            assert now - last >= 0.3, "second interrupt arrived before the settling delay"
+            del state["agent"]
+            del state["last_interrupt"]
+        else:
+            state["last_interrupt"] = now
+        save()
+        respond("claude-escape")
     if SCENARIO == "health-repeat":
         assert TAIL == [WORKER, "ctrl+c"]
         assert agent["agent_status"] in ("idle", "done")

@@ -297,10 +297,11 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
         ("coordinator-name-lost", 3, 2, 1),
         ("coordinator-timeout", 3, 2, 1),
         ("coordinator-repeat-loss", 3, 2, 0),
-        ("coordinator-not-ready", 2, 1, 0),
+        ("coordinator-not-ready", 2, 2, 0),
         ("coordinator-record-error", 2, 1, 1),
         ("coordinator-stale-row", 2, 1, 1),
-        ("coordinator-prompt-lost", 2, 1, 2),
+        ("coordinator-prompt-lost", 3, 2, 2),
+        ("coordinator-prompt-unconfirmed", 2, 1, 1),
         ("coordinator-busy", 1, 0, 0),
         ("trust-overwritten", 1, 0, 0),
         ("other-dialog", 1, 0, 0),
@@ -912,14 +913,21 @@ fn herdr_start_fixture() {
             }
         }
         "coordinator-prompt-lost" => {
-            let pending = "coordinator first prompt is not sent yet";
+            let lost = "coordinator first prompt was not sent (prompt was not delivered); wg stopped the coordinator";
             assert!(
-                matches!(result, Outcome::Unconfirmed(ref text, _) if text.contains(pending)),
+                matches!(result, Outcome::Unconfirmed(ref text, _) if text.contains(lost)),
                 "{result:?}"
             );
-            assert_doctor_coordinator_failure(pending);
+            assert_doctor_coordinator_failure(lost);
             let binding = host.start_agent(&request).into_result().unwrap();
             assert!(host.ready_for_input(&binding));
+            assert!(doctor_coordinator_failures().is_empty());
+            assert_eq!(host.start_agent(&request).into_result().unwrap(), binding);
+        }
+        "coordinator-prompt-unconfirmed" => {
+            // The started turn proves delivery, so no stop and no second prompt.
+            let binding = result.into_result().unwrap();
+            assert!(!host.ready_for_input(&binding));
             assert!(doctor_coordinator_failures().is_empty());
             assert_eq!(host.start_agent(&request).into_result().unwrap(), binding);
         }

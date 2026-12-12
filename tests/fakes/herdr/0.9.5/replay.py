@@ -239,6 +239,12 @@ if COMMAND == ["agent", "send-keys"]:
         save()
         respond("claude-escape")
     if COORDINATOR:
+        if TAIL == [WORKER, "ctrl+c"]:
+            # wg stops a named coordinator that did not get its first prompt.
+            assert agent["name"] == WORKER and SCENARIO in ("coordinator-prompt-lost", "coordinator-not-ready")
+            del state["agent"]
+            save()
+            respond("claude-escape")
         if TAIL == [PANE, "ctrl+c"]:
             assert "name" not in agent
             del state["agent"]
@@ -272,6 +278,11 @@ if COMMAND == ["agent", "prompt"]:
         state["prompt_failed"] = True
         save()
         reject("fixture_prompt_error", "prompt was not delivered")
+    if SCENARIO == "coordinator-prompt-unconfirmed":
+        # herdr delivers the prompt, and the reply is lost.
+        agent["agent_status"] = "working"
+        save()
+        reject("fixture_reply_lost", "reply lost")
     print(json.dumps({"id": "cli:agent:prompt", "result": {"agent": agent, "type": "agent_prompted"}}))
     raise SystemExit(0)
 

@@ -102,6 +102,7 @@ pub(super) fn start(request: &Value) -> Result<Value> {
     binding.pane = Some(pane.clone());
     let coordinator = Coordinator::new(&target, &binding, kind, cwd, &record);
     let mut recovered = false;
+    let launched = std::cell::Cell::new(false);
     let result = (|| {
         if health_name(&binding.name)
             && let Some(agent) = target.agent(&binding.name)?
@@ -149,15 +150,15 @@ pub(super) fn start(request: &Value) -> Result<Value> {
                 command.extend(["-c", "check_for_update_on_startup=false"]);
             }
             command.extend(config.agent_args(kind).iter().map(String::as_str));
-            if let Some(prompt) = request["prompt"].as_str() {
-                match &coordinator {
-                    // A long first prompt keeps Claude working past the start
-                    // limit, and herdr then drops the name. Send it after readiness.
-                    Some(coordinator) => coordinator.hold_prompt()?,
-                    None => command.push(prompt),
-                }
+            // A long first prompt keeps Claude working past the start limit, and
+            // herdr then drops the name. A coordinator gets it after readiness.
+            if let Some(prompt) = request["prompt"].as_str()
+                && coordinator.is_none()
+            {
+                command.push(prompt);
             }
             confirm_empty(&target, &pane)?;
+            launched.set(true);
             let reply = target.json(&command, Duration::from_secs(65), true);
             if let Some(coordinator) = &coordinator {
                 let busy = reply
@@ -200,9 +201,11 @@ pub(super) fn start(request: &Value) -> Result<Value> {
             result => result,
         }
     })();
+    // Only the agent that this call launched gets the first prompt. An agent
+    // that was already running keeps its own turns.
     let result = match (&coordinator, request["prompt"].as_str()) {
-        (Some(coordinator), Some(prompt)) => {
-            result.and_then(|binding| coordinator.deliver_prompt(prompt).map(|()| binding))
+        (Some(coordinator), Some(prompt)) if launched.get() => {
+            result.and_then(|binding| coordinator.send_first_prompt(prompt).map(|()| binding))
         }
         _ => result,
     };

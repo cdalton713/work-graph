@@ -204,7 +204,7 @@ impl Target {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Binding {
     #[serde(rename = "herdr_session")]
     session: String,

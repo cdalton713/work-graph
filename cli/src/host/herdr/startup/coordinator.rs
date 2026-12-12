@@ -2,8 +2,7 @@ use super::*;
 use chrono::Utc;
 
 const NOT_READY: &str = "coordinator started without herdr readiness; wg cannot prompt it";
-const PROMPT_NOT_SENT: &str = "coordinator first prompt is not sent yet";
-const PROMPT_PENDING: &str = "prompt_pending";
+const PROMPT_NOT_SENT: &str = "coordinator first prompt was not sent";
 
 pub(super) struct Coordinator<'a> {
     target: &'a Target,
@@ -308,48 +307,37 @@ impl<'a> Coordinator<'a> {
         result
     }
 
-    /// Mark the first prompt as owed before a launch that leaves it out.
-    pub(super) fn hold_prompt(&self) -> Result<()> {
-        let mut record = self.read_record()?;
-        if record[PROMPT_PENDING] != true {
-            record[PROMPT_PENDING] = json!(true);
-            machine::save_state(self.record, &record).map_err(Error::unavailable)?;
-        }
-        Ok(())
-    }
-
-    /// Send the first prompt that a launch held back. A later start retries it
-    /// while it stays pending.
-    pub(super) fn deliver_prompt(&self, prompt: &str) -> Result<()> {
-        let mut record = self.read_record()?;
-        if record[PROMPT_PENDING] != true {
-            return Ok(());
-        }
-        let unconfirmed =
-            |reason: String| Error::Unconfirmed(reason, Some(self.binding.name.clone()));
-        let agent = self
-            .target
-            .agent(&self.binding.name)?
-            .filter(|agent| self.matches(agent));
-        if agent
+    /// Send the first prompt to the coordinator that this start launched. When
+    /// it cannot be sent, stop the coordinator: the next sender pass starts it
+    /// again with the prompt, and no prompt is ever sent twice.
+    pub(super) fn send_first_prompt(&self, prompt: &str) -> Result<()> {
+        let name = &self.binding.name;
+        let current =
+            || Ok::<_, Error>(self.target.agent(name)?.filter(|agent| self.matches(agent)));
+        let agent = current()?;
+        let detail = if agent
             .as_ref()
             .is_some_and(|agent| agent["interactive_ready"] != true)
         {
-            return Err(unconfirmed(NOT_READY.into()));
-        }
-        if !agent.as_ref().is_some_and(ready) {
-            return Err(unconfirmed(format!(
-                "{PROMPT_NOT_SENT} (the agent is not ready for input)"
-            )));
-        }
-        self.target
-            .invoke(&["agent", "prompt", &self.binding.name, prompt])
-            .map_err(|error| unconfirmed(format!("{PROMPT_NOT_SENT} ({})", reason(&error))))?;
-        record
-            .as_object_mut()
-            .expect("launch state")
-            .remove(PROMPT_PENDING);
-        machine::save_state(self.record, &record).map_err(Error::unavailable)
+            NOT_READY.to_owned()
+        } else if !agent.as_ref().is_some_and(ready) {
+            "the agent is not ready for input".to_owned()
+        } else {
+            match self.target.invoke(&["agent", "prompt", name, prompt]) {
+                Ok(_) => return Ok(()),
+                // A lost reply can hide a delivered prompt. A started turn proves it.
+                Err(_) if current()?.is_some_and(|agent| !inactive(&agent)) => return Ok(()),
+                Err(error) => reason(&error).to_owned(),
+            }
+        };
+        let stopped = match stop(self.binding.clone()) {
+            Ok(()) => "wg stopped the coordinator".to_owned(),
+            Err(error) => format!("wg could not stop the coordinator: {}", reason(&error)),
+        };
+        Err(Error::Unconfirmed(
+            format!("{PROMPT_NOT_SENT} ({detail}); {stopped}"),
+            Some(name.clone()),
+        ))
     }
 
     fn store_problem(&self, problem: Option<&str>) -> Result<()> {

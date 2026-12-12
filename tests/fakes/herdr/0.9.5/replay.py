@@ -277,14 +277,12 @@ if COMMAND == ["agent", "prompt"]:
     if SCENARIO == "coordinator-prompt-lost" and not state.get("prompt_failed"):
         state["prompt_failed"] = True
         save()
-        reject("fixture_prompt_error", "prompt was not delivered")
-    if SCENARIO == "coordinator-prompt-done":
-        # herdr delivers the prompt, the turn ends at once, and the reply is lost.
-        agent["state_change_seq"] += 2
-        save()
-        raise SystemExit(0)
+        reject("agent_not_ready", "agent is not ready")
+    if SCENARIO == "coordinator-prompt-failed":
+        # herdr may have written part of the prompt before this failure.
+        reject("agent_prompt_failed", "pty write failed")
     if SCENARIO == "coordinator-prompt-unconfirmed":
-        # herdr delivers the prompt, and the reply is lost.
+        # The reply is lost, and the agent starts a turn (maybe from other input).
         agent["agent_status"] = "working"
         save()
         raise SystemExit(0)

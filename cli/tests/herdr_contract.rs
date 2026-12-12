@@ -302,7 +302,7 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
         ("coordinator-stale-row", 2, 1, 1),
         ("coordinator-prompt-lost", 3, 2, 2),
         ("coordinator-prompt-unconfirmed", 2, 1, 1),
-        ("coordinator-prompt-done", 2, 1, 1),
+        ("coordinator-prompt-failed", 2, 1, 1),
         ("coordinator-prompt-foreign", 2, 1, 0),
         ("coordinator-prompt-unknown", 2, 1, 1),
         ("coordinator-busy", 1, 0, 0),
@@ -916,7 +916,7 @@ fn herdr_start_fixture() {
             }
         }
         "coordinator-prompt-lost" => {
-            let lost = "coordinator first prompt was not sent (prompt was not delivered); wg stopped the coordinator";
+            let lost = "coordinator first prompt was not sent (agent is not ready); wg stopped the coordinator";
             assert!(
                 matches!(result, Outcome::Unconfirmed(ref text, _) if text.contains(lost)),
                 "{result:?}"
@@ -927,13 +927,11 @@ fn herdr_start_fixture() {
             assert!(doctor_coordinator_failures().is_empty());
             assert_eq!(host.start_agent(&request).into_result().unwrap(), binding);
         }
-        "coordinator-prompt-done" => {
-            let binding = result.into_result().unwrap();
-            assert!(host.ready_for_input(&binding));
-            assert_eq!(host.start_agent(&request).into_result().unwrap(), binding);
-        }
-        "coordinator-prompt-unknown" => {
+        "coordinator-prompt-unknown"
+        | "coordinator-prompt-unconfirmed"
+        | "coordinator-prompt-failed" => {
             // No stop and no second prompt: either could repeat the first turn.
+            // A started turn is no proof, because other input can start one.
             let unknown = "coordinator first prompt was not sent (delivery is unknown";
             assert!(
                 matches!(result, Outcome::Unconfirmed(ref text, _) if text.contains(unknown)),
@@ -950,13 +948,6 @@ fn herdr_start_fixture() {
                 "{result:?}"
             );
             assert_doctor_coordinator_failure(foreign);
-        }
-        "coordinator-prompt-unconfirmed" => {
-            // The started turn proves delivery, so no stop and no second prompt.
-            let binding = result.into_result().unwrap();
-            assert!(!host.ready_for_input(&binding));
-            assert!(doctor_coordinator_failures().is_empty());
-            assert_eq!(host.start_agent(&request).into_result().unwrap(), binding);
         }
         "coordinator-busy" => {
             for result in [result, host.start_agent(&request)] {

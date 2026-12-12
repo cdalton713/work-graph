@@ -3,6 +3,12 @@ use chrono::Utc;
 
 const NOT_READY: &str = "coordinator started without herdr readiness; wg cannot prompt it";
 const PROMPT_NOT_SENT: &str = "coordinator first prompt was not sent";
+const PROMPT_REFUSALS: [&str; 4] = [
+    "agent_not_found",
+    "agent_blocked",
+    "agent_not_ready",
+    "empty_agent_prompt",
+];
 
 pub(super) struct Coordinator<'a> {
     target: &'a Target,
@@ -350,19 +356,16 @@ impl<'a> Coordinator<'a> {
         } else {
             match self.target.invoke(&["agent", "prompt", name, prompt]) {
                 Ok(_) => return Ok(()),
-                // herdr checks the agent before it writes the prompt, so a
-                // rejection is a confirmed refusal.
-                Err(Error::Rejected { reason, .. }) => reason,
+                // herdr 0.9.5 returns these codes only from checks that run
+                // before it writes to the pane.
+                Err(Error::Rejected { code, reason })
+                    if PROMPT_REFUSALS.contains(&code.as_str()) =>
+                {
+                    reason
+                }
+                // Any other failure may follow a partial or full write. A stop and
+                // a relaunch could repeat the first turn, so only report it.
                 Err(error) => {
-                    // Without a reply, the prompt may have arrived. A later state
-                    // change shows that it did. Otherwise report it: a stop and a
-                    // relaunch could send the prompt twice.
-                    let seq = |agent: &Value| agent["state_change_seq"].as_u64();
-                    if current().is_ok_and(|now| {
-                        now.is_some_and(|now| !inactive(&now) || seq(&now) > seq(&agent))
-                    }) {
-                        return Ok(());
-                    }
                     return Err(unsent(&format!(
                         "delivery is unknown: {}; wg neither stops nor prompts it again",
                         reason(&error)

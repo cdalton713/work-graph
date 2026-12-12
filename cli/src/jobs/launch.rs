@@ -1171,12 +1171,19 @@ pub(super) fn claim(
                 id,
                 json!({"removedLabelIds":labels.iter().map(|l|&l["id"]).collect::<Vec<_>>()}),
             );
-            // Release the mail only when the issue still shows the old claim.
+            // Release the mail only when the issue still has each label that
+            // the takeover tried to remove.
             let unchanged = removed.is_err()
                 && crate::workflow::snapshot(ctx.install, ctx.plan, &km)
                     .ok()
                     .and_then(|mut snap| snap.live.remove(id))
-                    .is_some_and(|issue| held(&issue).is_ok_and(|now| !now.is_empty()));
+                    .is_some_and(|issue| {
+                        held(&issue).is_ok_and(|now| {
+                            labels
+                                .iter()
+                                .all(|old| now.iter().any(|label| label["id"] == old["id"]))
+                        })
+                    });
             if !unchanged {
                 claim_mail.effect = None;
             }

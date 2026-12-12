@@ -61,6 +61,37 @@ struct Fixture {
     home: tempfile::TempDir,
 }
 
+/// Each fixture runs `wg` with its own HOME. Fail a test that records a fixture plan in the
+/// marker under the real HOME instead, where the herdr sender of this machine would read it.
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let Some(home) = env::var_os("HOME") else {
+            return;
+        };
+        let Ok(bytes) = fs::read(Path::new(&home).join(".local/state/work-graph/hosts.json"))
+        else {
+            return;
+        };
+        let marker: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let root = self.home.path().canonicalize().unwrap();
+        let leaked: Vec<&str> = marker["hosts"]
+            .as_object()
+            .into_iter()
+            .flat_map(|hosts| hosts.values())
+            .flat_map(|host| host["plans"].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .filter(|plan| Path::new(plan).starts_with(&root))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "the real hosts.json records fixture plans: {leaked:?}"
+        );
+    }
+}
+
 fn write_executable(path: &Path, contents: &[u8]) {
     fs::write(path, contents).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -224,7 +255,9 @@ fn herdr_health_install_creates_a_sibling_of_the_linked_core_at_its_head() {
         git(&health, &["rev-parse", "HEAD"]),
         git(&core, &["rev-parse", "HEAD"])
     );
-    let keymap = wg::state::load_keymap(&core).unwrap();
+    // `load_keymap` records hosted plans under the HOME of this test process, which is the real one.
+    let keymap: Value =
+        serde_json::from_slice(&fs::read(core.join(".wg/keymap.json")).unwrap()).unwrap();
     assert_eq!(keymap["run"]["effort"]["health_worktree"], json!(health));
 }
 

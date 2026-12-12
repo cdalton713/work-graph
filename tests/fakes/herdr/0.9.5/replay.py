@@ -118,9 +118,14 @@ if COMMAND[0] == "worktree":
             respond("worktree-create", created)
 
 if COMMAND == ["session", "list"]:
-    if SCENARIO.startswith("wake-unreadable"):
+    if SCENARIO.startswith("wake-unreadable") or state.get("session_list") == "unreadable":
         print("unparseable reply")
         raise SystemExit(0)
+    if state.get("session_list") == "connection-error":
+        def unreachable(reply):
+            for session in reply["sessions"]:
+                session.update(running=False, connection_error="Permission denied")
+        respond("sessions", unreachable)
     respond("sessions")
 
 if COMMAND == ["agent", "list"]:

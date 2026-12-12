@@ -984,12 +984,29 @@ fn herdr_start_fixture() {
             assert!(host.start_agent(&request).into_result().is_ok());
             assert_doctor_coordinator_failure(unknown);
 
-            // The problem applies only while the launched agent runs.
+            // The problem applies only while the launched process runs.
             let state_file = PathBuf::from(env::var_os("HOME").unwrap()).join("fixture-state.json");
-            let mut state: Value = serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
-            state.as_object_mut().unwrap().remove("agent");
-            fs::write(&state_file, state.to_string()).unwrap();
+            let edit = |change: &dyn Fn(&mut Value)| {
+                let mut state: Value =
+                    serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+                change(&mut state);
+                fs::write(&state_file, state.to_string()).unwrap();
+            };
+            let group = read_group(&state_file);
+            // A later process in the same shell has another foreground group.
+            edit(&|state| state["group"] = json!(group + 100));
             assert!(doctor_coordinator_failures().is_empty());
+            edit(&|state| state["group"] = json!(group));
+            assert_doctor_coordinator_failure(unknown);
+            edit(&|state| {
+                state.as_object_mut().unwrap().remove("agent");
+            });
+            assert!(doctor_coordinator_failures().is_empty());
+            // When herdr cannot be read, the problem stays.
+            for list in ["connection-error", "unreadable"] {
+                edit(&|state| state["session_list"] = json!(list));
+                assert_doctor_coordinator_failure(unknown);
+            }
         }
         "coordinator-prompt-foreign" => {
             let foreign = "coordinator first prompt was not sent (the launched agent is no longer in its pane)";
@@ -1057,6 +1074,11 @@ fn herdr_start_fixture() {
             assert_eq!(host.start_agent(&request).into_result().unwrap(), binding);
         }
     }
+}
+
+fn read_group(state_file: &Path) -> u64 {
+    let state: Value = serde_json::from_slice(&fs::read(state_file).unwrap()).unwrap();
+    state["group"].as_u64().unwrap()
 }
 
 fn assert_doctor_coordinator_failure(reason: &str) {

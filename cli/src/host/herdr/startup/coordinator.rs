@@ -3,6 +3,7 @@ use chrono::Utc;
 
 const NOT_READY: &str = "coordinator started without herdr readiness; wg cannot prompt it";
 const PROMPT_NOT_SENT: &str = "coordinator first prompt was not sent";
+const STOPPED: &str = "wg stopped the coordinator";
 const PROMPT_REFUSALS: [&str; 4] = [
     "agent_not_found",
     "agent_blocked",
@@ -374,31 +375,15 @@ impl<'a> Coordinator<'a> {
             }
         };
         let stopped = match stop(self.binding.clone()) {
-            Ok(()) => {
-                // The problem outlives this agent: doctor reports a problem with
-                // no launch until a later start launches the coordinator again.
-                self.forget_launch()?;
-                "wg stopped the coordinator".to_owned()
-            }
+            // Doctor keeps reporting this problem until a later start launches
+            // the coordinator again.
+            Ok(()) => STOPPED.to_owned(),
             Err(error) => format!("wg could not stop the coordinator: {}", reason(&error)),
         };
         Err(Error::Unconfirmed(
             format!("{PROMPT_NOT_SENT} ({detail}); {stopped}"),
             Some(name.clone()),
         ))
-    }
-
-    fn forget_launch(&self) -> Result<()> {
-        let mut record = self.read_record()?;
-        if record
-            .as_object_mut()
-            .expect("launch state")
-            .remove("launch")
-            .is_some()
-        {
-            machine::save_state(self.record, &record).map_err(Error::unavailable)?;
-        }
-        Ok(())
     }
 
     fn store_problem(&self, problem: Option<&str>) -> Result<()> {
@@ -428,16 +413,16 @@ fn reason(error: &Error) -> &str {
 }
 
 /// Report each recorded startup problem while it still applies. A problem
-/// whose launched agent (recorded pane and terminal) no longer runs in any
-/// running local session is stale: that coordinator is gone. Without a
-/// recorded launch, or when herdr cannot be read, the problem is reported.
+/// whose launched process (recorded pane, terminal and foreground process
+/// group) no longer runs in a running local session is stale: that
+/// coordinator is gone. A problem is reported when wg stopped the coordinator
+/// itself, when no launch is recorded, or when herdr cannot be read.
 pub(in crate::host::herdr) fn diagnostics() -> machine::Result<crate::diagnostics::Lines> {
     let files = match fs::read_dir(records_dir()?) {
         Ok(files) => files,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
-    let mut agents = None;
     let mut lines = Vec::new();
     for file in files {
         let path = file?.path();
@@ -448,28 +433,44 @@ pub(in crate::host::herdr) fn diagnostics() -> machine::Result<crate::diagnostic
         let Some(problem) = record["problem"].as_str() else {
             continue;
         };
-        let launch = &record["launch"];
-        if let (Some(terminal), Some(pane)) = (launch["terminal"].as_str(), launch["pane"].as_str())
-            && let Some(listed) = agents.get_or_insert_with(local_agents)
-            && !listed
-                .iter()
-                .any(|agent| agent["terminal_id"] == terminal && agent["pane_id"] == pane)
-        {
-            continue;
+        // Records of wg 0.9.6 keep the launch after wg stops the coordinator.
+        if problem.contains(STOPPED) || launch_runs(&record["launch"]) != Some(false) {
+            lines.push(("FAIL".into(), problem.into()));
         }
-        lines.push(("FAIL".into(), problem.into()));
     }
     lines.sort();
     Ok(lines)
 }
 
-/// The agents of every running local herdr session, or `None` when one cannot be read.
-fn local_agents() -> Option<Vec<Value>> {
-    let mut agents = Vec::new();
-    for (session, running) in session_inventory().ok()? {
-        if running {
-            agents.extend(Target::Session(session).agent_list().ok()?);
+/// Whether the recorded launch still runs; `None` when that is unknown.
+fn launch_runs(launch: &Value) -> Option<bool> {
+    let (Some(terminal), Some(pane)) = (launch["terminal"].as_str(), launch["pane"].as_str())
+    else {
+        return None;
+    };
+    let reply = Target::caller().read(&["session", "list", "--json"]).ok()?;
+    for session in array(&reply, "sessions").ok()? {
+        // herdr lists a session that it cannot reach as not running.
+        if !session["connection_error"].is_null() {
+            return None;
+        }
+        if session["running"] != true {
+            continue;
+        }
+        let target = Target::Session(field(session, "name").ok()?.into());
+        if target
+            .agent_list()
+            .ok()?
+            .iter()
+            .any(|agent| agent["terminal_id"] == terminal && agent["pane_id"] == pane)
+        {
+            // A later agent in the same shell shares the pane and terminal.
+            let Some(group) = launch["group"].as_u64() else {
+                return Some(true);
+            };
+            let info = process_info(&target, pane, READ_TIMEOUT).ok()?;
+            return Some(info["foreground_process_group_id"].as_u64() == Some(group));
         }
     }
-    Some(agents)
+    Some(false)
 }

@@ -278,6 +278,11 @@ if COMMAND == ["agent", "prompt"]:
         state["prompt_failed"] = True
         save()
         reject("fixture_prompt_error", "prompt was not delivered")
+    if SCENARIO == "coordinator-prompt-done":
+        # herdr delivers the prompt, the turn ends at once, and the reply is lost.
+        agent["state_change_seq"] += 2
+        save()
+        reject("fixture_reply_lost", "reply lost")
     if SCENARIO == "coordinator-prompt-unconfirmed":
         # herdr delivers the prompt, and the reply is lost.
         agent["agent_status"] = "working"
@@ -345,6 +350,9 @@ if COMMAND == ["agent", "start"]:
             if SCENARIO == "coordinator-record-error":
                 state["fail_process_info"] = True
             state["agent"] = agent
+            if SCENARIO == "coordinator-prompt-foreign":
+                # Another process takes the pane before wg sends the prompt.
+                state["agent"] = dict(agent, terminal_id="term_other")
             save()
         respond("claude-retry", relaunched)
     if SCENARIO == "health-repeat":

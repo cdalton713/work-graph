@@ -308,26 +308,49 @@ impl<'a> Coordinator<'a> {
     }
 
     /// Send the first prompt to the coordinator that this start launched. When
-    /// it cannot be sent, stop the coordinator: the next sender pass starts it
-    /// again with the prompt, and no prompt is ever sent twice.
-    pub(super) fn send_first_prompt(&self, prompt: &str) -> Result<()> {
+    /// it cannot be sent, stop that coordinator: the next sender pass starts it
+    /// again with the prompt, and no prompt is ever sent twice. `terminal` comes
+    /// from the launch reply; after a lost reply, the recorded launch gives it.
+    pub(super) fn send_first_prompt(&self, prompt: &str, terminal: Option<String>) -> Result<()> {
         let name = &self.binding.name;
+        let unsent = |detail: &str| {
+            Error::Unconfirmed(format!("{PROMPT_NOT_SENT} ({detail})"), Some(name.clone()))
+        };
+        let terminal = match terminal {
+            Some(terminal) => terminal,
+            None => match self.read_record()?["launch"]["terminal"].as_str() {
+                Some(terminal) => terminal.to_owned(),
+                None => return Err(unsent("wg cannot tell which agent it launched")),
+            },
+        };
+        // Only the launched process gets the prompt or the stop.
         let current =
-            || Ok::<_, Error>(self.target.agent(name)?.filter(|agent| self.matches(agent)));
-        let agent = current()?;
-        let detail = if agent
-            .as_ref()
-            .is_some_and(|agent| agent["interactive_ready"] != true)
-        {
+            || {
+                Ok::<_, Error>(self.target.agent(name)?.filter(|agent| {
+                    self.matches(agent) && agent["terminal_id"] == terminal.as_str()
+                }))
+            };
+        let Some(agent) = current().map_err(|error| unsent(reason(&error)))? else {
+            return Err(unsent("the launched agent is no longer in its pane"));
+        };
+        let detail = if agent["interactive_ready"] != true {
             NOT_READY.to_owned()
-        } else if !agent.as_ref().is_some_and(ready) {
+        } else if !ready(&agent) {
             "the agent is not ready for input".to_owned()
         } else {
             match self.target.invoke(&["agent", "prompt", name, prompt]) {
                 Ok(_) => return Ok(()),
-                // A lost reply can hide a delivered prompt. A started turn proves it.
-                Err(_) if current()?.is_some_and(|agent| !inactive(&agent)) => return Ok(()),
-                Err(error) => reason(&error).to_owned(),
+                Err(error) => {
+                    // A lost reply can hide a delivered prompt. A turn that started,
+                    // or any later state change, proves it.
+                    let seq = |agent: &Value| agent["state_change_seq"].as_u64();
+                    if current().is_ok_and(|now| {
+                        now.is_some_and(|now| !inactive(&now) || seq(&now) > seq(&agent))
+                    }) {
+                        return Ok(());
+                    }
+                    reason(&error).to_owned()
+                }
             }
         };
         let stopped = match stop(self.binding.clone()) {

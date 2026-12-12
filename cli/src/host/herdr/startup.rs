@@ -102,7 +102,8 @@ pub(super) fn start(request: &Value) -> Result<Value> {
     binding.pane = Some(pane.clone());
     let coordinator = Coordinator::new(&target, &binding, kind, cwd, &record);
     let mut recovered = false;
-    let launched = std::cell::Cell::new(false);
+    // The terminal of the agent that this call launched, once herdr names it.
+    let launched = std::cell::RefCell::new(None::<Option<String>>);
     let result = (|| {
         if health_name(&binding.name)
             && let Some(agent) = target.agent(&binding.name)?
@@ -158,7 +159,7 @@ pub(super) fn start(request: &Value) -> Result<Value> {
                 command.push(prompt);
             }
             confirm_empty(&target, &pane)?;
-            launched.set(true);
+            launched.replace(Some(None));
             let reply = target.json(&command, Duration::from_secs(65), true);
             if let Some(coordinator) = &coordinator {
                 let busy = reply
@@ -166,7 +167,10 @@ pub(super) fn start(request: &Value) -> Result<Value> {
                     .is_err_and(|error| error.code("agent_pane_busy"));
                 coordinator.observe_launch(recovered, busy);
             }
-            existing(&target, &binding, &reply?["result"]["agent"])
+            let reply = reply?;
+            let agent = &reply["result"]["agent"];
+            launched.replace(Some(agent["terminal_id"].as_str().map(String::from)));
+            existing(&target, &binding, agent)
         };
         let result = match launch(&access_args, recovered) {
             Err(error) if !recovered && error.code("agent_not_ready") => {
@@ -204,9 +208,12 @@ pub(super) fn start(request: &Value) -> Result<Value> {
     // Only the agent that this call launched gets the first prompt. An agent
     // that was already running keeps its own turns.
     let result = match (&coordinator, request["prompt"].as_str()) {
-        (Some(coordinator), Some(prompt)) if launched.get() => {
-            result.and_then(|binding| coordinator.send_first_prompt(prompt).map(|()| binding))
-        }
+        (Some(coordinator), Some(prompt)) if let Some(terminal) = launched.into_inner() => result
+            .and_then(|binding| {
+                coordinator
+                    .send_first_prompt(prompt, terminal)
+                    .map(|()| binding)
+            }),
         _ => result,
     };
     let lost_name = result

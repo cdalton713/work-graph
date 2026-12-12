@@ -142,8 +142,9 @@ pub fn worktree_root(dir: &Path) -> io::Result<()> {
 
 /// The `.wg` folder of the effort whose worktree root is `dir`. On the first use in a
 /// process, move the effort files of an older wg from the root into the folder, and add
-/// `.wg/` to the repository's `.gitignore` when the folder exists. A `dir` that is the
-/// folder itself gets no move and no `.gitignore` line ([`worktree_root`]).
+/// `.wg/` to the repository's `.gitignore` when the folder exists. These steps are
+/// skipped for directories inside repository state and for the folder itself
+/// ([`worktree_root`]).
 pub fn files(dir: &Path) -> PathBuf {
     let folder = dir.join(FOLDER);
     if !seen(dir)
@@ -172,8 +173,17 @@ fn legacy(dir: &Path) -> bool {
         .any(|f| fs::symlink_metadata(dir.join(f)).is_ok())
 }
 
+fn repository_root(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|p| p.join(".git").exists())
+}
+
+fn inside_repository_state(dir: &Path, root: &Path) -> bool {
+    dir.strip_prefix(root)
+        .is_ok_and(|relative| relative.iter().any(|part| part == FOLDER))
+}
+
 fn migrate(dir: &Path) -> io::Result<()> {
-    if !legacy(dir) {
+    if !legacy(dir) || repository_root(dir).is_some_and(|root| inside_repository_state(dir, root)) {
         return Ok(());
     }
     // An older wg locks the root folder for each change; hold the same lock for the move.
@@ -227,9 +237,12 @@ fn ignore(dir: &Path) -> io::Result<()> {
     if !dir.join(FOLDER).is_dir() {
         return Ok(());
     }
-    let Some(root) = dir.ancestors().find(|p| p.join(".git").exists()) else {
+    let Some(root) = repository_root(dir) else {
         return Ok(());
     };
+    if inside_repository_state(dir, root) {
+        return Ok(());
+    }
     let path = root.join(".gitignore");
     let prefix = dir
         .strip_prefix(root)
@@ -470,6 +483,52 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.join(".gitignore")).unwrap(),
             "/.wg\n"
+        );
+    }
+
+    #[test]
+    fn directories_inside_effort_state_keep_legacy_files_and_gitignore() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        let gitignore = root.join(".gitignore");
+        fs::write(&gitignore, ".wg/\n").unwrap();
+
+        let reader = root.join(".wg/reviewers/reader");
+        let reader_folder = reader.join(".wg");
+        fs::create_dir_all(&reader_folder).unwrap();
+        fs::write(reader.join("plan.json"), "{}").unwrap();
+        assert_eq!(super::files(&reader), reader_folder);
+        assert!(reader.join("plan.json").is_file());
+        assert!(!reader_folder.join("plan.json").exists());
+        assert_eq!(fs::read_to_string(&gitignore).unwrap(), ".wg/\n");
+
+        let writer = root.join("effort/.wg/reviewers/writer");
+        fs::create_dir_all(&writer).unwrap();
+        fs::write(writer.join("plan.json"), "{}").unwrap();
+        let writer_folder = files_for_write(&writer).unwrap();
+        assert_eq!(writer_folder, writer.join(".wg"));
+        assert!(writer_folder.is_dir());
+        assert!(writer.join("plan.json").is_file());
+        assert!(!writer_folder.join("plan.json").exists());
+        assert_eq!(fs::read_to_string(&gitignore).unwrap(), ".wg/\n");
+    }
+
+    #[test]
+    fn a_subfolder_effort_adds_a_scoped_gitignore_line() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        let dir = root.join("effort");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("plan.json"), "{}").unwrap();
+
+        let folder = super::files(&dir);
+        assert!(folder.join("plan.json").is_file());
+        assert!(!dir.join("plan.json").exists());
+        assert_eq!(
+            fs::read_to_string(root.join(".gitignore")).unwrap(),
+            "/effort/.wg/\n"
         );
     }
 

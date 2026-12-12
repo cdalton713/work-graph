@@ -488,7 +488,9 @@ file unchanged when the path is already trusted, and refuses when `projects` is 
 passes `-c projects={"<path>"={trust_level=...}}` on the command line.
 
 `host/fill/trust.rs` scopes trust to the canonical worktree path for every worker that `wg` starts on a non-Orca host.
-If local canonicalization fails, it uses the given path. Remote starts use the path resolved on the worker's machine.
+If local canonicalization fails, it uses the given path. For a remote Claude worker, the trust entry uses the path
+resolved on the worker's machine. For a remote Codex worker, the caller must supply the canonical remote path
+because the trust key uses the request path as given.
 
 *   **Claude:** find the config file (`$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`) on the machine
     that runs the worker. Under an exclusive lock on a sibling lock file, read it, set
@@ -498,6 +500,8 @@ If local canonicalization fails, it uses the given path. Remote starts use the p
     --path <path>`.
 *   **Codex:** pass `-c projects={"<path>"={trust_level="trusted"}}` as agent arguments for this start only.
     Pass `-c check_for_update_on_startup=false` to skip the startup update prompt.
+    Without an approval-free `agent_args.codex` setting, a herdr Codex worker stops at the first Git commit in a
+    linked worktree.
 *   **Other kinds:** refuse the start with "no trust rule for agent <kind>" until a rule exists.
 *   **No global bypass.** `wg` never passes a flag that skips trust or permission checks for all folders.
     This rule applies to the flags `wg` selects on its own. The human's `agent_args` may contain such a flag.

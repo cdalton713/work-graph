@@ -386,8 +386,8 @@ For herdr, `wg doctor` shows the configured launch arguments. A herdr Codex
 worker needs an approval-free `agent_args.codex` setting to commit in a linked
 worktree. Without it, the worker stops at the first Git commit. For example,
 `"agent_args": {"codex": ["--dangerously-bypass-approvals-and-sandbox"]}`
-disables approvals and sandboxing, as does the Orca setting that bypasses
-approvals.
+disables approvals and sandboxing. This is the same as Orca's setting that
+bypasses approvals.
 
 A workspace's key comes from `LINEAR_<ID>_API_KEY`, then the `key_env` names, then the private file
 `~/.config/work-graph/<id>-linear-api-key` (mode 600). Keys never go in the config.

@@ -85,3 +85,64 @@ fn trust_claude(config: &Path, path: &Path) -> machine::Result<()> {
     project.insert("hasTrustDialogAccepted".into(), Value::Bool(true));
     machine::save_state(config, &doc)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn arguments_use_canonical_paths_or_fall_back_to_missing_paths() {
+        const FIXTURE: &str = "WG_TRUST_FIXTURE_DIR";
+        let Some(root) = env::var_os(FIXTURE).map(PathBuf::from) else {
+            // Isolate the Claude config from the user's files and other tests.
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "host::fill::trust::tests::arguments_use_canonical_paths_or_fall_back_to_missing_paths",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("HOME", &root)
+                .env("CLAUDE_CONFIG_DIR", &root)
+                .env(FIXTURE, &root)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "{}\n{}",
+                stdout,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        let canonical = root.join("worktree");
+        let link = root.join("worktree link");
+        let missing = root.join("missing worktree");
+        fs::create_dir(&canonical).unwrap();
+        symlink(&canonical, &link).unwrap();
+
+        for (input, expected) in [(&link, &canonical), (&missing, &missing)] {
+            let key = format!(
+                r#"projects={{{}={{trust_level="trusted"}}}}"#,
+                json!(expected)
+            );
+            assert_eq!(arguments("codex", input, None).unwrap(), ["-c", &key]);
+            assert!(arguments("claude", input, None).unwrap().is_empty());
+        }
+
+        let config: Value =
+            serde_json::from_slice(&fs::read(root.join(".claude.json")).unwrap()).unwrap();
+        assert_eq!(
+            config["projects"],
+            json!({
+                canonical.to_str().unwrap(): {"hasTrustDialogAccepted": true},
+                missing.to_str().unwrap(): {"hasTrustDialogAccepted": true}
+            })
+        );
+    }
+}

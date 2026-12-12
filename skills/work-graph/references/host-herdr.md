@@ -15,7 +15,8 @@ coordinator, and health starts. `wg doctor` shows the arguments in use.
 A herdr Codex worker needs an approval-free `agent_args.codex` setting to
 commit in a linked worktree. Without it, the worker stops at the first Git
 commit. For example, `--dangerously-bypass-approvals-and-sandbox` disables
-approvals and sandboxing, as does the Orca setting that bypasses approvals.
+approvals and sandboxing. This is the same as Orca's setting that bypasses
+approvals.
 
 ## Dispatch and follow-up jobs
 

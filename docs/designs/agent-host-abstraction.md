@@ -638,8 +638,11 @@ Considered.
     `wg health --due` prechecks (section 4 included) for each such schedule. On `start`, it calls
     `Host::start_agent` in the core (or health) worktree's workspace, creating the workspace first when there is
     none, with the name of section 6 and today's prompt text (`automation/manage.rs::autostart_prompt`,
-    `health_prompt`) as the first prompt. `wg autostart --install` and `wg health --install` refuse for an effort
-    that is not under `tick_roots`, because no sender pass would see it.
+    `health_prompt`) as the first prompt. On herdr, a Claude coordinator starts without that prompt, and the adapter
+    sends it with `herdr agent prompt` after `agent start` reports readiness: herdr binds the requested name only at
+    readiness, and a long first prompt keeps Claude working past the start limit. The coordinator's startup record
+    keeps the prompt pending until it is sent, so a later start sends it once. `wg autostart --install` and
+    `wg health --install` refuse for an effort that is not under `tick_roots`, because no sender pass would see it.
 *   **The host server.** A duty or a sender pass calls `Host::ensure_running(binding)` first. For herdr, a session
     that is not running is started headless (`herdr --session <s> server`, detached, the way the spike started
     it), and the sender logs that it did. If the start

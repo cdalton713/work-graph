@@ -291,26 +291,27 @@ fn herdr_starts_codex_with_trust_and_updates_disabled_in_a_plain_folder() {
 
 #[test]
 fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
-    for (scenario, launches, cancel) in [
-        ("lost", 1, 0),
-        ("trust", 2, 1),
-        ("coordinator-name-lost", 3, 2),
-        ("coordinator-timeout", 3, 2),
-        ("coordinator-repeat-loss", 3, 2),
-        ("coordinator-not-ready", 2, 1),
-        ("coordinator-record-error", 2, 1),
-        ("coordinator-stale-row", 2, 1),
-        ("coordinator-busy", 1, 0),
-        ("trust-overwritten", 1, 0),
-        ("other-dialog", 1, 0),
-        ("codex", 1, 0),
-        ("codex-dialog", 2, 2),
-        ("malformed-config", 0, 0),
-        ("trusted", 1, 0),
-        ("remote", 1, 0),
-        ("setup-failure", 0, 0),
-        ("malformed", 0, 0),
-        ("unknown-state", 0, 0),
+    for (scenario, launches, cancel, prompts) in [
+        ("lost", 1, 0, 0),
+        ("trust", 2, 1, 0),
+        ("coordinator-name-lost", 3, 2, 1),
+        ("coordinator-timeout", 3, 2, 1),
+        ("coordinator-repeat-loss", 3, 2, 0),
+        ("coordinator-not-ready", 2, 1, 0),
+        ("coordinator-record-error", 2, 1, 1),
+        ("coordinator-stale-row", 2, 1, 1),
+        ("coordinator-prompt-lost", 2, 1, 2),
+        ("coordinator-busy", 1, 0, 0),
+        ("trust-overwritten", 1, 0, 0),
+        ("other-dialog", 1, 0, 0),
+        ("codex", 1, 0, 0),
+        ("codex-dialog", 2, 2, 0),
+        ("malformed-config", 0, 0, 0),
+        ("trusted", 1, 0, 0),
+        ("remote", 1, 0, 0),
+        ("setup-failure", 0, 0, 0),
+        ("malformed", 0, 0, 0),
+        ("unknown-state", 0, 0, 0),
     ] {
         let fixture = Fixture::new();
         let dir = fixture.home.path().canonicalize().unwrap();
@@ -405,6 +406,7 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
             }
         }
         assert_eq!(calls_to("agent", "send-keys"), cancel, "{scenario}");
+        assert_eq!(calls_to("agent", "prompt"), prompts, "{scenario}");
         assert_eq!(calls_to("agent", "rename"), 0, "{scenario}");
         assert!(calls_to("tab", "create") <= 1, "{scenario}");
         if scenario == "malformed-config" {
@@ -908,6 +910,18 @@ fn herdr_start_fixture() {
                 assert!(host.ready_for_input(&binding));
                 assert!(doctor_coordinator_failures().is_empty());
             }
+        }
+        "coordinator-prompt-lost" => {
+            let pending = "coordinator first prompt is not sent yet";
+            assert!(
+                matches!(result, Outcome::Unconfirmed(ref text, _) if text.contains(pending)),
+                "{result:?}"
+            );
+            assert_doctor_coordinator_failure(pending);
+            let binding = host.start_agent(&request).into_result().unwrap();
+            assert!(host.ready_for_input(&binding));
+            assert!(doctor_coordinator_failures().is_empty());
+            assert_eq!(host.start_agent(&request).into_result().unwrap(), binding);
         }
         "coordinator-busy" => {
             for result in [result, host.start_agent(&request)] {

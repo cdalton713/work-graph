@@ -2,6 +2,8 @@ use super::*;
 use chrono::Utc;
 
 const NOT_READY: &str = "coordinator started without herdr readiness; wg cannot prompt it";
+const PROMPT_NOT_SENT: &str = "coordinator first prompt is not sent yet";
+const PROMPT_PENDING: &str = "prompt_pending";
 
 pub(super) struct Coordinator<'a> {
     target: &'a Target,
@@ -273,7 +275,7 @@ impl<'a> Coordinator<'a> {
                         })
                     })
                 };
-                if !readiness && !anonymous() {
+                if !readiness && !detail.starts_with(PROMPT_NOT_SENT) && !anonymous() {
                     return result;
                 }
                 let detail = if readiness && detail != NOT_READY {
@@ -304,6 +306,58 @@ impl<'a> Coordinator<'a> {
             );
         }
         result
+    }
+
+    /// Mark the first prompt as owed before a launch that leaves it out.
+    pub(super) fn hold_prompt(&self) -> Result<()> {
+        let mut record = self.read_record()?;
+        if record[PROMPT_PENDING] != true {
+            record[PROMPT_PENDING] = json!(true);
+            machine::save_state(self.record, &record).map_err(Error::unavailable)?;
+        }
+        Ok(())
+    }
+
+    /// Send the first prompt that a launch held back. A later start retries it
+    /// while it stays pending.
+    pub(super) fn deliver_prompt(&self, prompt: &str) -> Result<()> {
+        let mut record = self.read_record()?;
+        if record[PROMPT_PENDING] != true {
+            return Ok(());
+        }
+        let agent = self
+            .target
+            .agent(&self.binding.name)?
+            .filter(|agent| self.matches(agent));
+        if agent
+            .as_ref()
+            .is_some_and(|agent| agent["interactive_ready"] != true)
+        {
+            return Err(Error::Unconfirmed(
+                NOT_READY.into(),
+                Some(self.binding.name.clone()),
+            ));
+        }
+        if !agent.as_ref().is_some_and(ready) {
+            return Err(Error::Unconfirmed(
+                format!("{PROMPT_NOT_SENT} (the agent is not ready for input)"),
+                Some(self.binding.name.clone()),
+            ));
+        }
+        if let Err(error) = self
+            .target
+            .invoke(&["agent", "prompt", &self.binding.name, prompt])
+        {
+            return Err(Error::Unconfirmed(
+                format!("{PROMPT_NOT_SENT} ({})", reason(&error)),
+                Some(self.binding.name.clone()),
+            ));
+        }
+        record
+            .as_object_mut()
+            .expect("launch state")
+            .remove(PROMPT_PENDING);
+        machine::save_state(self.record, &record).map_err(Error::unavailable)
     }
 
     fn store_problem(&self, problem: Option<&str>) -> Result<()> {

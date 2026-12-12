@@ -264,10 +264,22 @@ if COMMAND == ["agent", "send-keys"]:
     save()
     respond("codex-ctrl-c" if CODEX_DIALOG else "claude-escape")
 
+if COMMAND == ["agent", "prompt"]:
+    assert COORDINATOR and TAIL == [WORKER, "first prompt"], TAIL
+    assert agent and agent.get("name") == WORKER and agent.get("interactive_ready") is True
+    assert agent["agent_status"] in ("idle", "done")
+    if SCENARIO == "coordinator-prompt-lost" and not state.get("prompt_failed"):
+        state["prompt_failed"] = True
+        save()
+        reject("fixture_prompt_error", "prompt was not delivered")
+    print(json.dumps({"id": "cli:agent:prompt", "result": {"agent": agent, "type": "agent_prompted"}}))
+    raise SystemExit(0)
+
 if COMMAND == ["agent", "start"]:
     assert not agent, "started a second agent"
     assert TAIL[:8] == [WORKER, "--kind", TAIL[2], "--pane", PANE, "--timeout", "60000", "--"]
-    assert TAIL[-1] == "first prompt"
+    # A coordinator start leaves its first prompt for `agent prompt` after readiness.
+    assert ("first prompt" not in TAIL) if COORDINATOR else TAIL[-1] == "first prompt"
     assert TARGET == (["--machine", "remote"] if SCENARIO == "remote" else ["--session", "wg-fixture"])
     kind = TAIL[2]
     if kind == "codex":

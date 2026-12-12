@@ -150,7 +150,12 @@ pub(super) fn start(request: &Value) -> Result<Value> {
             }
             command.extend(config.agent_args(kind).iter().map(String::as_str));
             if let Some(prompt) = request["prompt"].as_str() {
-                command.push(prompt);
+                match &coordinator {
+                    // A long first prompt keeps Claude working past the start
+                    // limit, and herdr then drops the name. Send it after readiness.
+                    Some(coordinator) => coordinator.hold_prompt()?,
+                    None => command.push(prompt),
+                }
             }
             confirm_empty(&target, &pane)?;
             let reply = target.json(&command, Duration::from_secs(65), true);
@@ -195,6 +200,12 @@ pub(super) fn start(request: &Value) -> Result<Value> {
             result => result,
         }
     })();
+    let result = match (&coordinator, request["prompt"].as_str()) {
+        (Some(coordinator), Some(prompt)) => {
+            result.and_then(|binding| coordinator.deliver_prompt(prompt).map(|()| binding))
+        }
+        _ => result,
+    };
     let lost_name = result
         .as_ref()
         .is_err_and(|error| error.code("agent_name_not_found"));

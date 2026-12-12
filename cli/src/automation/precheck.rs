@@ -536,7 +536,7 @@ fn hosted_wake(
     if repaired {
         save_state(&wake, &state)?;
     }
-    let alive: HashSet<_> = match crate::host::coordinator_paths(now) {
+    let paths: Vec<_> = match crate::host::coordinator_paths(now) {
         Ok(paths) => paths.into_iter().filter_map(plan_path).collect(),
         Err(host) => {
             for reservation in reservations.values_mut() {
@@ -552,9 +552,35 @@ fn hosted_wake(
             }));
         }
     };
-    reservations.retain(|dir, entry| !alive.contains(dir) && !entry.expired(now));
+    let alive: HashSet<_> = paths.iter().collect();
+    let herdr_caller = crate::host::for_caller().name() == "herdr";
+    let recoverable_launch_ms = |dir: &Path| {
+        if herdr_caller && paths.iter().filter(|path| *path == dir).take(2).count() == 1 {
+            crate::host::herdr_recoverable_launch_ms(dir)
+        } else {
+            None
+        }
+    };
+    let here_launch_ms = recoverable_launch_ms(&here);
+    let recover_here = here_launch_ms.is_some();
+    reservations.retain(|dir, entry| {
+        // The observed launch settles its original reservation. A later
+        // reservation can be a recovery that has not replaced the agent yet.
+        !entry.expired(now)
+            && (!alive.contains(dir)
+                || (entry.host == "herdr"
+                    && if dir == &here {
+                        here_launch_ms
+                    } else {
+                        recoverable_launch_ms(dir)
+                    }
+                    .is_some_and(|launch_ms| {
+                        DateTime::parse_from_rfc3339(&entry.at)
+                            .is_ok_and(|at| at.timestamp_millis() > launch_ms)
+                    })))
+    });
     save_state(&path, &json!(reservations))?;
-    if alive.contains(&here) {
+    if alive.contains(&here) && !recover_here {
         return Ok(Decision::Skip(
             "a coordinator agent runs in this worktree".into(),
         ));
@@ -562,7 +588,8 @@ fn hosted_wake(
     if let Some(reservation) = reservations.get(&here) {
         return Ok(Decision::Skip(reservation.pending()));
     }
-    if alive.len() + reservations.len() >= 2 {
+    // Recovery replaces the live agent for this plan in its own pane.
+    if alive.len() - usize::from(recover_here) + reservations.len() >= 2 {
         return Ok(Decision::Skip(
             "coordinators and pending starts fill the machine limit (2)".into(),
         ));
@@ -643,8 +670,17 @@ pub fn due(
     let row = &km["run"]["effort"];
     if let Some(path) = row["health_worktree"].as_str() {
         let path = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path))?;
-        match crate::host::for_caller().live_coordinators().into_result() {
-            Ok(alive) if alive.items.iter().any(|agent_path| agent_path == &path) => {
+        let caller = crate::host::for_caller();
+        let live = if caller.name() == "herdr" {
+            crate::host::herdr_live_health_paths().into_result()
+        } else {
+            caller
+                .live_coordinators()
+                .into_result()
+                .map(|alive| alive.items)
+        };
+        match live {
+            Ok(paths) if paths.contains(&path) => {
                 return Ok(Decision::Skip("a status check agent runs".into()));
             }
             Err(e) => return Ok(unavailable(e)),

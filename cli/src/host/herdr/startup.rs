@@ -99,6 +99,14 @@ pub(super) fn start(request: &Value) -> Result<Value> {
     let coordinator = Coordinator::new(&target, &binding, kind, cwd, &record);
     let mut recovered = false;
     let result = (|| {
+        if health_name(&binding.name)
+            && let Some(agent) = target.agent(&binding.name)?
+            && binding.matches(&agent)
+            && agent["cwd"] == cwd
+            && inactive(&agent)
+        {
+            stop_finished_health(&target, &binding, cwd, &agent)?;
+        }
         if let Some(agent) = target.agent(&binding.name)? {
             return existing(&target, &binding, &agent);
         }
@@ -187,6 +195,42 @@ pub(super) fn start(request: &Value) -> Result<Value> {
         Some(coordinator) => coordinator.finish(result, recovered || lost_name),
         None => result,
     }
+}
+
+fn stop_finished_health(
+    target: &Target,
+    binding: &Binding,
+    cwd: &str,
+    previous: &Value,
+) -> Result<()> {
+    let terminal = field(previous, "terminal_id")?;
+    let mut current = target.agent(&binding.name)?;
+    for _ in 0..4 {
+        let Some(agent) = current else {
+            return Ok(());
+        };
+        if !binding.matches(&agent)
+            || agent["cwd"] != cwd
+            || agent["terminal_id"] != terminal
+            || !finished_health(&agent)
+        {
+            return Err(Error::Refused(format!(
+                "agent step: status check {} changed before replacement",
+                binding.name
+            )));
+        }
+        let sent = target.invoke(&["agent", "send-keys", &binding.name, "ctrl+c"]);
+        thread::sleep(Duration::from_secs(2));
+        current = target.agent(&binding.name)?;
+        if current.is_none() {
+            return Ok(());
+        }
+        sent?;
+    }
+    Err(Error::Unconfirmed(
+        "stop_unknown: herdr still lists the status check agent".into(),
+        Some(binding.name.clone()),
+    ))
 }
 
 fn location(tab: &Value, pane: &Value) -> Result<(String, String)> {

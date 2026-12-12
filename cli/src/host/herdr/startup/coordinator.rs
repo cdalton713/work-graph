@@ -2,7 +2,6 @@ use super::*;
 use chrono::Utc;
 
 const NOT_READY: &str = "coordinator started without herdr readiness; wg cannot prompt it";
-const LAUNCH_MAX_AGE: i64 = 10 * 60;
 
 pub(super) struct Coordinator<'a> {
     target: &'a Target,
@@ -13,6 +12,65 @@ pub(super) struct Coordinator<'a> {
 
 pub(super) fn records_dir() -> machine::Result<PathBuf> {
     Ok(machine::home()?.join(".local/state/work-graph/herdr-start"))
+}
+
+pub(in crate::host::herdr) fn recoverable_launch_ms(
+    target: &Target,
+    agent: &Value,
+    cwd: &str,
+) -> Result<Option<i64>> {
+    if agent["agent"] != "claude" || !agent["name"].is_null() || !inactive(agent) {
+        return Ok(None);
+    }
+    let Target::Session(session) = target else {
+        return Ok(None);
+    };
+    let name = Herdr.agent_name("coordinator", cwd);
+    // The startup lock and launch record are keyed by session, machine and name.
+    let key = format!(
+        "{:x}",
+        Sha256::digest(json!([session, null, name]).to_string())
+    );
+    let path = records_dir()
+        .map_err(Error::unavailable)?
+        .join(key)
+        .with_extension("json");
+    let record = machine::read_state(&path).map_err(Error::unavailable)?;
+    let pane = field(agent, "pane_id")?;
+    let launch = &record["launch"];
+    if launch["recovered"] != false || launch["pane"] != pane {
+        return Ok(None);
+    }
+    let workspace = field(agent, "workspace_id")?;
+    let Some((tab, pane)) = find_tab(target, workspace, &name)? else {
+        return Ok(None);
+    };
+    let binding = Binding {
+        session: session.clone(),
+        machine: None,
+        name,
+        workspace: Some(workspace.into()),
+        tab: Some(tab),
+        pane: Some(pane),
+    };
+    let coordinator = Coordinator {
+        target,
+        binding: &binding,
+        cwd,
+        record: &path,
+    };
+    if coordinator.launch_group(launch).is_some()
+        && coordinator.matches_launch(agent, launch)
+        && coordinator.foreground_group()? == launch["group"].as_u64()
+    {
+        // Older records only identify the launch second. A reservation in
+        // that second might belong to the original launch.
+        Ok(launch["at_ms"]
+            .as_i64()
+            .or_else(|| launch["at"].as_i64()?.checked_mul(1000)?.checked_add(999)))
+    } else {
+        Ok(None)
+    }
 }
 
 impl<'a> Coordinator<'a> {
@@ -48,7 +106,20 @@ impl<'a> Coordinator<'a> {
             && agent["pane_id"] == self.pane()
             && agent["tab_id"].as_str() == self.binding.tab.as_deref()
             && agent["workspace_id"].as_str() == self.binding.workspace.as_deref()
-            && agent["cwd"] == self.cwd
+            && cwd_matches(self.target, &agent["cwd"], Path::new(self.cwd))
+    }
+
+    fn launch_group(&self, launch: &Value) -> Option<u64> {
+        launch["group"]
+            .as_u64()
+            .filter(|_| launch["pane"] == self.pane() && launch["cwd"] == self.cwd)
+    }
+
+    fn matches_launch(&self, agent: &Value, launch: &Value) -> bool {
+        self.matches(agent)
+            && agent["name"].is_null()
+            && agent["terminal_id"].is_string()
+            && agent["terminal_id"] == launch["terminal"]
     }
 
     fn foreground_group(&self) -> Result<Option<u64>> {
@@ -62,7 +133,8 @@ impl<'a> Coordinator<'a> {
                 .as_array()
                 .is_some_and(|processes| {
                     processes.iter().any(|process| {
-                        process["pid"].as_u64() == Some(*group) && process["cwd"] == self.cwd
+                        process["pid"].as_u64() == Some(*group)
+                            && cwd_matches(self.target, &process["cwd"], Path::new(self.cwd))
                     })
                 })
         }))
@@ -93,9 +165,11 @@ impl<'a> Coordinator<'a> {
             let mut record = self.read_record()?;
             // The replacement inherits the consumed attempt. Another name
             // loss on that process must be reported rather than restarted.
+            let now = Utc::now();
             record["launch"] = json!({
                 "terminal": terminal, "group": group, "pane": self.pane(),
-                "cwd": self.cwd, "at": Utc::now().timestamp(), "recovered": recovered
+                "cwd": self.cwd, "at": now.timestamp(), "at_ms": now.timestamp_millis(),
+                "recovered": recovered
             });
             machine::save_state(self.record, &record).map_err(Error::unavailable)?;
         }
@@ -112,26 +186,12 @@ impl<'a> Coordinator<'a> {
 
     pub(super) fn recover(&self) -> Result<bool> {
         let mut record = self.read_record()?;
-        let launch = &record["launch"];
-        let Some(group) = launch["group"].as_u64().filter(|_| {
-            launch["pane"] == self.pane()
-                && launch["cwd"] == self.cwd
-                && launch["at"].as_i64().is_some_and(|at| {
-                    (0..LAUNCH_MAX_AGE).contains(&Utc::now().timestamp().saturating_sub(at))
-                })
-        }) else {
+        let launch = record["launch"].clone();
+        let Some(group) = self.launch_group(&launch) else {
             return Ok(false);
         };
-        let terminal = launch["terminal"].clone();
-        let matches_launch = |agent: &Value| {
-            self.matches(agent)
-                && agent["name"].is_null()
-                && agent["terminal_id"].is_string()
-                && agent["terminal_id"] == terminal
-        };
-        let eligible = |agent: &Value| {
-            matches_launch(agent) && matches!(agent["agent_status"].as_str(), Some("idle" | "done"))
-        };
+        let matches_launch = |agent: &Value| self.matches_launch(agent, &launch);
+        let eligible = |agent: &Value| matches_launch(agent) && inactive(agent);
         let mut interrupted = false;
         for _ in 0..4 {
             let agent = self.occupant()?;

@@ -265,8 +265,24 @@ fn state(agent: &Value) -> Result<&str> {
 }
 
 fn ready(agent: &Value) -> bool {
+    inactive(agent) && agent["interactive_ready"] == true
+}
+
+fn inactive(agent: &Value) -> bool {
     matches!(agent["agent_status"].as_str(), Some("idle" | "done"))
-        && agent["interactive_ready"] == true
+}
+
+fn finished_health(agent: &Value) -> bool {
+    inactive(agent) && agent["name"].as_str().is_some_and(health_name)
+}
+
+fn health_name(name: &str) -> bool {
+    name.strip_prefix("wgs-").is_some_and(|suffix| {
+        suffix.len() == 10
+            && suffix
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 fn workspace(
@@ -329,6 +345,39 @@ pub(super) fn coordinator_paths_for_session(session: String) -> Result<Vec<PathB
             .map(|agent| PathBuf::from(machine::text(&agent["cwd"])))
             .collect()
     })
+}
+
+fn cwd_matches(target: &Target, cwd: &Value, expected: &Path) -> bool {
+    cwd.as_str().map(Path::new).is_some_and(|path| {
+        path == expected
+            || (matches!(target, Target::Session(_))
+                && path.canonicalize().is_ok_and(|path| path == expected))
+    })
+}
+
+pub(crate) fn herdr_recoverable_launch_ms(path: &Path) -> Option<i64> {
+    let target = Target::caller();
+    let agents = target.agent_list().ok()?;
+    let mut here = agents
+        .iter()
+        .filter(|agent| cwd_matches(&target, &agent["cwd"], path));
+    let agent = here.next()?;
+    if here.next().is_some() {
+        return None;
+    }
+    startup::coordinator::recoverable_launch_ms(&target, agent, path.to_str()?)
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn herdr_live_health_paths() -> Outcome<Vec<PathBuf>> {
+    Error::outcome(Target::caller().agent_list().map(|agents| {
+        agents
+            .iter()
+            .filter(|agent| !finished_health(agent))
+            .map(|agent| PathBuf::from(machine::text(&agent["cwd"])))
+            .collect()
+    }))
 }
 
 struct Herdr;

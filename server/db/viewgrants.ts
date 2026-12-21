@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { noCache, whileHeld, type Cache } from "./cache.ts";
+import { heldTransaction, noCache, type Cache } from "./cache.ts";
 import type { Sql } from "./sql.ts";
 
 /** A live view of an admin (server/admin.ts): the signed-in session `session` of `admin` reads `target`. */
@@ -29,7 +29,7 @@ export function createViewGrants(sql: Sql, cache: Cache = noCache) {
      */
     transition(session: string, expected: (live: string | null) => boolean | Promise<boolean>,
       next: { admin: string; target: string; expiresAt: Date } | null): Promise<ViewGrant | null | "changed"> {
-      return whileHeld(cache, subject(session), () => sql.transaction(async ({ query }) => {
+      return heldTransaction(sql, cache, async ({ query }) => {
         // One lock for each session, also when it has no grant row yet: two changes of one session never interleave.
         await query("SELECT pg_advisory_xact_lock(1970310517, hashtext($1))", [session]);
         const [live] = await query<{ id: string }>(`SELECT id FROM view_grants
@@ -41,7 +41,7 @@ export function createViewGrants(sql: Sql, cache: Cache = noCache) {
           (id, admin_tenant_id, target_tenant_id, session_id, expires_at) VALUES ($1, $2, $3, $4, $5)
           RETURNING ${fields}`, [randomUUID(), next.admin, next.target, session, next.expiresAt]);
         return row;
-      }));
+      }, (result) => result === "changed" ? [] : [subject(session)]);
     },
 
     /** Revokes the live grant of the session (sign-out). True when there was one. */

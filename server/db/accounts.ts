@@ -3,7 +3,7 @@ import type { Tenant } from "../tenants.ts";
 import type { Workspace } from "../workspaces.ts";
 import { LinearSignInRequired, type OAuthCredential } from "../linearauth.ts";
 import { coordinatorToken, tokenHash, type CredentialCrypto } from "./crypto.ts";
-import { noCache, whileHeld, type Cache } from "./cache.ts";
+import { heldTransaction, noCache, type Cache } from "./cache.ts";
 import type { Query, Sql } from "./sql.ts";
 import type { AgentSettings } from "../../src/lib/agents.ts";
 import { createPlans } from "./plans.ts";
@@ -93,21 +93,21 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
     return id;
   }
 
-  async function change<T>(tenant: string, run: (query: Query, account: { id: string; owner: string }) => Promise<T>): Promise<T> {
+  async function change<T>(tenant: string, run: (query: Query, account: { id: string; owner: string }) => Promise<T>,
+    others: (result: T) => string[] = () => []): Promise<T> {
     requireUuid(tenant);
-    const { id, result } = await whileHeld(cache, tenant, () => sql.transaction(async ({ query }) => {
+    const { id, result } = await heldTransaction(sql, cache, async ({ query }) => {
       // All writes for this tenant take the same lock before checking limits or positions.
       const [row] = await query<{ id: string; owner: string }>(
         "SELECT id, owner_user_id AS owner FROM tenants WHERE id = $1 FOR UPDATE", [tenant]);
       if (!row) throw new Error("Account not found");
       return { id: row.id, result: await run(query, row) };
-    }));
+    }, ({ id, result }) => [id, ...others(result)]);
     await notify(id);
     return result;
   }
 
   async function notify(tenant: string, membersOnly?: boolean) {
-    await cache.settle(tenant);
     try {
       if (membersOnly) await changed(tenant, true);
       else await changed(tenant);
@@ -131,9 +131,9 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
 
   async function rejectApiKey(row: EncryptedConnection) {
     // A late response for an old key must leave the replacement in place.
-    const changed = await sql.query(`UPDATE linear_connections SET status = 'needs_key', credential = NULL
+    const changed = await heldTransaction(sql, cache, ({ query }) => query(`UPDATE linear_connections SET status = 'needs_key', credential = NULL
       WHERE tenant_id = $1 AND id = $2 AND kind = 'api_key' AND status = 'ok' AND credential = $3
-      RETURNING id`, [row.tenantId, row.id, row.credential]);
+      RETURNING id`, [row.tenantId, row.id, row.credential]), (rows) => rows.length ? [row.tenantId] : []);
     if (changed.length) await notify(row.tenantId);
   }
 
@@ -177,29 +177,8 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
     };
   }
 
-  const usedKey = (hash: string) => "token-used:" + hash;
   /** Tokens that Postgres refused. A revoked or unknown token never becomes valid, and its client can retry for days. */
   const refused = new Set<string>();
-  const touched = new Map<string, number>();
-  function bounded(entries: { size: number; delete(key: string): unknown; keys(): Iterator<string> }) {
-    if (entries.size >= TOKEN_MEMORY) entries.delete(entries.keys().next().value!);
-  }
-  /** Postgres records a token's use only when it answers. Between those times Redis has the last use. */
-  async function touch(hash: string) {
-    const time = Date.now();
-    if (time - (touched.get(hash) ?? -Infinity) < 60_000) return;
-    touched.delete(hash);
-    bounded(touched);
-    touched.set(hash, time);
-    await cache.set(usedKey(hash), new Date(time).toISOString(), 90 * 86_400);
-  }
-  async function withLastUse<T extends { tokenHash: string; lastUsedAt: Date | null }>(rows: T[]) {
-    const used = await cache.get(rows.map((row) => usedKey(row.tokenHash)));
-    return rows.map(({ tokenHash: _, ...row }, i) => {
-      const at = used[i] ? new Date(used[i]) : null;
-      return { ...row, lastUsedAt: at && (!row.lastUsedAt || at > row.lastUsedAt) ? at : row.lastUsedAt };
-    });
-  }
 
   return {
     shares: createShares(sql, crypto, notify, cache),
@@ -207,7 +186,7 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
     plans: createPlans(sql, cache),
     viewGrants: createViewGrants(sql, cache),
     async signIn(user: User, first: NewConnection, observed?: (id: string, created: boolean) => void) {
-      const tenant = await sql.transaction(async ({ query }) => {
+      const tenant = await heldTransaction(sql, cache, async ({ query }) => {
         // A concurrent first callback waits on the unique identity. For an existing
         // account, take the tenant lock before updating the user, as account deletion does.
         const [created] = await query<{ id: string }>(`INSERT INTO users (id, linear_user_id, linear_org_id, email, name)
@@ -239,7 +218,7 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
           await insertConnection(query, id, { ...first, ownerName: user.name }, rows.length);
         }
         return { id, created: false };
-      });
+      }, ({ id }) => [id]);
       await notify(tenant.id);
       observed?.(tenant.id, tenant.created);
       return tenant.id;
@@ -249,15 +228,21 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
       refresh: (token: string) => Promise<OAuthCredential | null>): Promise<OAuthCredential> {
       requireUuid(tenant);
       requireUuid(connection);
+      let release = async () => {};
       const result = await sql.transaction(async ({ query }) => {
         const [row] = await query<EncryptedConnection>(`SELECT ${encryptedFields} FROM linear_connections
           WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenant, connection]);
+        // Hold before Linear replaces the refresh token: a rollback after that would lose the new one.
+        release = await cache.hold([tenant]);
         if (!row || row.status !== "ok" || row.kind !== "oauth") return { credential: null };
         const current = decrypt(row) as OAuthCredential;
         if (current.key !== rejected && current.expiresAt.getTime() - now() >= 300_000) {
           return { credential: current };
         }
-        const credential = await refresh(current.refreshToken);
+        const credential = await refresh(current.refreshToken).catch(async (error: unknown) => {
+          await release();
+          throw error;
+        });
         if (!credential) {
           await query(`UPDATE linear_connections SET status = 'needs_key', credential = NULL, refresh_token = NULL,
             expires_at = NULL WHERE tenant_id = $1 AND id = $2`, [row.tenantId, row.id]);
@@ -268,9 +253,8 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
         [row.tenantId, row.id, ...encrypt(row.tenantId, row.id, credential)]);
         return { credential };
       });
+      await release();
       if (result.changedTenant) await notify(result.changedTenant);
-      // The caller had an old credential, so the stored account has it too.
-      else await cache.settle(tenant);
       if (!result.credential) throw new LinearSignInRequired();
       return result.credential;
     },
@@ -329,14 +313,12 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
 
     async claimFirstConnection(tenant: string) {
       requireUuid(tenant);
-      let claimed = false;
-      await cache.read("first-connection:" + tenant, [tenant], async () => {
-        const rows = await sql.query(`UPDATE tenants SET first_usage_connection = true
-          WHERE id = $1 AND NOT first_usage_connection RETURNING id`, [tenant]);
-        claimed = rows.length > 0;
-        return { value: true };
-      });
-      return claimed;
+      const key = "first-connection:" + tenant;
+      if (await cache.get(key)) return false;
+      const rows = await sql.query(`UPDATE tenants SET first_usage_connection = true
+        WHERE id = $1 AND NOT first_usage_connection RETURNING id`, [tenant]);
+      await cache.set(key, "1");
+      return rows.length > 0;
     },
 
     async claimOnboardingComplete(tenant: string) {
@@ -355,15 +337,15 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
 
     async tokenSummary(tenant: string) {
       requireUuid(tenant);
-      const rows = await sql.query<((Token & { tokenHash: string }) | { id: null }) & { connected: boolean }>(`
-        SELECT ${tokenFields}, token_hash AS "tokenHash", EXISTS (
+      const rows = await sql.query<(Token | { id: null }) & { connected: boolean }>(`
+        SELECT ${tokenFields}, EXISTS (
           SELECT 1 FROM coordinator_tokens WHERE tenant_id = $1 AND last_used_at IS NOT NULL
         ) AS connected FROM (SELECT 1) account
         LEFT JOIN coordinator_tokens ON tenant_id = $1 AND revoked_at IS NULL
         ORDER BY created_at, id`, [tenant]);
       return {
         connected: rows[0]?.connected ?? false,
-        tokens: (await withLastUse(rows.filter((row): row is Token & { tokenHash: string; connected: boolean } => row.id !== null)))
+        tokens: rows.filter((row): row is Token & { connected: boolean } => row.id !== null)
           .map(({ id, name, createdAt, lastUsedAt }) =>
           ({ id, name, createdAt, lastUsedAt })),
       };
@@ -490,8 +472,7 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
 
     async listTokens(tenant: string) {
       requireUuid(tenant);
-      return withLastUse(await sql.query<Token & { tokenHash: string }>(`SELECT ${tokenFields}, token_hash AS "tokenHash"
-        FROM coordinator_tokens WHERE tenant_id = $1 ORDER BY created_at, id`, [tenant]));
+      return sql.query<Token>(`SELECT ${tokenFields} FROM coordinator_tokens WHERE tenant_id = $1 ORDER BY created_at, id`, [tenant]);
     },
 
     async revokeToken(tenant: string, id: string) {
@@ -515,9 +496,8 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
           FROM coordinator_tokens WHERE token_hash = $1 AND revoked_at IS NULL`, [hash]);
         return live ? { value: live.tenant, subjects: [live.tenant] } : { value: null, keep: false };
       }));
-      if (tenant) await touch(hash);
-      else {
-        bounded(refused);
+      if (!tenant) {
+        if (refused.size >= TOKEN_MEMORY) refused.delete(refused.keys().next().value!);
         refused.add(hash);
       }
       return tenant;
@@ -543,7 +523,7 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
           "SELECT DISTINCT tenant_id AS tenant FROM project_members WHERE user_id = $1", [owner]);
         await query("DELETE FROM users WHERE id = $1", [owner]);
         return { revoked, affected };
-      });
+      }, ({ affected }) => affected.map(({ tenant }) => tenant));
       await Promise.all(affected.map(({ tenant }) => notify(tenant, true)));
       return revoked;
     },

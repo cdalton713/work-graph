@@ -5,11 +5,10 @@ import { serializeSigned } from "hono/utils/cookie";
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { WebSocket } from "ws";
 import { createApp } from "../app.ts";
-import { realTimers } from "../link.ts";
 import { connectRedis, type RedisLink } from "../redis.ts";
 import { pgliteSql, pgliteTemplate } from "../testing/pglite.ts";
 import { startTestRedis, testRedis } from "../testing/redis.ts";
-import { redisCache } from "./cache.ts";
+import { databaseId, heldTransaction, redisCache, type CacheScope } from "./cache.ts";
 import { credentialCrypto } from "./crypto.ts";
 import { migrate } from "./migrations.ts";
 import type { Database } from "./sql.ts";
@@ -24,6 +23,11 @@ const oauth = (name: string) => ({
   workspaceId: name, linearOrgId: name, name, team: "WG", teamLabels: true,
   credential: { kind: "oauth" as const, key: name + "-key", refreshToken: name + "-refresh", expiresAt: new Date(Date.now() + 86_400_000) },
 });
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 const person = (name: string) => ({ linearUserId: name, linearOrgId: name, name, email: name + "@example.com" });
 
 describe.skipIf(!testRedis)("Postgres with idle clients", () => {
@@ -40,6 +44,7 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
     prefix = `test:${randomUUID()}:`;
   });
   afterEach(async () => {
+    vi.useRealTimers();
     for (const run of cleanup.reverse()) await run();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -47,45 +52,70 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
     await server.close();
   });
 
+  const scope = (name: string | undefined = "1", database = "db") => ({ database, environment: host, name });
+
   /** One instance of the service: its own process caches, on the shared Postgres and Redis. */
-  async function instance() {
+  async function instance(cacheScope: CacheScope = scope(), on = db) {
     const count = (query: Database["query"]): Database["query"] => (text, params) => { queries.push(text); return query(text, params); };
-    const sql = { query: count(db.query), transaction: ((run) => db.transaction((tx) => run({ query: count(tx.query) }))) as Database["transaction"] };
+    const sql = { query: count(on.query), transaction: ((run) => on.transaction((tx) => run({ query: count(tx.query) }))) as Database["transaction"] };
     const redis: RedisLink = connectRedis(server.url, prefix + "accounts:");
     await redis.waitReady();
-    const tenants = dbTenants(sql, credentialCrypto(env), { redis, prefix: prefix + "accounts:", linearAuth });
+    const tenants = dbTenants(sql, credentialCrypto(env), { redis, prefix: prefix + "accounts:", linearAuth, cacheScope });
     cleanup.push(() => { tenants.close(); redis.close(); });
     return { tenants, redis };
   }
 
-  /** The instance with its HTTP server. `beat` runs one turn of its timers: the heartbeat and the Linear check. */
+  /** The instance with its HTTP server and its real timers, on the test's clock. */
   async function page() {
-    const { tenants, redis } = await instance();
-    const beats: (() => void)[] = [];
+    const { tenants } = await instance();
+    const jobs: Promise<void>[] = [];
     const app = createApp({ port: 443, tailnet: null, hosted: { host } }, {
-      team: "", dist: "/unused/", workspaces: [], readOnly: false, linearAuth, tenants, watchMs: 0,
+      team: "", dist: "/unused/", workspaces: [], readOnly: false, linearAuth, tenants, waitUntil: (job) => { jobs.push(job); },
       redisUrl: server.url, redisPrefix: prefix, linkMaxAgeMs: 270_000,
-      linkTimers: { ...realTimers, every: (fn) => { beats.push(fn); return () => {}; } },
       telemetryEnv: { ADMINS: "ada@example.com", DD_API_KEY: "key", WG_SESSION_SECRET: secret, WG_TELEMETRY_WORKSPACES: "ada" },
     });
+    const heartbeat = vi.spyOn(app.link.hub, "beat"), check = vi.spyOn(app.link, "check");
+    const joins = [vi.spyOn(app.link.hub, "joinCoordinator"), vi.spyOn(app.link.hub, "joinPage")];
+    let opened = 0;
     const http = await new Promise<ServerType>((resolve) => { const s = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" }, () => resolve(s)); });
     app.injectWebSocket(http as Parameters<typeof app.injectWebSocket>[0]);
-    cleanup.push(async () => { app.link.stop(); (http as import("node:http").Server).closeAllConnections(); await new Promise((done) => http.close(done)); });
-    const sockets: WebSocket[] = [];
-    cleanup.push(() => { for (const socket of sockets) socket.terminate(); });
-    const connect = (query: string, headers: Record<string, string>) => new Promise<WebSocket | number>((resolve, reject) => {
+    const sockets = new Set<WebSocket>();
+    cleanup.push(async () => {
+      for (const socket of sockets) socket.terminate();
+      app.link.stop();
+      (http as import("node:http").Server).closeAllConnections();
+      await new Promise((done) => http.close(done));
+    });
+    const open = (query: string, headers: Record<string, string>) => new Promise<WebSocket>((resolve, reject) => {
       const ws = new WebSocket(`ws://127.0.0.1:${(http.address() as AddressInfo).port}/api/link?project=${project}&${query}`, { headers: { host, ...headers } });
-      sockets.push(ws);
+      sockets.add(ws);
       ws.on("open", () => resolve(ws));
-      ws.on("unexpected-response", (_request, response) => { response.resume(); resolve(response.statusCode!); });
+      ws.on("close", () => sockets.delete(ws));
+      ws.on("unexpected-response", (_request, response) => { response.resume(); reject(new Error(`HTTP ${response.statusCode}`)); });
       ws.on("error", reject);
     });
-    const beat = async () => {
-      for (const fn of beats) fn();
-      await app.link.check();
-      await new Promise((resolve) => setTimeout(resolve, 60));
+    /** Opens a socket, and waits until the heartbeat knows it. */
+    const connect = async (query: string, headers: Record<string, string>) => {
+      const ws = await open(query, headers);
+      opened++;
+      while (joins.reduce((sum, join) => sum + join.mock.calls.length, 0) < opened) await new Promise((resolve) => setTimeout(resolve, 1));
+      await Promise.all(joins.flatMap((join) => join.mock.results.map(({ value }) => value)));
+      return ws;
     };
-    return { tenants, redis, app, connect, beat };
+    /** Moves the clock, and waits for all the work that the timers started. A ping comes after the access check of its socket. */
+    const advance = async (ms: number) => {
+      const pings = [...sockets].map((ws) => new Promise<void>((resolve) => {
+        const done = () => { ws.off("ping", done); ws.off("close", done); resolve(); };
+        ws.on("ping", done);
+        ws.on("close", done);
+      }));
+      const beats = heartbeat.mock.calls.length;
+      vi.advanceTimersByTime(ms);
+      expect(heartbeat.mock.calls.length).toBeGreaterThan(beats);
+      await Promise.all([...pings, ...heartbeat.mock.results, ...check.mock.results].map((item) => "value" in item ? item.value : item));
+      await Promise.all(jobs);
+    };
+    return { tenants, app, connect, advance, heartbeat, check };
   }
 
   function linear() {
@@ -100,6 +130,9 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
   }
 
   test("connected and reconnecting waiters make no Postgres query", async () => {
+    // Only the intervals and the date follow the test's clock. Sockets, Redis and Postgres stay real.
+    const hour = 3_600_000;
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"], now: Math.floor(Date.now() / hour) * hour + 60_000 });
     linear();
     const first = await page();
     const accounts = first.tenants.accounts;
@@ -118,18 +151,16 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
     const tab = { cookie, origin: `https://${host}` };
     const shared = "shared:" + membership;
 
-    const cycle = async (at: Awaited<ReturnType<typeof page>>) => {
-      const held = [
-        await at.connect("role=coordinator&workspace=ada", owner),
-        await at.connect(`role=coordinator&workspace=${shared}`, member),
-        await at.connect("role=page&workspace=ada", tab),
-      ];
-      for (const ws of held) expect(ws).toBeInstanceOf(WebSocket);
-      for (let i = 0; i < 3; i++) {
+    const kinds: [string, Record<string, string>][] = [["role=coordinator&workspace=ada", owner], [`role=coordinator&workspace=${shared}`, member], ["role=page&workspace=ada", tab]];
+    /** Six minutes: past the heartbeat (20 s), the Linear check (30 s), the socket age (270 s) and the usage claim (5 min). */
+    const idle = async (at: Awaited<ReturnType<typeof page>>) => {
+      const held = await Promise.all(kinds.map(([query, headers]) => at.connect(query, headers)));
+      let reconnects = 0;
+      for (let step = 0; step < 18; step++) {
         // `wg agents --wait` opens a short connection for each snapshot.
-        const sender = await at.connect("role=coordinator&workspace=ada", owner) as WebSocket;
+        const sender = await at.connect(...kinds[0]);
         sender.send(JSON.stringify({ v: 1, type: "agents", id: randomUUID(), project: { workspace: "", id: project }, at: "", payload: { agents: [] } }));
-        await at.beat();
+        await at.advance(20_000);
         sender.close();
         // Its poll of a shared plan, and the claims that `wg next --wait` reads.
         for (const [headers, workspace] of [[owner, "ada"], [member, shared]] as const) {
@@ -138,22 +169,35 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
           expect((await at.app.request(`/api/projects/${project}/claims`, { headers: all })).status).toBe(200);
           expect((await at.app.request(`/api/projects/${project}/presence`, { headers: all })).status).toBe(200);
         }
+        for (const [i, ws] of held.entries()) if (ws.readyState !== WebSocket.OPEN) {
+          held[i] = await at.connect(...kinds[i]);
+          reconnects++;
+        }
       }
-      for (const ws of held) {
-        expect((ws as WebSocket).readyState).toBe(WebSocket.OPEN);
-        (ws as WebSocket).close();
-      }
-      await at.beat();
+      for (const ws of held) ws.close();
+      return reconnects;
     };
-    await cycle(first);
+    await idle(first);
     queries = [];
-    await cycle(first);
-    await cycle(first);
+    const [beats, checks] = [first.heartbeat.mock.calls.length, first.check.mock.calls.length];
+    expect(await idle(first)).toBeGreaterThanOrEqual(3);
+    expect(first.heartbeat.mock.calls.length - beats).toBe(18);
+    expect(first.check.mock.calls.length - checks).toBe(12);
     expect(queries).toEqual([]);
-    // A new instance has no memory of its own.
-    await cycle(await page());
+    // A new instance has no memory of its own. It asks for the first connection at once and after five minutes.
+    const second = await page();
+    const claim = vi.spyOn(second.tenants.accounts, "claimFirstConnection");
+    await idle(second);
+    expect(claim.mock.calls.filter(([id]) => id === ada)).toHaveLength(2);
     expect(queries).toEqual([]);
-  }, 30_000);
+    // On the hour each answer ends. One refresh serves the next hour.
+    const kept = connectRedis(server.url, prefix);
+    cleanup.push(() => kept.close());
+    const keys = await kept.run((client) => client.keys(prefix + "accounts:db:db:answer:*"));
+    const answers = keys.filter((key) => !key.endsWith(":first-connection:" + ada) && !key.endsWith(":first-connection:" + grace));
+    expect(answers.length).toBeGreaterThan(5);
+    for (const key of answers) expect(await kept.run((client) => client.ttl(key))).toBeLessThanOrEqual(3_600);
+  }, 60_000);
 
   test("a revoked token or member loses access on each instance at once", async () => {
     const [a, b] = [(await instance()).tenants, (await instance()).tenants];
@@ -183,63 +227,178 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
     expect(await b.byId(ada)).toBeNull();
   });
 
-  test("a revocation fails when Redis cannot end the stored answers", async () => {
-    vi.spyOn(console, "warn").mockImplementation(() => {});
+  test("each change of access or of a credential fails when Redis cannot end the stored answers", async () => {
     const { tenants, redis } = await instance();
-    const ada = await tenants.accounts.createAccount(person("ada"), "Ada", oauth("ada"));
-    const { id, token } = await tenants.accounts.createToken(ada, "waiter");
+    const { accounts } = tenants;
+    const first = oauth("ada");
+    const ada = await accounts.signIn(person("ada"), first);
+    const key = await accounts.addConnection(ada, { ...oauth("extra"), credential: { kind: "api_key", key: "extra-key" } });
+    const { id, token } = await accounts.createToken(ada, "waiter");
+    const connection = (await accounts.readTenant(ada))!.connections[0].id;
+    const rejectApiKey = (await tenants.byId(ada))!.workspaces.find((w) => w.id === "extra")!.rejectApiKey!;
+    const refresh = vi.fn(async () => first.credential);
     redis.close();
-    await expect(tenants.accounts.revokeToken(ada, id)).rejects.toThrow("Redis link unavailable");
+    const away = "Redis link unavailable";
+    await expect(accounts.revokeToken(ada, id)).rejects.toThrow(away);
+    await expect(accounts.signIn(person("ada"), { ...first, credential: { ...first.credential, key: "replacement" } })).rejects.toThrow(away);
+    await expect(accounts.replaceCredential(ada, key, { kind: "api_key", key: "replacement" })).rejects.toThrow(away);
+    await expect(rejectApiKey()).rejects.toThrow(away);
+    // Linear replaces a refresh token once, so the server must not ask for a new one that it cannot save.
+    await expect(accounts.refreshCredential(ada, connection, first.credential.key, Date.now, refresh)).rejects.toThrow(away);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(await accounts.readCredential(ada, connection)).toMatchObject({ key: "ada-key" });
+    expect(await accounts.readCredential(ada, key)).toMatchObject({ key: "extra-key" });
     // Postgres still answers for a client while Redis is away.
     expect((await tenants.fromToken(`Bearer ${token}`))?.id).toBe(ada);
   });
 
-  test("a held subject stores and serves no answer, and a change during a load ends the answer", async () => {
-    const { redis } = await instance();
-    const cache = redisCache(redis, prefix);
-    let value = 1;
-    const read = () => cache.read("key", ["subject"], async () => ({ value }));
-    expect(await read()).toMatchObject({ value: 1, stamp: expect.any(String) });
-    const release = await cache.hold("subject");
-    const other = await cache.hold("subject");
-    expect(await read()).toEqual({ value: 1 });
-    await release();
-    value = 2;
-    // The second change is still open.
-    expect(await read()).toEqual({ value: 2 });
-    await other();
-    value = 3;
-    expect((await read()).value).toBe(3);
-    value = 4;
-    expect((await read()).value).toBe(3);
-    await cache.settle("subject");
-    await cache.read("key", ["subject"], async () => { await cache.settle("subject"); return { value: "old" }; });
-    expect((await read()).value).toBe(4);
+  test("a new credential reaches each instance at once", async () => {
+    const [a, b] = [(await instance()).tenants, (await instance()).tenants];
+    const ada = await a.accounts.signIn(person("ada"), oauth("ada"));
+    const keyOn = async (at: typeof a) => (await at.byId(ada))!.workspaces[0].key;
+    expect(await keyOn(b)).toBe("ada-key");
+    await a.accounts.signIn(person("ada"), { ...oauth("ada"), credential: { ...oauth("ada").credential, key: "second" } });
+    expect(await keyOn(b)).toBe("second");
+    const connection = (await a.accounts.readTenant(ada))!.connections[0].id;
+    await a.accounts.refreshCredential(ada, connection, "second", Date.now, async () => ({ ...oauth("ada").credential, key: "third" }));
+    expect(await keyOn(b)).toBe("third");
+  });
+
+  describe("the holds of overlapping changes", () => {
+    /** A database of one value, where a commit waits for `commit`. Redis refuses a release when `releases` is false. */
+    async function setup() {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const { redis } = await instance();
+      const state = { value: "live", releases: true };
+      const link = { ...redis, run: ((call) => redis.run((client) => call(new Proxy(client, { get(target, name) {
+        if (name === "zrem" && !state.releases) return () => Promise.reject(new Error("lost"));
+        const found = Reflect.get(target, name);
+        return typeof found === "function" ? found.bind(target) : found;
+      } })))) as RedisLink["run"], get ready() { return redis.ready; }, get refusesWrites() { return redis.refusesWrites; } };
+      const cache = redisCache(link, prefix, scope());
+      const reader = redisCache(redis, prefix, scope());
+      const read = () => reader.read("token", ["ada"], async () => ({ value: state.value }));
+      const change = (value: string, commit: () => Promise<unknown> = async () => {}) => {
+        const held = deferred();
+        const sql = { query: db.query, transaction: (async (run) => {
+          const result = await run({ query: db.query });
+          held.resolve();
+          await commit();
+          state.value = value;
+          return result;
+        }) as Database["transaction"] };
+        return { held: held.promise, done: heldTransaction(sql, cache, async () => value, () => ["ada"]) };
+      };
+      return { redis, state, read, change };
+    }
+
+    test("the first change to finish does not open the subject for the other one", async () => {
+      const { state, read, change } = await setup();
+      expect((await read()).stamp).toBeDefined();
+      const commit = deferred();
+      const revocation = change("revoked", () => commit.promise);
+      await revocation.held;
+      await change("live").done;
+      // The revocation is not committed, so Postgres answers "live". Nobody may store that.
+      expect(await read()).toEqual({ value: "live" });
+      state.releases = false;
+      commit.resolve();
+      await revocation.done;
+      expect(await read()).toEqual({ value: "revoked" });
+    });
+
+    test("a hold that ends by itself does not bring an old answer back", async () => {
+      const { redis, state, read, change } = await setup();
+      const old = await read();
+      expect(old.stamp).toBeDefined();
+      state.releases = false;
+      await change("revoked").done;
+      expect(await read()).toEqual({ value: "revoked" });
+      const [holds] = await redis.run((client) => client.keys(prefix + "*:holds:ada"));
+      expect(await redis.run((client) => client.pttl(holds))).toBeGreaterThan(60_000);
+      // Its time is over.
+      const [id] = await redis.run((client) => client.zrange(holds, "0", "0"));
+      await redis.run((client) => client.zadd(holds, "1", id));
+      const fresh = await read();
+      expect(fresh).toEqual({ value: "revoked", stamp: expect.any(String) });
+      expect(fresh.stamp).not.toBe(old.stamp);
+    });
+
+    test("a change during a load ends the answer of that load", async () => {
+      const { redis, state, read, change } = await setup();
+      const cache = redisCache(redis, prefix, scope());
+      await cache.read("token", ["ada"], async () => {
+        const value = state.value;
+        await change("revoked").done;
+        return { value };
+      });
+      expect((await read()).value).toBe("revoked");
+    });
+
+    test("a commit with an unknown result keeps its hold", async () => {
+      const { read, change } = await setup();
+      await read();
+      await expect(change("revoked", () => Promise.reject(new Error("connection lost"))).done).rejects.toThrow("connection lost");
+      expect(await read()).toEqual({ value: "live" });
+    });
+  });
+
+  test("a server with the cache off stores nothing, but ends the answers of the others", async () => {
+    const off = (await instance({ database: "db", environment: host })).tenants, on = await instance();
+    const ada = await off.accounts.createAccount(person("ada"), "Ada", oauth("ada"));
+    const { id, token } = await off.accounts.createToken(ada, "waiter");
+    const answers = () => on.redis.run((client) => client.keys(prefix + "accounts:db:db:answer:*"));
+    expect((await off.fromToken(`Bearer ${token}`))?.id).toBe(ada);
+    expect(await answers()).toEqual([]);
+    expect((await on.tenants.fromToken(`Bearer ${token}`))?.id).toBe(ada);
+    expect(await answers()).not.toEqual([]);
+    await off.accounts.revokeToken(ada, id);
+    expect(await on.tenants.fromToken(`Bearer ${token}`)).toBeNull();
+  });
+
+  test("a new name for the cache leaves behind the changes that an earlier release made", async () => {
+    const before = (await instance(scope("1"))).tenants;
+    const ada = await before.accounts.createAccount(person("ada"), "Ada", oauth("ada"));
+    const { id, token } = await before.accounts.createToken(ada, "waiter");
+    expect((await before.fromToken(`Bearer ${token}`))?.id).toBe(ada);
+    // An earlier release revokes the token. It knows no holds, and no server gets its notice.
+    await db.query("UPDATE coordinator_tokens SET revoked_at = now() WHERE id = $1", [id]);
+    expect(await (await instance(scope("2"))).tenants.fromToken(`Bearer ${token}`)).toBeNull();
+  });
+
+  test("two databases with one Redis prefix share no answers", async () => {
+    const other = await pgliteSql();
+    cleanup.push(() => other.close());
+    await migrate(other);
+    const url = (name: string) => databaseId(`postgres://user:secret@db.example.com/${name}`)!;
+    const first = (await instance(scope("1", url("one")))).tenants, second = (await instance(scope("1", url("two")), other)).tenants;
+    const ada = await first.accounts.createAccount(person("ada"), "Ada", oauth("ada"));
+    const { token } = await first.accounts.createToken(ada, "waiter");
+    expect((await first.fromToken(`Bearer ${token}`))?.id).toBe(ada);
+    expect(await second.fromToken(`Bearer ${token}`)).toBeNull();
+    expect(await second.byId(ada)).toBeNull();
+  });
+
+  test("a database ID has the place of the database and no credentials", () => {
+    const id = databaseId("postgres://user:secret@DB.example.com/main?sslmode=require");
+    expect(id).toMatch(/^[0-9a-f]{16}$/);
+    expect(databaseId("postgres://other:changed@db.example.com:5432/main")).toBe(id);
+    for (const url of ["postgres://user:secret@db2.example.com/main", "postgres://user:secret@db.example.com/other",
+      "postgres://user:secret@db.example.com:5433/main"]) expect(databaseId(url)).not.toBe(id);
+    expect(databaseId("postgres:///main")).toBeNull();
   });
 
   test("a new instance skips the schema check that another one of its release made", async () => {
     const { redis } = await instance();
-    const cache = redisCache(redis, prefix);
+    const cache = redisCache(redis, prefix, scope());
     const sql = { query: db.query, transaction: vi.fn(db.transaction) as Database["transaction"] };
-    const url = "postgres://user:secret@db.example.com/main";
-    await migrateOnce(sql, url, cache);
+    await migrateOnce(sql, cache);
     expect(sql.transaction).toHaveBeenCalledOnce();
-    await migrateOnce(sql, url, cache);
+    await migrateOnce(sql, cache);
     expect(sql.transaction).toHaveBeenCalledOnce();
     // Another release made the last check.
-    await cache.set("schema:db.example.com/main", "999");
-    await migrateOnce(sql, url, cache);
+    await cache.set("schema", "999");
+    await migrateOnce(sql, cache);
     expect(sql.transaction).toHaveBeenCalledTimes(2);
-  });
-
-  test("the last use of a token stays current while Postgres does not see it", async () => {
-    const { tenants } = await instance();
-    const ada = await tenants.accounts.createAccount(person("ada"), "Ada", oauth("ada"));
-    const { token } = await tenants.accounts.createToken(ada, "waiter");
-    await tenants.fromToken(`Bearer ${token}`);
-    const later = Date.now() + 3_600_000;
-    vi.spyOn(Date, "now").mockReturnValue(later);
-    await tenants.fromToken(`Bearer ${token}`);
-    expect((await tenants.accounts.tokenSummary(ada)).tokens[0].lastUsedAt).toEqual(new Date(later));
   });
 });

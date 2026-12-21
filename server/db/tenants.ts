@@ -5,7 +5,7 @@ import type { SharedWorkspace, Tenant, Tenants } from "../tenants.ts";
 import { LinearSignInRequired, refreshLinearToken, type LinearAuth, type OAuthCredential } from "../linearauth.ts";
 import { LinearReconnectRequired } from "../linear.ts";
 import { createAccounts } from "./accounts.ts";
-import { noCache, redisCache, type Cache } from "./cache.ts";
+import { databaseId, noCache, redisCache, type Cache, type CacheScope } from "./cache.ts";
 import { credentialCrypto, type CredentialCrypto } from "./crypto.ts";
 import { migrate, SCHEMA_VERSION } from "./migrations.ts";
 import { postgresSql, type Sql } from "./sql.ts";
@@ -20,24 +20,30 @@ export interface DatabaseTenantOptions {
   redis?: RedisLink;
   /** Use the same prefix as the Redis client. */
   prefix?: string;
+  /** Absent: no answers in Redis (cache.ts). */
+  cacheScope?: CacheScope;
   /** A host that starts many instances: skip the schema check when another instance made it today. */
   shareSchemaCheck?: boolean;
 }
 
 /** The schema check, unless an instance of the same release made it in the last day. */
-export async function migrateOnce(sql: Sql, url: string, cache: Cache) {
-  const { host, pathname } = new URL(url);
-  const key = "schema:" + host + pathname;
-  if ((await cache.get([key]))[0] === String(SCHEMA_VERSION)) return;
+export async function migrateOnce(sql: Sql, cache: Cache) {
+  if (await cache.get("schema") === String(SCHEMA_VERSION)) return;
   await migrate(sql);
-  await cache.set(key, String(SCHEMA_VERSION));
+  await cache.set("schema", String(SCHEMA_VERSION));
 }
 
-export async function openTenants(url: string, env: NodeJS.ProcessEnv, options?: DatabaseTenantOptions) {
+const openCache = ({ redis, prefix = LINK_PREFIX, cacheScope, now }: DatabaseTenantOptions) =>
+  redis && cacheScope ? redisCache(redis, prefix, cacheScope, now) : noCache;
+
+export async function openTenants(url: string, env: NodeJS.ProcessEnv, settings: DatabaseTenantOptions = {}) {
+  const database = databaseId(url);
+  const options: DatabaseTenantOptions = { ...settings,
+    ...(database && { cacheScope: { database, environment: env.WG_HOSTED?.trim().toLowerCase() ?? "", name: env.WG_DB_CACHE?.trim() } }) };
   const crypto = credentialCrypto(env);
   const sql = await postgresSql(url);
   try {
-    if (options?.shareSchemaCheck && options.redis) await migrateOnce(sql, url, redisCache(options.redis, options.prefix));
+    if (options.shareSchemaCheck) await migrateOnce(sql, openCache(options));
     else await migrate(sql);
     const directory = dbTenants(sql, crypto, options);
     return {
@@ -53,9 +59,10 @@ export async function openTenants(url: string, env: NodeJS.ProcessEnv, options?:
   }
 }
 
-export function dbTenants(sql: Sql, crypto: CredentialCrypto, { redis, prefix = LINK_PREFIX, linearAuth, now = () => Date.now() }: DatabaseTenantOptions = {}) {
+export function dbTenants(sql: Sql, crypto: CredentialCrypto, options: DatabaseTenantOptions = {}) {
+  const { redis, prefix = LINK_PREFIX, linearAuth, now = () => Date.now() } = options;
   const cache = new Map<string, { expires: number; stamp?: string; tenant: Promise<Tenant | null> }>();
-  const shared = redis ? redisCache(redis, prefix, now) : noCache;
+  const shared = openCache(options);
   const memberships = new Map<string, {
     expires: number;
     owners?: Set<string>;
@@ -78,14 +85,9 @@ export function dbTenants(sql: Sql, crypto: CredentialCrypto, { redis, prefix = 
   const stop = redis?.onMessage((text) => {
     try {
       // The link bus uses arrays on this channel. Account notices use a single object.
-      const event = JSON.parse(text) as { kind?: unknown; source?: unknown; tenant?: unknown; membersOnly?: unknown; settled?: unknown } | null;
+      const event = JSON.parse(text) as { kind?: unknown; source?: unknown; tenant?: unknown; membersOnly?: unknown } | null;
       if (event?.kind === "account-changed" && event.source !== source &&
-          typeof event.tenant === "string" && uuid.test(event.tenant)) {
-        const tenant = event.tenant.toLowerCase();
-        // An instance of an earlier release does not end the stored answers itself.
-        if (event.settled !== true) void shared.settle(tenant);
-        invalidate(tenant, event.membersOnly === true);
-      }
+          typeof event.tenant === "string" && uuid.test(event.tenant)) invalidate(event.tenant.toLowerCase(), event.membersOnly === true);
     } catch {
       // Ignore malformed notices.
     }
@@ -94,7 +96,7 @@ export function dbTenants(sql: Sql, crypto: CredentialCrypto, { redis, prefix = 
   const accounts = createAccounts(sql, crypto, async (tenant, membersOnly) => {
     invalidate(tenant.toLowerCase(), membersOnly);
     if (redis) {
-      const message = JSON.stringify({ kind: "account-changed", source, tenant, settled: true, ...(membersOnly && { membersOnly }) });
+      const message = JSON.stringify({ kind: "account-changed", source, tenant, ...(membersOnly && { membersOnly }) });
       await redis.run((client) => client.publish(prefix + "events", message));
     }
   }, shared);

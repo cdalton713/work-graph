@@ -1,4 +1,4 @@
-import { noCache, whileHeld, type Cache } from "./cache.ts";
+import { heldTransaction, noCache, type Cache } from "./cache.ts";
 import type { Query, Sql } from "./sql.ts";
 
 export const claimJobs = ["dispatch", "review", "ci", "threads", "restack"] as const;
@@ -47,7 +47,8 @@ export async function lockProjectActor(query: Query, scope: ClaimScope) {
 }
 
 export function createClaims(sql: Sql, cache: Cache = noCache, now: () => number = Date.now) {
-  const run = (scope: ClaimScope, operation: Operation) => sql.transaction(async ({ query }) => {
+  const subject = ({ project }: ClaimScope) => "claims:" + JSON.stringify(project);
+  const run = (scope: ClaimScope, operation: Operation) => heldTransaction(sql, cache, async ({ query }) => {
     const { project } = scope;
     const actor = await lockProjectActor(query, scope);
     if (!actor?.role) return { status: 404 } as const;
@@ -111,12 +112,11 @@ export function createClaims(sql: Sql, cache: Cache = noCache, now: () => number
     }
     if (operation.kind !== "post" && !current) return { status: 404 } as const;
     return { status: 409 } as const;
-  });
+  }, ({ status }) => operation.kind !== "list" && status < 300 ? [subject(scope)] : []);
   return async (scope: ClaimScope, operation: Operation): ReturnType<typeof run> => {
     const { project, account, membership } = scope;
-    const subject = "claims:" + JSON.stringify(project);
-    if (operation.kind !== "list") return whileHeld(cache, subject, () => run(scope, operation));
-    const { value, stamp } = await cache.read("claims:" + JSON.stringify([project, account, membership]), [project[0], account, subject], async () => {
+    if (operation.kind !== "list") return run(scope, operation);
+    const { value, stamp } = await cache.read("claims:" + JSON.stringify([project, account, membership]), [project[0], account, subject(scope)], async () => {
       const result = await run(scope, operation);
       return { value: result, keep: result.status === 200 };
     });

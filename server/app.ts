@@ -2064,11 +2064,16 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       }, lookupRevision);
     }));
   });
+  const link = {
+    hub, check,
+    stop: () => { stopTimers(); hub.stop(); redis?.close(); },
+    shutdown: () => { stopTimers(); return hub.shutdown().finally(() => redis?.close()); },
+  };
   let checking = false;
   const timer = linkEnabled && watchMs > 0 ? setInterval(() => {
     if (checking) return;
     checking = true;
-    void check().catch(reportLinkError).finally(() => { checking = false; });
+    void link.check().catch(reportLinkError).finally(() => { checking = false; });
   }, watchMs) : null;
   timer?.unref();
   const stopTimers = () => {
@@ -2083,10 +2088,6 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       injectRetryAfter(server);
       injectWebSocket(server);
     },
-    link: {
-      hub, check,
-      stop: () => { stopTimers(); hub.stop(); redis?.close(); },
-      shutdown: () => { stopTimers(); return hub.shutdown().finally(() => redis?.close()); },
-    },
+    link,
   });
 }

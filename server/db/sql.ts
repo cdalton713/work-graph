@@ -176,17 +176,17 @@ export function poolSql(pool: Pool): Database {
   };
 }
 
-/** Options that choose where the tables are: a schema, or the endpoint behind a shared host. */
-const placeOption = /(?:^|\s|-|-c)(search[_-]path|endpoint)=(\S+)/g;
-
-/** Names a database, without credentials, from the place that `pg` connects to. It opens no connection. */
-export async function databaseId(url: string): Promise<string> {
+/**
+ * The database that `pg` connects to. It opens no connection. `id` names the host, port and database, without
+ * credentials. `startupOptions`: the connection sets options (in the URL or `PGOPTIONS`), which can choose another schema.
+ */
+export async function databasePlace(url: string): Promise<{ id: string; startupOptions: boolean }> {
   try {
     const { Client } = await import("pg");
     const client = new Client({ connectionString: url });
     const { options } = (client as unknown as { connectionParameters: { options?: string } }).connectionParameters;
-    const place = [...(options ?? "").matchAll(placeOption)].map(([, name, value]) => [name.replace("-", "_"), value]).sort();
-    return createHash("sha256").update(JSON.stringify([client.host.toLowerCase(), client.port, client.database, place])).digest("hex").slice(0, 16);
+    const id = createHash("sha256").update(JSON.stringify([client.host.toLowerCase(), client.port, client.database])).digest("hex").slice(0, 16);
+    return { id, startupOptions: !!options };
   } catch {
     throw new Error("Database setup failed");
   }

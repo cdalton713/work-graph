@@ -872,6 +872,9 @@ runs with the cache can then accept a token or member that the earlier release r
   The same limit applies in the rare case that Redis loses data during a change and then also refuses the cleanup after it.
 - The full hour is the hour of the server's clock. An answer stored just after it, or by a server whose clock is ahead, lasts up to 60 minutes.
 - All servers of one database must use the same Redis server, `WG_REDIS_PREFIX`, and database host name in `DATABASE_URL`.
+  They must also use the same schema. If the role or the database has a different default `search_path`, use a different prefix.
+  A server whose connection has startup options (`options` in `DATABASE_URL`, or `PGOPTIONS`) keeps the cache off, and
+  logs that at the start.
   Do not share a prefix between machines that each use their own `localhost` database. Other different databases can share a Redis server and prefix.
 - **Last used** of a coordinator token can be up to an hour old.
 - Without the cache, each instance keeps accounts and memberships for 10 seconds, and connected clients keep the database awake.

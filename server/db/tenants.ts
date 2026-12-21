@@ -8,7 +8,7 @@ import { createAccounts } from "./accounts.ts";
 import { noCache, redisCache, type Cache, type CacheScope } from "./cache.ts";
 import { credentialCrypto, type CredentialCrypto } from "./crypto.ts";
 import { migrate, SCHEMA_VERSION } from "./migrations.ts";
-import { databaseId, postgresSql, type Sql } from "./sql.ts";
+import { databasePlace, postgresSql, type Sql } from "./sql.ts";
 
 const CACHE_MS = 10_000;
 const CACHE_LIMIT = 256;
@@ -36,11 +36,16 @@ export async function migrateOnce(sql: Sql, cache: Cache) {
 const openCache = ({ redis, prefix = LINK_PREFIX, cacheScope, now }: DatabaseTenantOptions) =>
   redis && cacheScope ? redisCache(redis, prefix, cacheScope, now) : noCache;
 
+export async function cacheScopeOf(url: string, env: NodeJS.ProcessEnv): Promise<CacheScope> {
+  const { id, startupOptions } = await databasePlace(url);
+  const name = env.WG_DB_CACHE?.trim();
+  if (name && startupOptions) console.warn("WG_DB_CACHE is off: the database connection has startup options (options in DATABASE_URL, or PGOPTIONS)");
+  return { database: id, environment: env.WG_HOSTED?.trim().toLowerCase() ?? "", name: startupOptions ? undefined : name };
+}
+
 export async function openTenants(url: string, env: NodeJS.ProcessEnv, settings: DatabaseTenantOptions = {}) {
   const crypto = credentialCrypto(env);
-  const options: DatabaseTenantOptions = { ...settings, cacheScope: {
-    database: await databaseId(url), environment: env.WG_HOSTED?.trim().toLowerCase() ?? "", name: env.WG_DB_CACHE?.trim(),
-  } };
+  const options: DatabaseTenantOptions = { ...settings, cacheScope: await cacheScopeOf(url, env) };
   const sql = await postgresSql(url);
   try {
     if (options.shareSchemaCheck) await migrateOnce(sql, openCache(options));

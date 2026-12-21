@@ -11,8 +11,8 @@ import { startTestRedis, testRedis } from "../testing/redis.ts";
 import { heldTransaction, redisCache, type CacheScope } from "./cache.ts";
 import { credentialCrypto } from "./crypto.ts";
 import { migrate } from "./migrations.ts";
-import { databaseId, type Database } from "./sql.ts";
-import { dbTenants, migrateOnce } from "./tenants.ts";
+import { databasePlace, type Database } from "./sql.ts";
+import { cacheScopeOf, dbTenants, migrateOnce } from "./tenants.ts";
 
 const env = { WG_DATA_KEY: randomBytes(32).toString("base64") };
 const secret = "s".repeat(32);
@@ -379,35 +379,70 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
     expect(await (await instance(scope("2"))).tenants.fromToken(`Bearer ${token}`)).toBeNull();
   });
 
-  test("two databases with one Redis prefix share no answers", async () => {
-    const other = await pgliteSql();
-    cleanup.push(() => other.close());
-    await migrate(other);
-    const url = (name: string) => databaseId(`postgres://user:secret@db.example.com/${name}`);
-    const first = (await instance(scope("1", await url("one")))).tenants, second = (await instance(scope("1", await url("two")), other)).tenants;
-    const ada = await first.accounts.createAccount(person("ada"), "Ada", oauth("ada"));
-    const { token } = await first.accounts.createToken(ada, "waiter");
-    expect((await first.fromToken(`Bearer ${token}`))?.id).toBe(ada);
-    expect(await second.fromToken(`Bearer ${token}`)).toBeNull();
-    expect(await second.byId(ada)).toBeNull();
-  });
+  describe("the place of the database", () => {
+    const place = "postgres://user:secret@db.example.com/main";
+    const options = (value: string) => `${place}?options=${encodeURIComponent(value)}`;
+    const scopeOf = (url: string) => cacheScopeOf(url, { WG_HOSTED: host, WG_DB_CACHE: "1" });
 
-  test("a database ID names the database that pg connects to, without credentials", async () => {
-    for (const name of ["PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGOPTIONS"]) vi.stubEnv(name, undefined);
-    cleanup.push(() => vi.unstubAllEnvs());
-    const id = await databaseId("postgres://user:secret@DB.example.com/main?sslmode=require");
-    expect(id).toMatch(/^[0-9a-f]{16}$/);
-    for (const same of ["other:changed@db.example.com:5432/main", "user@/main?host=db.example.com",
-      "user@db.example.com/main?options=-c%20statement_timeout%3D5000"]) expect(await databaseId("postgres://" + same)).toBe(id);
-    for (const other of ["user@db2.example.com/main", "user@db.example.com/other", "user@db.example.com:5433/main",
-      "user@db.example.com/main?options=-c%20search_path%3Dtest", "user@db.example.com/main?options=endpoint%3Dtest",
-    ]) expect(await databaseId("postgres://" + other)).not.toBe(id);
-    // Without a name, pg uses the database of the user.
-    expect(await databaseId("postgres://a@h")).toBe(await databaseId("postgres://b@h/a"));
-    expect(await databaseId("postgres://a@h")).not.toBe(await databaseId("postgres://b@h"));
-    vi.stubEnv("PGDATABASE", "main");
-    expect(await databaseId("postgres://user@db.example.com")).toBe(id);
-    await expect(databaseId("postgres://user:secret@[bad/main")).rejects.toThrow(/^Database setup failed$/);
+    beforeEach(() => {
+      for (const name of ["PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGOPTIONS"]) vi.stubEnv(name, undefined);
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+    });
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    test.each([
+      ["databases", place, "postgres://user:secret@db.example.com/other"],
+      ["schemas, one with an uppercase setting", place, options("-c SEARCH_PATH=other")],
+      ["schemas, with repeated settings in another order", options("-c search_path=one -c search_path=two"), options("-c search_path=two -c search_path=one")],
+    ])("two %s share no answers", async (_name, firstUrl, secondUrl) => {
+      const other = await pgliteSql();
+      cleanup.push(() => other.close());
+      await migrate(other);
+      const first = (await instance(await scopeOf(firstUrl))).tenants, second = (await instance(await scopeOf(secondUrl), other)).tenants;
+      const ada = await first.accounts.createAccount(person("ada"), "Ada", oauth("ada"));
+      const { token } = await first.accounts.createToken(ada, "waiter");
+      expect((await first.fromToken(`Bearer ${token}`))?.id).toBe(ada);
+      expect(await second.fromToken(`Bearer ${token}`)).toBeNull();
+      expect(await second.byId(ada)).toBeNull();
+    });
+
+    test("a server that names the default schema ends the answers of one that does not", async () => {
+      const cached = (await instance(await scopeOf(place))).tenants, named = (await instance(await scopeOf(options("-c search_path=public")))).tenants;
+      const ada = await cached.accounts.createAccount(person("ada"), "Ada", oauth("ada"));
+      const { id, token } = await cached.accounts.createToken(ada, "waiter");
+      expect((await cached.fromToken(`Bearer ${token}`))?.id).toBe(ada);
+      await named.accounts.revokeToken(ada, id);
+      expect(await cached.fromToken(`Bearer ${token}`)).toBeNull();
+    });
+
+    test("startup options turn the cache off, and the log says so without the options", async () => {
+      // The URL of a hosted database, as the service uses it.
+      expect(await scopeOf(place + "?sslmode=require&channel_binding=require")).toMatchObject({ name: "1", database: (await databasePlace(place)).id });
+      expect(console.warn).not.toHaveBeenCalled();
+      expect((await scopeOf(options("-c statement_timeout=5000"))).name).toBeUndefined();
+      expect(vi.mocked(console.warn).mock.calls).toEqual([[expect.stringMatching(/^WG_DB_CACHE is off: .*startup options/)]]);
+      expect(String(vi.mocked(console.warn).mock.calls)).not.toMatch(/secret|statement_timeout/);
+      vi.stubEnv("PGOPTIONS", "-c search_path=other");
+      expect((await scopeOf(place)).name).toBeUndefined();
+      expect(console.warn).toHaveBeenCalledTimes(2);
+      await cacheScopeOf(place, { WG_HOSTED: host });
+      expect(console.warn).toHaveBeenCalledTimes(2);
+    });
+
+    test("the ID names the database that pg connects to, without credentials", async () => {
+      const idOf = async (url: string) => (await databasePlace("postgres://" + url)).id;
+      const id = await idOf("user:secret@DB.example.com/main?sslmode=require");
+      expect(id).toMatch(/^[0-9a-f]{16}$/);
+      for (const same of ["other:changed@db.example.com:5432/main", "user@/main?host=db.example.com",
+        "user@db.example.com/main?options=-c%20search_path%3Dtest"]) expect(await idOf(same)).toBe(id);
+      for (const other of ["user@db2.example.com/main", "user@db.example.com/other", "user@db.example.com:5433/main"]) expect(await idOf(other)).not.toBe(id);
+      // Without a name, pg uses the database of the user.
+      expect(await idOf("a@h")).toBe(await idOf("b@h/a"));
+      expect(await idOf("a@h")).not.toBe(await idOf("b@h"));
+      vi.stubEnv("PGDATABASE", "main");
+      expect(await idOf("user@db.example.com")).toBe(id);
+      await expect(idOf("user:secret@[bad/main")).rejects.toThrow(/^Database setup failed$/);
+    });
   });
 
   test("a new instance skips the schema check that another one of its release made", async () => {

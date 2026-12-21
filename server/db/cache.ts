@@ -34,11 +34,11 @@ interface Entry { value: unknown; stamp: string; generations: Record<string, str
 
 /** Where the answers of a service are. Every server of one database must use the same Redis server and prefix. */
 export interface CacheScope {
-  /** `databaseId` (sql.ts). All servers of the database share its generations, also the ones with the cache off. */
+  /** The ID of `databasePlace` (sql.ts). All servers of the database share its generations, also the ones with the cache off. */
   database: string;
   /** The public host name. Another environment on the same database has its own answers. */
   environment: string;
-  /** `WG_DB_CACHE`. Absent: read and store nothing, but still end the answers of other servers. */
+  /** `WG_DB_CACHE`. Absent (also with startup options): read and store nothing, but still end the answers of other servers. */
   name?: string;
 }
 

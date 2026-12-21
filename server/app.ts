@@ -26,7 +26,7 @@ import { noticeKinds } from "../src/lib/types.ts";
 import { deviceId } from "./pushstore.ts";
 import { configuredVapid, pushRoutes } from "./push.ts";
 import { filePushStore, type PushStore } from "./pushstore.ts";
-import { accountRoutes, attemptLimit, accountUsage } from "./account.ts";
+import { accountRoutes, attemptLimit } from "./account.ts";
 import { isLinearIdentifier, planRoutes } from "./plans.ts";
 import { createStarter, creationInput, starterTeam } from "./create-project.ts";
 import { claimRoutes } from "./claims.ts";
@@ -243,9 +243,9 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   const configIdentities = new WeakMap<Workspace, Promise<UsageWorkspace | null>>();
   async function usageScope(tenant: Tenant, workspace?: Workspace): Promise<UsageScope | null> {
     if (tenants) {
-      const account = await (await accountStore?.())?.readTenant(tenant.id);
-      const selected = workspace && account?.connections.find((entry) => entry.workspaceId === workspace.id);
-      return account ? accountUsage(account, workspace ? selected ?? null : undefined) : null;
+      // Each link connection asks, so this reads no database: the resolved tenant has the answer.
+      const { id, organizationId } = workspace ?? tenant.workspaces.find(({ attached }) => !attached) ?? {};
+      return id && organizationId ? { tenant: tenant.id, workspace: { id, organization: organizationId } } : null;
     }
     if (!workspace?.key) return null;
     let pending = configIdentities.get(workspace);
@@ -2064,11 +2064,16 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       }, lookupRevision);
     }));
   });
+  const link = {
+    hub, check,
+    stop: () => { stopTimers(); hub.stop(); redis?.close(); },
+    shutdown: () => { stopTimers(); return hub.shutdown().finally(() => redis?.close()); },
+  };
   let checking = false;
   const timer = linkEnabled && watchMs > 0 ? setInterval(() => {
     if (checking) return;
     checking = true;
-    void check().catch(reportLinkError).finally(() => { checking = false; });
+    void link.check().catch(reportLinkError).finally(() => { checking = false; });
   }, watchMs) : null;
   timer?.unref();
   const stopTimers = () => {
@@ -2083,10 +2088,6 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       injectRetryAfter(server);
       injectWebSocket(server);
     },
-    link: {
-      hub, check,
-      stop: () => { stopTimers(); hub.stop(); redis?.close(); },
-      shutdown: () => { stopTimers(); return hub.shutdown().finally(() => redis?.close()); },
-    },
+    link,
   });
 }

@@ -167,6 +167,9 @@ const migrations = [
   ],
 ];
 
+/** The schema version of this release. */
+export const SCHEMA_VERSION = migrations.length;
+
 export async function migrate(sql: Sql): Promise<void> {
   for (;;) {
     const applied = await sql.transaction(async ({ query }) => {

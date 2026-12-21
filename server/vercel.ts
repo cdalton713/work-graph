@@ -117,7 +117,7 @@ function createVercelService(env: NodeJS.ProcessEnv) {
   // The function must export a server immediately, including for upgrades. Its first request waits for migrations.
   let opening: ReturnType<typeof openServiceTenants> | undefined;
   const listeners = new Set<(id: string) => void>();
-  const directory = () => opening ??= openServiceTenants(env, linearAuth).then((tenants) => {
+  const directory = () => opening ??= openServiceTenants(env, linearAuth, { shareSchemaCheck: true }).then((tenants) => {
     tenants.onChange((id) => { for (const listener of listeners) listener(id); });
     return tenants;
   }).catch((error) => {

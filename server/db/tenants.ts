@@ -5,9 +5,10 @@ import type { SharedWorkspace, Tenant, Tenants } from "../tenants.ts";
 import { LinearSignInRequired, refreshLinearToken, type LinearAuth, type OAuthCredential } from "../linearauth.ts";
 import { LinearReconnectRequired } from "../linear.ts";
 import { createAccounts } from "./accounts.ts";
+import { noCache, redisCache, type Cache, type CacheScope } from "./cache.ts";
 import { credentialCrypto, type CredentialCrypto } from "./crypto.ts";
-import { migrate } from "./migrations.ts";
-import { postgresSql, type Sql } from "./sql.ts";
+import { migrate, SCHEMA_VERSION } from "./migrations.ts";
+import { databasePlace, postgresSql, type Sql } from "./sql.ts";
 
 const CACHE_MS = 10_000;
 const CACHE_LIMIT = 256;
@@ -19,13 +20,36 @@ export interface DatabaseTenantOptions {
   redis?: RedisLink;
   /** Use the same prefix as the Redis client. */
   prefix?: string;
+  /** Absent: no answers in Redis (cache.ts). */
+  cacheScope?: CacheScope;
+  /** A host that starts many instances: skip the schema check when another instance made it today. */
+  shareSchemaCheck?: boolean;
 }
 
-export async function openTenants(url: string, env: NodeJS.ProcessEnv, options?: DatabaseTenantOptions) {
+/** The schema check, unless an instance of the same release made it in the last day. */
+export async function migrateOnce(sql: Sql, cache: Cache) {
+  if (await cache.get("schema") === String(SCHEMA_VERSION)) return;
+  await migrate(sql);
+  await cache.set("schema", String(SCHEMA_VERSION));
+}
+
+const openCache = ({ redis, prefix = LINK_PREFIX, cacheScope, now }: DatabaseTenantOptions) =>
+  redis && cacheScope ? redisCache(redis, prefix, cacheScope, now) : noCache;
+
+export async function cacheScopeOf(url: string, env: NodeJS.ProcessEnv): Promise<CacheScope> {
+  const { id, startupOptions } = await databasePlace(url);
+  const name = env.WG_DB_CACHE?.trim();
+  if (name && startupOptions) console.warn("WG_DB_CACHE is off: the database connection has startup options (options in DATABASE_URL, or PGOPTIONS)");
+  return { database: id, environment: env.WG_HOSTED?.trim().toLowerCase() ?? "", name: startupOptions ? undefined : name };
+}
+
+export async function openTenants(url: string, env: NodeJS.ProcessEnv, settings: DatabaseTenantOptions = {}) {
   const crypto = credentialCrypto(env);
+  const options: DatabaseTenantOptions = { ...settings, cacheScope: await cacheScopeOf(url, env) };
   const sql = await postgresSql(url);
   try {
-    await migrate(sql);
+    if (options.shareSchemaCheck) await migrateOnce(sql, openCache(options));
+    else await migrate(sql);
     const directory = dbTenants(sql, crypto, options);
     return {
       ...directory,
@@ -40,8 +64,10 @@ export async function openTenants(url: string, env: NodeJS.ProcessEnv, options?:
   }
 }
 
-export function dbTenants(sql: Sql, crypto: CredentialCrypto, { redis, prefix = LINK_PREFIX, linearAuth, now = () => Date.now() }: DatabaseTenantOptions = {}) {
-  const cache = new Map<string, { expires: number; tenant: Promise<Tenant | null> }>();
+export function dbTenants(sql: Sql, crypto: CredentialCrypto, options: DatabaseTenantOptions = {}) {
+  const { redis, prefix = LINK_PREFIX, linearAuth, now = () => Date.now() } = options;
+  const cache = new Map<string, { expires: number; stamp?: string; tenant: Promise<Tenant | null> }>();
+  const shared = openCache(options);
   const memberships = new Map<string, {
     expires: number;
     owners?: Set<string>;
@@ -78,7 +104,7 @@ export function dbTenants(sql: Sql, crypto: CredentialCrypto, { redis, prefix = 
       const message = JSON.stringify({ kind: "account-changed", source, tenant, ...(membersOnly && { membersOnly }) });
       await redis.run((client) => client.publish(prefix + "events", message));
     }
-  });
+  }, shared);
 
   function oauthKey(auth: LinearAuth, tenant: string, id: string, initial: OAuthCredential, attached: boolean) {
     const key = refreshedKey(auth, tenant, id, initial);
@@ -108,23 +134,51 @@ export function dbTenants(sql: Sql, crypto: CredentialCrypto, { redis, prefix = 
     };
   }
 
+  function remember(key: string, tenant: Promise<Tenant | null>, stamp?: string) {
+    cache.delete(key);
+    if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value!);
+    cache.set(key, { expires: now() + CACHE_MS, stamp, tenant });
+    return tenant;
+  }
+
   async function byId(id: string): Promise<Tenant | null> {
     if (!uuid.test(id)) return null;
     const key = id.toLowerCase();
-    const time = now();
-    const cached = cache.get(key);
-    if (cached && cached.expires > time) return cached.tenant;
-    cache.delete(key);
-    if (cache.size >= CACHE_LIMIT) {
-      const oldest = cache.keys().next().value;
-      if (oldest !== undefined) cache.delete(oldest);
+    const keyFor = linearAuth ? (id: string, initial: OAuthCredential, attached: boolean) => oauthKey(linearAuth, key, id, initial, attached) : undefined;
+    if (shared.usable) {
+      // Redis says on each call if the account changed. Keep the decrypted account while it did not.
+      const { value, stamp } = await accounts.readTenantRows(key, !!linearAuth);
+      const kept = cache.get(key);
+      if (stamp && kept?.stamp === stamp) return kept.tenant;
+      const tenant = Promise.resolve(accounts.buildTenant(value, keyFor));
+      return stamp ? remember(key, tenant, stamp) : tenant;
     }
-    const tenant = accounts.resolveTenant(key, linearAuth ? (id, initial, attached) => oauthKey(linearAuth, key, id, initial, attached) : undefined).catch((error: unknown) => {
+    const cached = cache.get(key);
+    if (cached && cached.expires > now()) return cached.tenant;
+    const tenant = accounts.resolveTenant(key, keyFor).catch((error: unknown) => {
       if (cache.get(key)?.tenant === tenant) cache.delete(key);
       throw error;
     });
-    cache.set(key, { expires: time + CACHE_MS, tenant });
-    return tenant;
+    return remember(key, tenant);
+  }
+
+  /** Without Redis: the memberships of the last ten seconds. */
+  function recentMemberships(account: string) {
+    const time = now();
+    const cached = memberships.get(account);
+    if (cached && cached.expires > time) return cached.rows;
+    memberships.delete(account);
+    if (memberships.size >= CACHE_LIMIT) memberships.delete(memberships.keys().next().value!);
+    const rows = accounts.shares.memberships(account).then((found) => {
+      const current = memberships.get(account);
+      if (current?.rows === rows) current.owners = new Set(found.map(({ ownerId }) => ownerId));
+      return found;
+    }).catch((error) => {
+      if (memberships.get(account)?.rows === rows) memberships.delete(account);
+      throw error;
+    });
+    memberships.set(account, { expires: time + CACHE_MS, rows });
+    return rows;
   }
 
   return {
@@ -145,23 +199,8 @@ export function dbTenants(sql: Sql, crypto: CredentialCrypto, { redis, prefix = 
     byId,
     async sharedWorkspaces(account) {
       if (!uuid.test(account)) return [];
-      const time = now();
-      let cached = memberships.get(account);
-      if (!cached || cached.expires <= time) {
-        memberships.delete(account);
-        if (memberships.size >= CACHE_LIMIT) memberships.delete(memberships.keys().next().value!);
-        const rows = accounts.shares.memberships(account).then((found) => {
-          const current = memberships.get(account);
-          if (current?.rows === rows) current.owners = new Set(found.map(({ ownerId }) => ownerId));
-          return found;
-        }).catch((error) => {
-          if (memberships.get(account)?.rows === rows) memberships.delete(account);
-          throw error;
-        });
-        cached = { expires: time + CACHE_MS, rows };
-        memberships.set(account, cached);
-      }
-      const resolved = await Promise.all((await cached.rows).map(async (row): Promise<SharedWorkspace | null> => {
+      const rows = await (shared.usable ? accounts.shares.memberships(account) : recentMemberships(account));
+      const resolved = await Promise.all(rows.map(async (row): Promise<SharedWorkspace | null> => {
         const owner = await byId(row.ownerId);
         const workspace = owner?.workspaces.find((entry) => entry.connectionId === row.connectionId);
         if (!owner || !workspace || workspace.needsKey || workspace.attached) return null;

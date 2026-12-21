@@ -826,7 +826,8 @@ Set these values in the server environment. Keep secrets in the host's secret st
 | `WG_DATA_KEY_OLD` | For key rotation | Earlier data keys, separated by commas or spaces. The server can still read credentials encrypted with these keys. | Yes |
 | `WG_ALLOWED_ORGS` | No | Linear workspaces that can sign in. Separate entries with commas or spaces. | No |
 | `WG_LINEAR_ATTACH_OAUTH` | No | `1` lets users attach more workspaces through the Linear OAuth application. Unset: they attach with a personal API key. | No |
-| `WG_REDIS_URL` | On a function host or with multiple instances | Redis connection URL for link state, account changes, and personal key-check counters. | Yes |
+| `WG_REDIS_URL` | On a function host or with multiple instances | Redis connection URL for link state, account changes, [stored database answers](#idle-database), and personal key-check counters. | Yes |
+| `WG_DB_CACHE` | No | Name of the database answers in Redis. Unset: off. Read [Idle database](#idle-database) before you set it. | No |
 | `WG_REDIS_PREFIX` | No | Isolates deployments on a Redis server. The default is `wg:link:`. | No |
 | `WG_LINK_MAX_AGE` | No | Maximum socket age in seconds from the join. The server can close the socket up to 10% earlier. The container accepts 60 to 2147483 seconds. Unset or 0 disables the container age limit. See the function limits below. | No |
 | `WG_LINK_PONG_MS` | No | Pong deadline in milliseconds. Use 25000 to 300000. The default is 45000. Use 0 to turn off the deadline if the host drops pong frames. Set a socket age limit in that case. | No |
@@ -838,6 +839,46 @@ Set these values in the server environment. Keep secrets in the host's secret st
 | `ADMINS` | No | Emails of the admins who can view the page as another account, separated by commas. See [View as another account](#view-as-another-account). | No |
 
 The Postgres driver also reads `PG*` environment values, such as `PGSSLMODE` for TLS.
+
+#### Idle database
+
+Connected coordinators and agent senders keep a hosted database awake, because each reconnect and heartbeat reads
+Postgres. With `WG_REDIS_URL` and `WG_DB_CACHE` set, Redis keeps the answers that they need again: the account of a
+coordinator token, the account with its encrypted Linear credentials, project memberships, claims, and the version of
+the latest plan. All answers expire on the hour, so an idle database wakes about once an hour.
+
+To turn the cache on:
+
+1. Deploy this release to every server of the database with `WG_DB_CACHE` unset. Wait until the instances of the earlier
+   release are gone (on a function host, the maximum duration: 5 minutes).
+2. Set `WG_DB_CACHE` to a name that you did not use before, such as `1`, and deploy again.
+
+To turn the cache off, unset `WG_DB_CACHE` and deploy.
+
+To roll back to a release without the cache:
+
+1. Deploy the current release with `WG_DB_CACHE` unset. Wait 5 minutes, until no server reads the stored answers.
+2. Roll back.
+3. To turn the cache on again later, do the two steps above with a new name. A new name starts empty, so no key needs a
+   manual delete.
+
+In an emergency you can roll back directly. The earlier release does not end the stored answers. A server that still
+runs with the cache can then accept a token or member that the earlier release removed, until the next full hour.
+
+- A change in the service ends the stored answers on every server before Postgres commits it, also when the cache is off.
+  If Redis is down, the change fails with HTTP 503 and nothing changes. This applies to a sign-in, token, membership,
+  workspace, credential refresh, claim, or plan.
+- A change that you make directly in Postgres can take until the next full hour. Revoke access in the service.
+  The same limit applies in the rare case that Redis loses data during a change and then also refuses the cleanup after it.
+- The full hour is the hour of the server's clock. An answer stored just after it, or by a server whose clock is ahead, lasts up to 60 minutes.
+- All servers of one database must use the same Redis server, `WG_REDIS_PREFIX`, and database host name in `DATABASE_URL`.
+  They must also use the same schema. If the role or the database has a different default `search_path`, use a different prefix.
+  A server whose connection has startup options (`options` in `DATABASE_URL`, or `PGOPTIONS`) keeps the cache off, and
+  logs that at the start.
+  Do not share a prefix between machines that each use their own `localhost` database. Other different databases can share a Redis server and prefix.
+- **Last used** of a coordinator token can be up to an hour old.
+- Without the cache, each instance keeps accounts and memberships for 10 seconds, and connected clients keep the database awake.
+- An open page still reads Postgres when it loads its project list.
 
 #### Sentry error monitoring
 
@@ -890,7 +931,8 @@ Postgres holds names, email addresses, user IDs, and organization IDs from Linea
 workspace records with team keys, and encrypted Linear OAuth tokens and personal API keys. Coordinator token
 records hold the token hash, name, and creation, last use, and revocation times. The operator holds the key that
 encrypts Linear credentials. The server processes issue text and worker output in memory. With Redis, link traffic and state
-such as queued messages and open worker questions can also pass through Redis. Postgres holds no issue text.
+such as queued messages and open worker questions can also pass through Redis. With `WG_DB_CACHE`, Redis also keeps copies of account data for
+up to an hour: names, workspace records with their encrypted credentials, memberships, claims, and token hashes. Postgres holds no issue text.
 
 See [Usage data](#usage-data) for setup and controls.
 

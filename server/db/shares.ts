@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { tokenHash, type CredentialCrypto } from "./crypto.ts";
+import { heldTransaction, noCache, type Cache } from "./cache.ts";
 import type { Query, Sql } from "./sql.ts";
 
 export const SHARE_KINDS = ["view", "collab"] as const;
@@ -15,7 +16,7 @@ type Share = { id: string; tenant: string; connection: string; project: string; 
 const roleFor = (kind: ShareKind): MemberRole => kind === "view" ? "viewer" : "collaborator";
 type Member = { id: string; name: string; email: string; role: MemberRole; joinedAt: Date; accessRequestedAt: Date | null };
 
-export function createShares(sql: Sql, crypto: CredentialCrypto, notify: (tenant: string, membersOnly?: boolean) => Promise<void>) {
+export function createShares(sql: Sql, crypto: CredentialCrypto, notify: (tenant: string, membersOnly?: boolean) => Promise<void>, cache: Cache = noCache) {
   const binding = (tenant: string, share: string) => ({ tenant, connection: "share:" + share, field: "credential" as const });
 
   async function lock(query: Query, tenant: string) {
@@ -40,7 +41,7 @@ export function createShares(sql: Sql, crypto: CredentialCrypto, notify: (tenant
   }
 
   async function changeMemberWithClaims(project: ProjectScope, member: string, role?: MemberRole) {
-    const released = await sql.transaction(async ({ query }) => {
+    const released = await heldTransaction(sql, cache, async ({ query }) => {
       if (!await lock(query, project[0])) return null;
       const rows = role
         ? await query(`UPDATE project_members SET role = $5, access_requested_at = CASE WHEN $5 = 'viewer' THEN NULL ELSE access_requested_at END WHERE ${scope} AND user_id = $4 RETURNING user_id`, [...project, member, role])
@@ -50,7 +51,7 @@ export function createShares(sql: Sql, crypto: CredentialCrypto, notify: (tenant
       const deleted = await query<{ node: string }>(
         `DELETE FROM node_claims WHERE ${scope} AND holder_user_id = $4 RETURNING node_key AS node`, [...project, member]);
       return deleted.map(({ node }) => node).sort();
-    });
+    }, (released) => released ? [project[0]] : []);
     if (released) await notify(project[0], true);
     return released;
   }
@@ -68,8 +69,9 @@ export function createShares(sql: Sql, crypto: CredentialCrypto, notify: (tenant
       return [...new Set([rows[0].owner, ...rows.flatMap(({ collaborator }) => collaborator ? [collaborator] : [])])];
     },
 
-    memberships(account: string) {
-      return sql.query<{ id: string; ownerId: string; connectionId: string; projectId: string; name: string; role: MemberRole }>(`
+    async memberships(account: string) {
+      return (await cache.read("memberships:" + account, [account], async () => {
+        const value = await sql.query<{ id: string; ownerId: string; connectionId: string; projectId: string; name: string; role: MemberRole }>(`
         SELECT m.id, m.tenant_id AS "ownerId", m.connection_id AS "connectionId",
           m.project_id AS "projectId", s.project_name AS name, m.role
         FROM project_members m
@@ -77,6 +79,8 @@ export function createShares(sql: Sql, crypto: CredentialCrypto, notify: (tenant
         JOIN shares s ON s.id = m.share_id
         WHERE t.id = $1
         ORDER BY s.project_name, m.id`, [account]);
+        return { value, subjects: [...new Set(value.map(({ ownerId }) => ownerId))] };
+      })).value;
     },
 
     async list(project: ProjectScope) {
@@ -206,7 +210,7 @@ export function createShares(sql: Sql, crypto: CredentialCrypto, notify: (tenant
 
     async join(account: string, token: string) {
       const hash = tokenHash(token);
-      const result = await sql.transaction(async ({ query }) => {
+      const result = await heldTransaction(sql, cache, async ({ query }) => {
         const candidate = await find(query, hash);
         if (!candidate) return null;
         const owner = await lock(query, candidate.tenant);
@@ -232,7 +236,7 @@ export function createShares(sql: Sql, crypto: CredentialCrypto, notify: (tenant
           VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant_id, connection_id, project_id, user_id)
           DO UPDATE SET role = EXCLUDED.role, share_id = EXCLUDED.share_id RETURNING id`, [...params, member.id, role, share.id]);
         return { share, project, role, membership: joined.id, changed: true } as const;
-      });
+      }, (joined) => joined && joined !== "full" && joined.changed ? [account, joined.share.tenant] : []);
       if (result && result !== "full" && result.changed) {
         await Promise.all([notify(result.share.tenant, true), notify(account, true)]);
       }

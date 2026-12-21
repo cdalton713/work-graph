@@ -1,4 +1,5 @@
 import { lockProjectActor, type ClaimScope } from "./claims.ts";
+import { heldTransaction, noCache, type Cache } from "./cache.ts";
 import type { Sql } from "./sql.ts";
 
 export type PlanData = { plan: Record<string, unknown>; keymap: Record<string, unknown> };
@@ -11,8 +12,9 @@ const historyColumns = 'p.version, u.name AS writer, p.written_at AS "writtenAt"
 type Operation = { kind: "get"; version?: number } | { kind: "list" }
   | { kind: "put"; match?: string[]; initialize: boolean; data: PlanData };
 
-export function createPlans(sql: Sql) {
-  return (scope: ClaimScope, operation: Operation) => sql.transaction(async ({ query }) => {
+export function createPlans(sql: Sql, cache: Cache = noCache) {
+  const subject = ({ project }: ClaimScope) => "plan:" + JSON.stringify(project);
+  const run = (scope: ClaimScope, operation: Operation) => heldTransaction(sql, cache, async ({ query }) => {
     const { project } = scope;
     const actor = await lockProjectActor(query, scope);
     if (!actor?.role) return { status: 404 } as const;
@@ -51,5 +53,15 @@ export function createPlans(sql: Sql) {
       await query(`DELETE FROM project_plans p WHERE ${onProject} AND p.version <= $4`, [...project, version - 50]);
     }
     return { status: 200, version, role } as const;
-  });
+  }, ({ status }) => operation.kind === "put" && status === 200 ? [subject(scope)] : []);
+  /** The latest version for this reader, or null. A waiting `wg` asks for it every few seconds. */
+  const version = async (scope: ClaimScope): Promise<number | null> => {
+    const { project, account, membership } = scope;
+    return (await cache.read("plan:" + JSON.stringify([project, account, membership]), [project[0], account, subject(scope)], async () => {
+      const result = await run(scope, { kind: "get" });
+      const found = "plan" in result ? result.plan?.version ?? null : null;
+      return { value: found, keep: found !== null };
+    })).value;
+  };
+  return Object.assign(run, { version });
 }

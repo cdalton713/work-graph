@@ -11,6 +11,7 @@ export const SOURCE_FILES: readonly string[] = [
   "server/claims.ts",
   "server/create-project.ts",
   "server/db/accounts.ts",
+  "server/db/cache.ts",
   "server/db/claims.ts",
   "server/db/crypto.ts",
   "server/db/migrations.ts",

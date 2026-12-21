@@ -101,13 +101,19 @@ export function planRoutes(access?: (c: Context) => Promise<Access | Response>, 
     const requested = c.req.param("version");
     const version = requested === undefined ? undefined : Number(requested);
     if (requested !== undefined && (!/^[1-9][0-9]*$/.test(requested) || version! > 2147483647)) return missing(c);
+    const match = versionTags(c.req.header("if-none-match"));
+    if (requested === undefined && match?.length) {
+      const latest = await target.plans.version(target.scope);
+      if (latest !== null && match.includes(String(latest))) {
+        return c.body(null, 304, { ETag: tag(latest), "Cache-Control": "private, no-cache" });
+      }
+    }
     const result = await target.plans(target.scope, { kind: "get", version });
     if (result.status === 403) return forbidden(c);
     if (!("plan" in result) || !result.plan) return missing(c);
     const etag = tag(result.plan.version);
     c.header("ETag", etag);
     c.header("Cache-Control", "private, no-cache");
-    const match = versionTags(c.req.header("if-none-match"));
     if (match?.includes("*") || match?.includes(String(result.plan.version))) {
       return c.body(null, 304);
     }

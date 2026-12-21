@@ -45,11 +45,12 @@ export async function openDatabaseTenants(
   return openTenants(env.DATABASE_URL, env, options);
 }
 
-export async function openServiceTenants(env: NodeJS.ProcessEnv, linearAuth: LinearAuth) {
+export async function openServiceTenants(env: NodeJS.ProcessEnv, linearAuth: LinearAuth,
+  options?: Pick<import("./db/tenants.ts").DatabaseTenantOptions, "shareSchemaCheck">) {
   const prefix = (env.WG_REDIS_PREFIX || LINK_PREFIX) + "accounts:";
   const redis = env.WG_REDIS_URL ? connectRedis(env.WG_REDIS_URL, prefix) : undefined;
   try {
-    const directory = (await openDatabaseTenants(env, { linearAuth, redis, prefix }))!;
+    const directory = (await openDatabaseTenants(env, { ...options, linearAuth, redis, prefix }))!;
     return {
       ...directory,
       async close() {

@@ -1,3 +1,4 @@
+import { noCache, whileHeld, type Cache } from "./cache.ts";
 import type { Query, Sql } from "./sql.ts";
 
 export const claimJobs = ["dispatch", "review", "ci", "threads", "restack"] as const;
@@ -45,8 +46,8 @@ export async function lockProjectActor(query: Query, scope: ClaimScope) {
   return actor;
 }
 
-export function createClaims(sql: Sql) {
-  return (scope: ClaimScope, operation: Operation) => sql.transaction(async ({ query }) => {
+export function createClaims(sql: Sql, cache: Cache = noCache, now: () => number = Date.now) {
+  const run = (scope: ClaimScope, operation: Operation) => sql.transaction(async ({ query }) => {
     const { project } = scope;
     const actor = await lockProjectActor(query, scope);
     if (!actor?.role) return { status: 404 } as const;
@@ -111,4 +112,16 @@ export function createClaims(sql: Sql) {
     if (operation.kind !== "post" && !current) return { status: 404 } as const;
     return { status: 409 } as const;
   });
+  return async (scope: ClaimScope, operation: Operation): ReturnType<typeof run> => {
+    const { project, account, membership } = scope;
+    const subject = "claims:" + JSON.stringify(project);
+    if (operation.kind !== "list") return whileHeld(cache, subject, () => run(scope, operation));
+    const { value, stamp } = await cache.read("claims:" + JSON.stringify([project, account, membership]), [project[0], account, subject], async () => {
+      const result = await run(scope, operation);
+      return { value: result, keep: result.status === 200 };
+    });
+    // A lease can end while the list is stored.
+    return stamp && "claims" in value && value.claims
+      ? { ...value, claims: value.claims.map((claim) => ({ ...claim, stale: new Date(claim.leaseUntil).getTime() <= now() })) } : value;
+  };
 }

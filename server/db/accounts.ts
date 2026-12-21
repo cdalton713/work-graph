@@ -3,6 +3,7 @@ import type { Tenant } from "../tenants.ts";
 import type { Workspace } from "../workspaces.ts";
 import { LinearSignInRequired, type OAuthCredential } from "../linearauth.ts";
 import { coordinatorToken, tokenHash, type CredentialCrypto } from "./crypto.ts";
+import { noCache, whileHeld, type Cache } from "./cache.ts";
 import type { Query, Sql } from "./sql.ts";
 import type { AgentSettings } from "../../src/lib/agents.ts";
 import { createPlans } from "./plans.ts";
@@ -12,6 +13,7 @@ import { createViewGrants } from "./viewgrants.ts";
 
 export const MAX_CONNECTIONS = 10;
 export const MAX_LIVE_TOKENS = 10;
+const TOKEN_MEMORY = 256;
 
 type User = { linearUserId: string; linearOrgId: string; name: string; email: string };
 export type ConnectionCredential =
@@ -27,6 +29,8 @@ type Connection = Settings & {
   attached: boolean;
 };
 type EncryptedConnection = Connection & { tenantId: string; credential: string | null; refreshToken: string | null };
+type TenantRows = { id: string; human: string; connections: EncryptedConnection[] };
+type OauthKey = (id: string, initial: OAuthCredential, attached: boolean) => (rejected?: string) => Promise<string>;
 type Token = { id: string; name: string; createdAt: Date; lastUsedAt: Date | null; revokedAt: Date | null };
 
 const connectionFields = `id, workspace_id AS "workspaceId", linear_org_id AS "linearOrgId",
@@ -44,7 +48,7 @@ function requireUuid(id: string) {
   }
 }
 
-export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (tenant: string, membersOnly?: boolean) => void | Promise<void> = () => {}) {
+export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (tenant: string, membersOnly?: boolean) => void | Promise<void> = () => {}, cache: Cache = noCache) {
   function encrypt(tenant: string, connection: string, credential: ConnectionCredential) {
     return [
       credential.kind,
@@ -91,18 +95,19 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
 
   async function change<T>(tenant: string, run: (query: Query, account: { id: string; owner: string }) => Promise<T>): Promise<T> {
     requireUuid(tenant);
-    const { id, result } = await sql.transaction(async ({ query }) => {
+    const { id, result } = await whileHeld(cache, tenant, () => sql.transaction(async ({ query }) => {
       // All writes for this tenant take the same lock before checking limits or positions.
       const [row] = await query<{ id: string; owner: string }>(
         "SELECT id, owner_user_id AS owner FROM tenants WHERE id = $1 FOR UPDATE", [tenant]);
       if (!row) throw new Error("Account not found");
       return { id: row.id, result: await run(query, row) };
-    });
+    }));
     await notify(id);
     return result;
   }
 
   async function notify(tenant: string, membersOnly?: boolean) {
+    await cache.settle(tenant);
     try {
       if (membersOnly) await changed(tenant, true);
       else await changed(tenant);
@@ -132,11 +137,75 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
     if (changed.length) await notify(row.tenantId);
   }
 
+  /** The account and its connections, with the credentials still encrypted. */
+  async function readTenantRows(tenant: string, oauth: boolean) {
+    requireUuid(tenant);
+    return cache.read<TenantRows | null>("tenant:" + tenant + (oauth ? ":oauth" : ""), [tenant], () => sql.transaction(async ({ query }) => {
+      const [account] = await query<{ id: string; human: string }>(
+        "SELECT id, human FROM tenants WHERE id = $1 FOR SHARE", [tenant]);
+      if (!account) return { value: null, keep: false };
+      const connections = await query<EncryptedConnection>(`SELECT ${encryptedFields} FROM linear_connections
+        WHERE tenant_id = $1 AND (status = 'ok' OR ($2 AND kind = 'oauth' AND linear_org_id = ${ownerOrg}))
+        ORDER BY position, id`, [tenant, oauth]);
+      return { value: { ...account, connections } };
+    }));
+  }
+
+  function buildTenant(rows: TenantRows | null, oauthKey?: OauthKey): Tenant | null {
+    if (!rows) return null;
+    const { connections, ...account } = rows;
+    return {
+      ...account,
+      workspaces: connections.flatMap<Workspace>((stored) => {
+        // A row from the cache has its dates as text.
+        const row = { ...stored, expiresAt: stored.expiresAt && new Date(stored.expiresAt) };
+        const workspace = { connectionId: row.id, organizationId: row.linearOrgId, id: row.workspaceId, name: row.name,
+          team: row.team, teamLabels: row.teamLabels, attached: row.attached };
+        if (row.status === "needs_key") return [{ ...workspace, kind: row.kind, key: "", needsKey: true }];
+        let credential: ConnectionCredential;
+        try {
+          credential = decrypt(row);
+        } catch {
+          console.error(`Cannot decrypt database credential for connection ${row.id}`);
+          return [];
+        }
+        if (credential.kind === "api_key") {
+          return [{ ...workspace, kind: credential.kind, key: credential.key, rejectApiKey: () => rejectApiKey(row) }];
+        }
+        return [{ ...workspace, kind: credential.kind, key: credential.key, oauthKey: oauthKey?.(row.id, credential, row.attached) }];
+      }),
+    };
+  }
+
+  const usedKey = (hash: string) => "token-used:" + hash;
+  /** Tokens that Postgres refused. A revoked or unknown token never becomes valid, and its client can retry for days. */
+  const refused = new Set<string>();
+  const touched = new Map<string, number>();
+  function bounded(entries: { size: number; delete(key: string): unknown; keys(): Iterator<string> }) {
+    if (entries.size >= TOKEN_MEMORY) entries.delete(entries.keys().next().value!);
+  }
+  /** Postgres records a token's use only when it answers. Between those times Redis has the last use. */
+  async function touch(hash: string) {
+    const time = Date.now();
+    if (time - (touched.get(hash) ?? -Infinity) < 60_000) return;
+    touched.delete(hash);
+    bounded(touched);
+    touched.set(hash, time);
+    await cache.set(usedKey(hash), new Date(time).toISOString(), 90 * 86_400);
+  }
+  async function withLastUse<T extends { tokenHash: string; lastUsedAt: Date | null }>(rows: T[]) {
+    const used = await cache.get(rows.map((row) => usedKey(row.tokenHash)));
+    return rows.map(({ tokenHash: _, ...row }, i) => {
+      const at = used[i] ? new Date(used[i]) : null;
+      return { ...row, lastUsedAt: at && (!row.lastUsedAt || at > row.lastUsedAt) ? at : row.lastUsedAt };
+    });
+  }
+
   return {
-    shares: createShares(sql, crypto, notify),
-    claims: createClaims(sql),
-    plans: createPlans(sql),
-    viewGrants: createViewGrants(sql),
+    shares: createShares(sql, crypto, notify, cache),
+    claims: createClaims(sql, cache),
+    plans: createPlans(sql, cache),
+    viewGrants: createViewGrants(sql, cache),
     async signIn(user: User, first: NewConnection, observed?: (id: string, created: boolean) => void) {
       const tenant = await sql.transaction(async ({ query }) => {
         // A concurrent first callback waits on the unique identity. For an existing
@@ -200,6 +269,8 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
         return { credential };
       });
       if (result.changedTenant) await notify(result.changedTenant);
+      // The caller had an old credential, so the stored account has it too.
+      else await cache.settle(tenant);
       if (!result.credential) throw new LinearSignInRequired();
       return result.credential;
     },
@@ -258,9 +329,14 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
 
     async claimFirstConnection(tenant: string) {
       requireUuid(tenant);
-      const rows = await sql.query(`UPDATE tenants SET first_usage_connection = true
-        WHERE id = $1 AND NOT first_usage_connection RETURNING id`, [tenant]);
-      return rows.length > 0;
+      let claimed = false;
+      await cache.read("first-connection:" + tenant, [tenant], async () => {
+        const rows = await sql.query(`UPDATE tenants SET first_usage_connection = true
+          WHERE id = $1 AND NOT first_usage_connection RETURNING id`, [tenant]);
+        claimed = rows.length > 0;
+        return { value: true };
+      });
+      return claimed;
     },
 
     async claimOnboardingComplete(tenant: string) {
@@ -279,15 +355,15 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
 
     async tokenSummary(tenant: string) {
       requireUuid(tenant);
-      const rows = await sql.query<(Token | { id: null }) & { connected: boolean }>(`
-        SELECT ${tokenFields}, EXISTS (
+      const rows = await sql.query<((Token & { tokenHash: string }) | { id: null }) & { connected: boolean }>(`
+        SELECT ${tokenFields}, token_hash AS "tokenHash", EXISTS (
           SELECT 1 FROM coordinator_tokens WHERE tenant_id = $1 AND last_used_at IS NOT NULL
         ) AS connected FROM (SELECT 1) account
         LEFT JOIN coordinator_tokens ON tenant_id = $1 AND revoked_at IS NULL
         ORDER BY created_at, id`, [tenant]);
       return {
         connected: rows[0]?.connected ?? false,
-        tokens: rows.filter((row): row is Token & { connected: boolean } => row.id !== null)
+        tokens: (await withLastUse(rows.filter((row): row is Token & { tokenHash: string; connected: boolean } => row.id !== null)))
           .map(({ id, name, createdAt, lastUsedAt }) =>
           ({ id, name, createdAt, lastUsedAt })),
       };
@@ -301,35 +377,10 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
       return row?.credential != null ? decrypt(row) : null;
     },
 
-    async resolveTenant(tenant: string, oauthKey?: (id: string, initial: OAuthCredential, attached: boolean) => (rejected?: string) => Promise<string>): Promise<Tenant | null> {
-      requireUuid(tenant);
-      return sql.transaction(async ({ query }) => {
-        const [account] = await query<{ id: string; human: string }>(
-          "SELECT id, human FROM tenants WHERE id = $1 FOR SHARE", [tenant]);
-        if (!account) return null;
-        const connections = await query<EncryptedConnection>(`SELECT ${encryptedFields} FROM linear_connections
-          WHERE tenant_id = $1 AND (status = 'ok' OR ($2 AND kind = 'oauth' AND linear_org_id = ${ownerOrg}))
-          ORDER BY position, id`, [tenant, !!oauthKey]);
-        return {
-          ...account,
-          workspaces: connections.flatMap<Workspace>((row) => {
-            const workspace = { connectionId: row.id, organizationId: row.linearOrgId, id: row.workspaceId, name: row.name,
-              team: row.team, teamLabels: row.teamLabels, attached: row.attached };
-            if (row.status === "needs_key") return [{ ...workspace, kind: row.kind, key: "", needsKey: true }];
-            let credential: ConnectionCredential;
-            try {
-              credential = decrypt(row);
-            } catch {
-              console.error(`Cannot decrypt database credential for connection ${row.id}`);
-              return [];
-            }
-            if (credential.kind === "api_key") {
-              return [{ ...workspace, kind: credential.kind, key: credential.key, rejectApiKey: () => rejectApiKey(row) }];
-            }
-            return [{ ...workspace, kind: credential.kind, key: credential.key, oauthKey: oauthKey?.(row.id, credential, row.attached) }];
-          }),
-        };
-      });
+    readTenantRows,
+    buildTenant,
+    async resolveTenant(tenant: string, oauthKey?: OauthKey): Promise<Tenant | null> {
+      return buildTenant((await readTenantRows(tenant, !!oauthKey)).value, oauthKey);
     },
 
     /** Connects another workspace with Linear OAuth, or replaces the credential of the attached workspace of that organization. */
@@ -439,7 +490,8 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
 
     async listTokens(tenant: string) {
       requireUuid(tenant);
-      return sql.query<Token>(`SELECT ${tokenFields} FROM coordinator_tokens WHERE tenant_id = $1 ORDER BY created_at, id`, [tenant]);
+      return withLastUse(await sql.query<Token & { tokenHash: string }>(`SELECT ${tokenFields}, token_hash AS "tokenHash"
+        FROM coordinator_tokens WHERE tenant_id = $1 ORDER BY created_at, id`, [tenant]));
     },
 
     async revokeToken(tenant: string, id: string) {
@@ -451,18 +503,24 @@ export function createAccounts(sql: Sql, crypto: CredentialCrypto, changed: (ten
       });
     },
 
-    useToken(token: string) {
-      return sql.transaction(async ({ query }) => {
-        const params = [tokenHash(token)];
+    async useToken(token: string): Promise<string | null> {
+      const hash = tokenHash(token);
+      if (refused.has(hash)) return null;
+      const { value: tenant } = await cache.read<string | null>("token:" + hash, [], () => sql.transaction(async ({ query }) => {
         const [used] = await query<{ tenant: string }>(`UPDATE coordinator_tokens SET last_used_at = now()
           WHERE token_hash = $1 AND revoked_at IS NULL
           AND (last_used_at IS NULL OR last_used_at <= now() - interval '1 minute')
-          RETURNING tenant_id AS tenant`, params);
-        if (used) return used.tenant;
-        const [live] = await query<{ tenant: string }>(`SELECT tenant_id AS tenant
-          FROM coordinator_tokens WHERE token_hash = $1 AND revoked_at IS NULL`, params);
-        return live?.tenant ?? null;
-      });
+          RETURNING tenant_id AS tenant`, [hash]);
+        const [live] = used ? [used] : await query<{ tenant: string }>(`SELECT tenant_id AS tenant
+          FROM coordinator_tokens WHERE token_hash = $1 AND revoked_at IS NULL`, [hash]);
+        return live ? { value: live.tenant, subjects: [live.tenant] } : { value: null, keep: false };
+      }));
+      if (tenant) await touch(hash);
+      else {
+        bounded(refused);
+        refused.add(hash);
+      }
+      return tenant;
     },
 
     async deleteAccount(tenant: string, revocation?: { id: string; refreshToken: string }) {

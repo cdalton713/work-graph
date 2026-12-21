@@ -5,10 +5,10 @@ import type { SharedWorkspace, Tenant, Tenants } from "../tenants.ts";
 import { LinearSignInRequired, refreshLinearToken, type LinearAuth, type OAuthCredential } from "../linearauth.ts";
 import { LinearReconnectRequired } from "../linear.ts";
 import { createAccounts } from "./accounts.ts";
-import { databaseId, noCache, redisCache, type Cache, type CacheScope } from "./cache.ts";
+import { noCache, redisCache, type Cache, type CacheScope } from "./cache.ts";
 import { credentialCrypto, type CredentialCrypto } from "./crypto.ts";
 import { migrate, SCHEMA_VERSION } from "./migrations.ts";
-import { postgresSql, type Sql } from "./sql.ts";
+import { databaseId, postgresSql, type Sql } from "./sql.ts";
 
 const CACHE_MS = 10_000;
 const CACHE_LIMIT = 256;
@@ -37,10 +37,10 @@ const openCache = ({ redis, prefix = LINK_PREFIX, cacheScope, now }: DatabaseTen
   redis && cacheScope ? redisCache(redis, prefix, cacheScope, now) : noCache;
 
 export async function openTenants(url: string, env: NodeJS.ProcessEnv, settings: DatabaseTenantOptions = {}) {
-  const database = databaseId(url);
-  const options: DatabaseTenantOptions = { ...settings,
-    ...(database && { cacheScope: { database, environment: env.WG_HOSTED?.trim().toLowerCase() ?? "", name: env.WG_DB_CACHE?.trim() } }) };
   const crypto = credentialCrypto(env);
+  const options: DatabaseTenantOptions = { ...settings, cacheScope: {
+    database: await databaseId(url), environment: env.WG_HOSTED?.trim().toLowerCase() ?? "", name: env.WG_DB_CACHE?.trim(),
+  } };
   const sql = await postgresSql(url);
   try {
     if (options.shareSchemaCheck) await migrateOnce(sql, openCache(options));

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Pool as PgPool, PoolClient, PoolConfig } from "pg";
 import { reportCode } from "../../src/lib/errorReport.ts";
 
@@ -173,6 +174,22 @@ export function poolSql(pool: Pool): Database {
     }),
     close: () => pool.end(),
   };
+}
+
+/** Options that choose where the tables are: a schema, or the endpoint behind a shared host. */
+const placeOption = /(?:^|\s|-|-c)(search[_-]path|endpoint)=(\S+)/g;
+
+/** Names a database, without credentials, from the place that `pg` connects to. It opens no connection. */
+export async function databaseId(url: string): Promise<string> {
+  try {
+    const { Client } = await import("pg");
+    const client = new Client({ connectionString: url });
+    const { options } = (client as unknown as { connectionParameters: { options?: string } }).connectionParameters;
+    const place = [...(options ?? "").matchAll(placeOption)].map(([, name, value]) => [name.replace("-", "_"), value]).sort();
+    return createHash("sha256").update(JSON.stringify([client.host.toLowerCase(), client.port, client.database, place])).digest("hex").slice(0, 16);
+  } catch {
+    throw new Error("Database setup failed");
+  }
 }
 
 export async function postgresSql(url: string, options: Pick<PoolConfig, "options"> = {}): Promise<Database> {

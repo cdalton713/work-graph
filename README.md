@@ -853,15 +853,26 @@ To turn the cache on:
    release are gone (on a function host, the maximum duration: 5 minutes).
 2. Set `WG_DB_CACHE` to a name that you did not use before, such as `1`, and deploy again.
 
-After a rollback to a release without the cache, do the two steps again with a new name. A new name starts empty, so no
-key needs a manual delete. Unset the value and deploy to turn the cache off.
+To turn the cache off, unset `WG_DB_CACHE` and deploy.
+
+To roll back to a release without the cache:
+
+1. Deploy the current release with `WG_DB_CACHE` unset. Wait 5 minutes, until no server reads the stored answers.
+2. Roll back.
+3. To turn the cache on again later, do the two steps above with a new name. A new name starts empty, so no key needs a
+   manual delete.
+
+In an emergency you can roll back directly. The earlier release does not end the stored answers. A server that still
+runs with the cache can then accept a token or member that the earlier release removed, until the next full hour.
 
 - A change in the service ends the stored answers on every server before Postgres commits it, also when the cache is off.
   If Redis is down, the change fails with HTTP 503 and nothing changes. This applies to a sign-in, token, membership,
   workspace, credential refresh, claim, or plan.
 - A change that you make directly in Postgres can take until the next full hour. Revoke access in the service.
+  The same limit applies in the rare case that Redis loses data during a change and then also refuses the cleanup after it.
+- The full hour is the hour of the server's clock. An answer stored just after it, or by a server whose clock is ahead, lasts up to 60 minutes.
 - All servers of one database must use the same Redis server, `WG_REDIS_PREFIX`, and database host name in `DATABASE_URL`.
-  Different databases can share a Redis server and prefix.
+  Do not share a prefix between machines that each use their own `localhost` database. Other different databases can share a Redis server and prefix.
 - **Last used** of a coordinator token can be up to an hour old.
 - Without the cache, each instance keeps accounts and memberships for 10 seconds, and connected clients keep the database awake.
 - An open page still reads Postgres when it loads its project list.

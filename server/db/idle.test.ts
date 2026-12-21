@@ -8,10 +8,10 @@ import { createApp } from "../app.ts";
 import { connectRedis, type RedisLink } from "../redis.ts";
 import { pgliteSql, pgliteTemplate } from "../testing/pglite.ts";
 import { startTestRedis, testRedis } from "../testing/redis.ts";
-import { databaseId, heldTransaction, redisCache, type CacheScope } from "./cache.ts";
+import { heldTransaction, redisCache, type CacheScope } from "./cache.ts";
 import { credentialCrypto } from "./crypto.ts";
 import { migrate } from "./migrations.ts";
-import type { Database } from "./sql.ts";
+import { databaseId, type Database } from "./sql.ts";
 import { dbTenants, migrateOnce } from "./tenants.ts";
 
 const env = { WG_DATA_KEY: randomBytes(32).toString("base64") };
@@ -271,7 +271,8 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
       const { redis } = await instance();
       const state = { value: "live", releases: true };
       const link = { ...redis, run: ((call) => redis.run((client) => call(new Proxy(client, { get(target, name) {
-        if (name === "zrem" && !state.releases) return () => Promise.reject(new Error("lost"));
+        if (name === "eval" && !state.releases) return (script: string, ...rest: [number, ...string[]]) =>
+          script.includes('"ZREM"') ? Promise.reject(new Error("lost")) : target.eval(script, ...rest);
         const found = Reflect.get(target, name);
         return typeof found === "function" ? found.bind(target) : found;
       } })))) as RedisLink["run"], get ready() { return redis.ready; }, get refusesWrites() { return redis.refusesWrites; } };
@@ -324,6 +325,18 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
       expect(fresh.stamp).not.toBe(old.stamp);
     });
 
+    test("a release ends an answer that was stored after Redis lost the hold", async () => {
+      const { redis, read, change } = await setup();
+      const commit = deferred();
+      const revocation = change("revoked", () => commit.promise);
+      await revocation.held;
+      await redis.run(async (client) => client.del(await client.keys(prefix + "*:holds:ada")));
+      expect(await read()).toEqual({ value: "live", stamp: expect.any(String) });
+      commit.resolve();
+      await revocation.done;
+      expect((await read()).value).toBe("revoked");
+    });
+
     test("a change during a load ends the answer of that load", async () => {
       const { redis, state, read, change } = await setup();
       const cache = redisCache(redis, prefix, scope());
@@ -370,8 +383,8 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
     const other = await pgliteSql();
     cleanup.push(() => other.close());
     await migrate(other);
-    const url = (name: string) => databaseId(`postgres://user:secret@db.example.com/${name}`)!;
-    const first = (await instance(scope("1", url("one")))).tenants, second = (await instance(scope("1", url("two")), other)).tenants;
+    const url = (name: string) => databaseId(`postgres://user:secret@db.example.com/${name}`);
+    const first = (await instance(scope("1", await url("one")))).tenants, second = (await instance(scope("1", await url("two")), other)).tenants;
     const ada = await first.accounts.createAccount(person("ada"), "Ada", oauth("ada"));
     const { token } = await first.accounts.createToken(ada, "waiter");
     expect((await first.fromToken(`Bearer ${token}`))?.id).toBe(ada);
@@ -379,13 +392,22 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
     expect(await second.byId(ada)).toBeNull();
   });
 
-  test("a database ID has the place of the database and no credentials", () => {
-    const id = databaseId("postgres://user:secret@DB.example.com/main?sslmode=require");
+  test("a database ID names the database that pg connects to, without credentials", async () => {
+    for (const name of ["PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGOPTIONS"]) vi.stubEnv(name, undefined);
+    cleanup.push(() => vi.unstubAllEnvs());
+    const id = await databaseId("postgres://user:secret@DB.example.com/main?sslmode=require");
     expect(id).toMatch(/^[0-9a-f]{16}$/);
-    expect(databaseId("postgres://other:changed@db.example.com:5432/main")).toBe(id);
-    for (const url of ["postgres://user:secret@db2.example.com/main", "postgres://user:secret@db.example.com/other",
-      "postgres://user:secret@db.example.com:5433/main"]) expect(databaseId(url)).not.toBe(id);
-    expect(databaseId("postgres:///main")).toBeNull();
+    for (const same of ["other:changed@db.example.com:5432/main", "user@/main?host=db.example.com",
+      "user@db.example.com/main?options=-c%20statement_timeout%3D5000"]) expect(await databaseId("postgres://" + same)).toBe(id);
+    for (const other of ["user@db2.example.com/main", "user@db.example.com/other", "user@db.example.com:5433/main",
+      "user@db.example.com/main?options=-c%20search_path%3Dtest", "user@db.example.com/main?options=endpoint%3Dtest",
+    ]) expect(await databaseId("postgres://" + other)).not.toBe(id);
+    // Without a name, pg uses the database of the user.
+    expect(await databaseId("postgres://a@h")).toBe(await databaseId("postgres://b@h/a"));
+    expect(await databaseId("postgres://a@h")).not.toBe(await databaseId("postgres://b@h"));
+    vi.stubEnv("PGDATABASE", "main");
+    expect(await databaseId("postgres://user@db.example.com")).toBe(id);
+    await expect(databaseId("postgres://user:secret@[bad/main")).rejects.toThrow(/^Database setup failed$/);
   });
 
   test("a new instance skips the schema check that another one of its release made", async () => {

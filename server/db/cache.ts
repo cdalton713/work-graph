@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import type { RedisLink } from "../redis.ts";
 import type { Query, Sql } from "./sql.ts";
@@ -13,7 +13,8 @@ import type { Query, Sql } from "./sql.ts";
  * A change holds its subjects just before it commits (`heldTransaction`). The first hold removes the generation, which
  * ends all the answers, and no generation starts while any hold is left. So a subject with a change under way, a dead
  * writer, or a release that failed has no answers: its reads go to Postgres. When Redis does not accept the hold, the
- * change fails (503) and Postgres keeps the old state.
+ * change fails (503) and Postgres keeps the old state. Only when Redis loses the hold and the release also fails can an
+ * old answer stay, until it expires (at most an hour).
  */
 export interface Cache {
   /** False: the cache is off, or Redis does not answer now. The caller then keeps its own short cache. */
@@ -33,7 +34,7 @@ interface Entry { value: unknown; stamp: string; generations: Record<string, str
 
 /** Where the answers of a service are. Every server of one database must use the same Redis server and prefix. */
 export interface CacheScope {
-  /** `databaseId`. All servers of the database share its generations, also the ones with the cache off. */
+  /** `databaseId` (sql.ts). All servers of the database share its generations, also the ones with the cache off. */
   database: string;
   /** The public host name. Another environment on the same database has its own answers. */
   environment: string;
@@ -77,6 +78,15 @@ end
 return 1
 `;
 
+// The generation ends again: when Redis lost the hold, a read could start a new one before the commit.
+const releaseScript = `
+for i = 1, #KEYS, 2 do
+  redis.call("DEL", KEYS[i])
+  redis.call("ZREM", KEYS[i + 1], ARGV[1])
+end
+return 1
+`;
+
 export const noCache: Cache = {
   usable: false,
   read: async (_key, _subjects, load) => ({ value: (await load()).value }),
@@ -84,15 +94,6 @@ export const noCache: Cache = {
   get: async () => null,
   set: async () => {},
 };
-
-/** Names a database without its credentials. Null when the URL does not say which server it is on. */
-export function databaseId(url: string): string | null {
-  const parsed = URL.parse(url);
-  const host = parsed?.searchParams.get("host") ?? parsed?.hostname;
-  if (!parsed || !host) return null;
-  const place = [host.toLowerCase(), parsed.searchParams.get("port") ?? (parsed.port || "5432"), parsed.pathname, parsed.searchParams.get("options")];
-  return createHash("sha256").update(JSON.stringify(place)).digest("hex").slice(0, 16);
-}
 
 export function redisCache(redis: RedisLink, prefix: string, { database, environment, name }: CacheScope, now: () => number = Date.now): Cache {
   // Change the number when the form of a stored answer changes: two releases can run at the same time.
@@ -159,10 +160,10 @@ export function redisCache(redis: RedisLink, prefix: string, { database, environ
     },
     async hold(subjects) {
       if (!subjects.length) return async () => {};
-      const id = randomUUID();
-      await redis.run((client) => client.eval(holdScript, 2 * subjects.length, ...pairs(subjects), id, HOLD_MS));
+      const id = randomUUID(), keys = pairs(subjects);
+      await redis.run((client) => client.eval(holdScript, keys.length, ...keys, id, HOLD_MS));
       return async () => {
-        await redis.run((client) => Promise.all(subjects.map((subject) => client.zrem(holds(subject), id))))
+        await redis.run((client) => client.eval(releaseScript, keys.length, ...keys, id))
           .catch(() => console.warn("Database answers stay off for ten minutes after a change"));
       };
     },

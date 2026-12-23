@@ -3,10 +3,12 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
-    <!-- From the home screen of a phone the page opens with no browser bars. -->
+    <!-- From the home screen of a phone the page opens with no browser bars. Do not add the
+         apple-mobile-web-app-status-bar-style "black-translucent": iOS can then make the viewport shorter by the
+         height of the status bar and leave a band at the bottom that no CSS height can fill
+         (https://bugs.webkit.org/show_bug.cgi?id=313800). iOS reads the tag only when the icon is added. -->
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="work-graph" />
     <meta name="theme-color" content="#0f1615" />
     <title>work-graph</title>

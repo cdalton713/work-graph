@@ -143,3 +143,25 @@ test("sign-in returns to the requested account screen in the same page", async (
   await page.locator(".account-bar").getByRole("button", { name: "Overview", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
 });
+
+test("the shell reaches the bottom of the viewport and the readout shows its sizes", async ({ page }) => {
+  await screens.overview(page);
+  // iOS leaves a band at the bottom of an installed page that has this tag (index.html).
+  await expect(page.locator('meta[name="apple-mobile-web-app-status-bar-style"]')).toHaveCount(0);
+  const { width, height } = page.viewportSize()!;
+  // The last size is an unfolded phone.
+  for (const size of [{ width, height }, { width: 900, height: 669 }]) {
+    await page.setViewportSize(size);
+    for (const selector of [".app", ".stage"]) {
+      await expect.poll(() => page.locator(selector).evaluate((element) => element.getBoundingClientRect().bottom)).toBe(size.height);
+    }
+  }
+  await page.locator(".bar").getByRole("button", { name: "More", exact: true }).click();
+  await page.getByText("Viewport readout", { exact: true }).click();
+  const readout = page.locator(".viewport-readout pre");
+  await expect(readout).toContainText("innerHeight: 669");
+  await expect(readout).toContainText(/\.stage top to bottom: \d+ to 669/);
+  await expect(readout).toContainText(".app padding-bottom: 0px");
+  await page.setViewportSize({ width: 900, height: 587 });
+  await expect(readout).toContainText("innerHeight: 587");
+});

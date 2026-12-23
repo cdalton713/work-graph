@@ -86,6 +86,8 @@
 .bar-menu .picker-list { position: static; min-width: 0; max-width: none; }
 .bar-menu-danger { border-top: 1px solid var(--rail-2); padding-top: 8px; }
 .bar-menu-danger .bar-close { width: 100%; color: var(--lamp-stop); }
+.viewport-readout summary { min-height: var(--touch); align-content: center; cursor: pointer; }
+.viewport-readout pre { margin: 0 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Phone: a status row that scrolls. */
 @media (max-width: 720px) {

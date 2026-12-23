@@ -7,6 +7,7 @@ import { Onboarding } from "./components/Onboarding";
 import { AccountError, Settings, useAccountAction } from "./components/Settings";
 import { firstStep } from "./lib/onboarding";
 import { BarMenu, useCompactBar } from "./components/BarMenu";
+import { ViewportReadout } from "./components/ViewportReadout";
 import { ViewAsControl } from "./components/ViewAs";
 import { Board } from "./components/Board";
 import { EffortSheet } from "./components/EffortSheet";
@@ -1067,6 +1068,7 @@ export function App({ createProjects, openSettings, overviewWorkspace = site.def
             {serverVersion && <p>The build of the server: <span className="mono">{status?.version}</span></p>}
             {hover && <button type="button" className="ghost" onClick={() => { dismiss(); setKeys(!keys); }}>{keysHelp}</button>}
             {!hover && <p>{keysHelp}</p>}
+            <ViewportReadout />
             {settings}
             <ViewAsControl />
             {site.user && <div className="bar-menu-row"><span>{signOutHelp}</span>{signOut}</div>}

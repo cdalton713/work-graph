@@ -79,7 +79,7 @@ if (joinPath) {
   void loadConfig()
     .then(config => {
       configureSite(config);
-      checkViewAddress();
+      if (!checkViewAddress()) return;
       watchView();
       if (config.auth) watchStarterSession(config.user ?? null, config.createProjects === true);
       configureTelemetry(config.telemetry === true && !!config.user);

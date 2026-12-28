@@ -269,3 +269,37 @@ test("a share link keeps its address in a tab that showed a view, after the brow
   await expect(page).toHaveURL(at(shareAddress));
   await expect(banner(page)).toHaveCount(0);
 });
+
+test("a load that got another view shows nothing at the old address while the overview loads", async ({ page }) => {
+  // The browser refuses to change the marked address, so the page must load the overview (lib/viewsync.ts). Playwright
+  // waits for the open load before it reads a page, so the old page reports what it shows.
+  await page.addInitScript(() => {
+    if (!location.search.includes("wg-view")) return;
+    history.replaceState = () => { throw new DOMException("Too many calls to the History API", "SecurityError"); };
+    new MutationObserver(() => {
+      const text = document.getElementById("root")?.innerText;
+      if (text) console.log(`old page shows: ${text}`);
+    }).observe(document, { childList: true, subtree: true });
+  });
+  const seen: string[] = [];
+  page.on("console", (message) => { if (message.text().startsWith("old page shows:")) seen.push(message.text()); });
+  let waiting = true;
+  page.on("request", (request) => {
+    if (waiting && /\/api\/(projects|overview)/.test(request.url())) seen.push(request.url());
+  });
+  // The answer of the overview comes late enough for the old page to render.
+  let loads = 0;
+  await page.route((url) => url.pathname === "/" && !url.search, async (route) => {
+    loads += 1;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    waiting = false;
+    await route.fallback();
+  });
+
+  // The load expects the view of another account, and its config names the account itself.
+  await page.goto("/?project=fixture&wg-view=another");
+  await expect(page.locator(".overview")).toBeVisible();
+  expect(new URL(page.url()).search).toBe("");
+  expect(loads).toBe(1);
+  expect(seen).toEqual([]);
+});

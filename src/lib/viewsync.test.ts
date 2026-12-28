@@ -200,8 +200,8 @@ async function startPage(address: string, viewAs?: string, refused = false) {
   const afterStart = page.href;
   const { site: fresh } = await import("./site");
   fresh.viewAs = viewAs ? { account: viewAs, name: viewAs, email: `${viewAs}@example.com` } : undefined;
-  sync.checkViewAddress();
-  return { afterStart, address: page.href };
+  const starts = sync.checkViewAddress();
+  return { afterStart, address: page.href, starts };
 }
 
 it("opens the overview at a load that the view sync started, when the load got another view than it expected", async () => {
@@ -232,12 +232,14 @@ it("takes the marker out of an address whose path starts with two slashes", asyn
   expect((await startPage("https://example.com//x?wg-view=self", "grace")).address).toBe("https://example.com/");
 });
 
-it("starts the page and loads the overview when the browser refuses to change the address", async () => {
+it("loads the overview in place of the page when the browser refuses to change the address", async () => {
   const address = "/?workspace=example&project=project&wg-view=self";
-  // The load got another view than it expected: the old address must not stay.
-  expect((await startPage(address, "grace", true)).address).toBe("https://example.com/");
-  // The load got the view that it expected: it keeps its address, and no second load starts.
-  expect((await startPage(address, undefined, true)).address).toBe(marked("self"));
+  // The load got another view than it expected: the old address must not stay, and the page must not start at it.
+  expect(await startPage(address, "grace", true)).toMatchObject({ address: "https://example.com/", starts: false });
+  // The load got the view that it expected: the page starts at its address, and no second load happens.
+  expect(await startPage(address, undefined, true)).toMatchObject({ address: marked("self"), starts: true });
+  // A browser that accepts the change needs no load.
+  expect(await startPage(address, "grace")).toMatchObject({ address: "https://example.com/", starts: true });
 });
 
 it("starts the page when the address cannot be read", async () => {

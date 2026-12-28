@@ -5,11 +5,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
+
+LOGIN_ENV = "GH_REVIEW_LOOP_LOGIN"
 
 THREAD_QUERY = """\
 query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
@@ -74,10 +78,46 @@ def run_json(command: list[str], *, stdin: str | None = None) -> dict[str, Any]:
     return value
 
 
-def require_actor() -> str:
+def expected_actor() -> str | None:
+    """The login that the installation requires: the environment value, else `github_user` of the wg config."""
+    if login := os.environ.get(LOGIN_ENV, "").strip():
+        return login
+    try:
+        try:
+            config = run_json(["wg", "config"])["config"]
+        except FileNotFoundError:  # wg is not on PATH
+            config = read_config()
+        login = config.get("github_user")
+        if login is not None and not isinstance(login, str):
+            raise RuntimeError("github_user must be text")
+    except (AttributeError, OSError, RuntimeError, ValueError) as error:
+        raise RuntimeError(
+            f"Could not read the required GitHub login; correct the wg config or set {LOGIN_ENV}\n{error}"
+        ) from error
+    return login or None
+
+
+def read_config() -> dict[str, Any]:
+    """The config file of wg. Without a file there is no setting; a file that cannot be read is an error."""
+    path = Path(os.environ.get("WG_CONFIG") or "~/.config/work-graph/config.json").expanduser()
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(config, dict):
+        raise RuntimeError(f"{path}: the config must be a JSON object")
+    return config
+
+
+def require_actor(expected: str | None) -> str:
     actor = run(["gh", "api", "user", "--jq", ".login"]).strip()
     if not actor:
         raise RuntimeError("GitHub CLI did not return the authenticated login")
+    if expected and actor.casefold() != expected.casefold():
+        raise RuntimeError(
+            f"GitHub CLI must be authenticated as {expected}; it is authenticated as {actor}. "
+            "Change the gh login, not the repository remotes"
+        )
     return actor
 
 
@@ -151,6 +191,7 @@ def resolve_threads(
     repo: str | None,
     expected_head_oid: str,
     thread_ids: list[str],
+    login: str | None,
 ) -> list[dict[str, Any]]:
     pr = resolve_pr(pr_ref, repo)
     remote_head_oid = str(pr["headRefOid"])
@@ -177,6 +218,8 @@ def resolve_threads(
 
     resolved: list[dict[str, Any]] = []
     for thread_id in requested_ids:
+        if login:  # another process can change the gh login between two writes
+            require_actor(login)
         payload = graphql(RESOLVE_MUTATION, threadId=thread_id)
         thread = payload["data"]["resolveReviewThread"]["thread"]
         if not thread.get("isResolved"):
@@ -203,7 +246,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
-    require_actor()
+    login = expected_actor()
+    require_actor(login)
     if args.command == "fetch":
         pr = resolve_pr(args.pr, args.repo)
         owner, repo, number = parse_pr_location(str(pr["url"]))
@@ -218,6 +262,7 @@ def main() -> None:
                 repo=args.repo,
                 expected_head_oid=args.expected_head_oid,
                 thread_ids=args.thread_id,
+                login=login,
             )
         }
     print(json.dumps(result, indent=2))

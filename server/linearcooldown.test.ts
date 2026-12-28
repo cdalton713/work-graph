@@ -3,7 +3,7 @@ import { performance } from "node:perf_hooks";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { redisCooldowns } from "./linearcooldown.ts";
 import { connectRedis, type RedisLink, spendReadBudget, withReadBudget } from "./redis.ts";
-import { startTestRedis, testRedis } from "./testing/redis.ts";
+import { localRedis, startLocalRedis, startTestRedis, testRedis } from "./testing/redis.ts";
 
 describe.skipIf(!testRedis)("shared Linear cooldowns", () => {
   let server: Awaited<ReturnType<typeof startTestRedis>>;
@@ -49,6 +49,30 @@ describe.skipIf(!testRedis)("shared Linear cooldowns", () => {
     expect(await cooldowns.read(["scope"])).toEqual([]);
     await cooldowns.hold(["scope"], Date.now() + 1000);
     expect([run, write].flatMap((spy) => spy.mock.calls)).toEqual([]);
+  });
+
+  it.skipIf(!localRedis)("reads the shared deadlines again after a refused write, with one recovery for all reads", async () => {
+    const own = await startLocalRedis(), admin = connectRedis(own.url), lazy = connectRedis(own.url, undefined, undefined, true);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      let at = Date.now();
+      const until = at + 90_000, prefix = `test:${randomUUID()}:`;
+      const cooldowns = redisCooldowns(lazy, prefix, () => at);
+      const check = vi.spyOn(lazy, "checkWrites");
+      const memory = (limit: string) => admin.run((client) => client.config("SET", "maxmemory", limit));
+      await redisCooldowns(admin, prefix, () => at).hold(["scope"], until);
+      await memory("1");
+      await cooldowns.hold(["other"], until);
+      expect(lazy.refusesWrites).toBe(true);
+      // Redis still refuses: one attempt, and no other one for some seconds.
+      expect(await Promise.all([cooldowns.read(["scope"]), cooldowns.read(["scope"])])).toEqual([[], []]);
+      expect(await cooldowns.read(["scope"])).toEqual([]);
+      expect(check).toHaveBeenCalledOnce();
+      await memory("0");
+      at += 5_000;
+      expect(await Promise.all([cooldowns.read(["scope"]), cooldowns.read(["scope"])])).toEqual([[until], [until]]);
+      expect(check).toHaveBeenCalledTimes(2);
+    } finally { warn.mockRestore(); lazy.close(); admin.close(); await own.close(); }
   });
 
   it("waits at most 500 ms in one request for a Redis that does not answer", async () => {

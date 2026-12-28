@@ -994,7 +994,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     const writer = account.workspaces.find((w) => w.organizationId === entry.workspace.organizationId && !w.needsKey);
     await dropIdle(entry.owner.id);
     await runInTenant(entry.owner, () => linearWorkspace.run(entry.workspace, () =>
-      sharedScope.run({ ...entry, member: linkMember(entry, account), coordinator }, () => sharedLinear.run({ projectId: entry.projectId, writer }, next))), lookupRevision);
+      sharedScope.run({ ...entry, member: linkMember(entry, account), coordinator }, () => sharedLinear.run({ projectId: entry.projectId, writer, slot: slots(account.id) }, next))), lookupRevision);
   });
   if (!accountStore) {
     const missing = (c: Context) => c.json({ error: "Project access not found" }, 404);

@@ -271,6 +271,12 @@ async function holdReads({ readDeadlines, cooldowns }: ReturnType<typeof createL
   }
 }
 
+/** Record a rate limit of a check that is not a board read. Before the sign-in there is no account to record it for. */
+export async function holdCredential(credential: string, kind: Workspace["kind"], connectionId: string | undefined, query: string, headers: Headers): Promise<void> {
+  const cache = linearCache.getStore();
+  if (cache) await holdReads(cache, credentialIds(credential, kind, connectionId), query, headers);
+}
+
 /** A Linear message that a hosted page can show, or undefined when it can hold a credential. */
 function safeDetail(messages: string[], secrets: string[]): string | undefined {
   const text = messages.join("; ");
@@ -381,18 +387,18 @@ export async function readLinearTeams(key: string, kind: "api_key" | "oauth", id
       teams(first: 100, after: $after) { nodes { key name parent { key } } pageInfo { hasNextPage endCursor } }
     }`;
     try {
-      const response = await inSlot(() => transport.fetch(ENDPOINT, {
-        method: "POST", redirect: "error", signal,
-        headers: { Authorization: kind === "oauth" ? `Bearer ${key}` : key, "Content-Type": "application/json" },
-        body: JSON.stringify({ query, variables: { after } }),
-      }));
-      const cache = linearCache.getStore();
-      if (!response.ok) {
-        if (response.status === 429 && cache) await holdReads(cache, credentialIds(key, kind, connectionId), query, response.headers);
+      // The slot stays until the body is read.
+      const { data, errors } = await inSlot(async () => {
+        const response = await transport.fetch(ENDPOINT, {
+          method: "POST", redirect: "error", signal,
+          headers: { Authorization: kind === "oauth" ? `Bearer ${key}` : key, "Content-Type": "application/json" },
+          body: JSON.stringify({ query, variables: { after } }),
+        });
+        if (response.ok) return response.json();
+        if (response.status === 429) await holdCredential(key, kind, connectionId, query, response.headers);
         await response.body?.cancel().catch(() => {});
         throw new LinearError("Linear refused the workspace credential", response.status === 401 ? 401 : 400);
-      }
-      const { data, errors } = await response.json();
+      });
       if (!data || errors?.length || !Array.isArray(data.teams?.nodes)) throw new Error();
       if (fields) {
         const { organization: org, viewer } = data;
@@ -419,7 +425,8 @@ export class NeedsLinearAccess extends LinearError {
   constructor() { super("Connect your Linear account and get write access to this project in Linear.", 403); }
 }
 
-export const sharedLinear = new AsyncLocalStorage<{ projectId: string; writer?: Workspace }>();
+/** `slot`: the request limit of the account that has `writer`. */
+export const sharedLinear = new AsyncLocalStorage<{ projectId: string; writer?: Workspace; slot?: Slot }>();
 
 export class LinearAccessRefused extends Error {}
 
@@ -445,7 +452,7 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
   });
   for (let tryNumber = 1; ; tryNumber++) {
     // The slot is held for one try only, not during the delay before the next try.
-    const result = await cache.slot(async (): Promise<{ data: Data } | { failure: Failure; error: LinearError; retryAfter: string | null }> => {
+    const result = await (memberWrite && shared.slot || cache.slot)(async (): Promise<{ data: Data } | { failure: Failure; error: LinearError; retryAfter: string | null }> => {
       const credentialFor = async (rejected?: string) => {
         try { return oauthKey ? await oauthKey(rejected) : key; }
         catch (error) {

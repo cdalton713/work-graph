@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { createAccounts } from "./db/accounts.ts";
-import { inSlot, LinearAccessRefused, LinearError, readLinearTeams } from "./linear.ts";
+import { holdCredential, inSlot, LinearAccessRefused, LinearError, readLinearTeams } from "./linear.ts";
 import { RedisCommandFailed, RedisUnavailable, type RedisLink } from "./redis.ts";
 import { defaultTeamLabels, LinearSignInRequired, revokeLinearToken } from "./linearauth.ts";
 import type { Session } from "./auth.ts";
@@ -183,8 +183,9 @@ export function accountRoutes(options: Options) {
   });
 
   /** Read the plan of the workspace, within the request limit of the account. */
-  const teamLabels = (tenant: Tenant, authorization: string) =>
-    options.runInAccount(tenant, () => inSlot(() => defaultTeamLabels(authorization)));
+  const teamLabels = (tenant: Tenant, key: string, kind: Connection["kind"], connectionId?: string) =>
+    options.runInAccount(tenant, () => inSlot(() => defaultTeamLabels(kind === "oauth" ? `Bearer ${key}` : key,
+      (query, headers) => holdCredential(key, kind, connectionId, query, headers))));
 
   async function verify(c: Context, tenant: Tenant) {
     const { key } = await body(c);
@@ -310,7 +311,7 @@ export function accountRoutes(options: Options) {
     const { workspaceId, organization, name, ownerName } = identity;
     const id = await accounts.addConnection(account.id, {
       workspaceId, linearOrgId: organization, name, ownerName, credential,
-      team: "", teamLabels: await teamLabels(tenant, credential.key),
+      team: "", teamLabels: await teamLabels(tenant, credential.key, credential.kind),
     });
     const saved = await accounts.readTenant(account.id);
     const connection = findConnection(saved?.connections ?? [], id);
@@ -348,7 +349,7 @@ export function accountRoutes(options: Options) {
       const chosen = teams.find((entry) => entry.key === team);
       if (!chosen) throw new LinearError("The workspace credential cannot read that team", 400);
       // A top-level team holds the projects of a whole group: loading them all exceeds Linear's rate limits.
-      if (!chosen.parent && await teamLabels(tenant, row.kind === "oauth" ? `Bearer ${key}` : key)) {
+      if (!chosen.parent && await teamLabels(tenant, key, row.kind, row.id)) {
         throw new LinearError("Select a sub-team. A top-level team holds too many projects for work-graph.", 400);
       }
       checkedKey = key;

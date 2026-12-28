@@ -132,6 +132,84 @@ describe("the Linear connection of an account", () => {
     } finally { release(); await t.close(); }
   });
 
+  it("uses the request limit of the person who writes, not of the owner of the shared project", async () => {
+    const writes: (() => void)[] = [];
+    const t = await setup(async (query, authorization) => {
+      if (query.includes("commentCreate")) {
+        expect(authorization).toContain("grace");
+        await new Promise<void>((next) => writes.push(next));
+      }
+      return Response.json({ data: {
+        project: { id: "project", name: "Example", url: "u" },
+        issue: { id: "issue", project: { id: "project" }, team: { key: "WG" } },
+        commentCreate: { success: true, comment: { id: "comment", body: "Hello", user: null } },
+      } });
+    });
+    try {
+      const ada = await t.account("ada"), grace = await t.account("grace");
+      const connection = (await t.tenants.accounts.readTenant(ada.id))!.connections[0].id;
+      const { created } = (await t.tenants.accounts.shares.make([ada.id, connection, "project"], "Example"))!;
+      const { membership } = await t.tenants.accounts.shares.join(grace.id, created.collab!) as { membership: string };
+      const sent = Array.from({ length: MAX_PARALLEL }, () =>
+        grace.request("/api/issues/issue/comments", "shared:" + membership, "POST", { body: "Hello" }));
+      await vi.waitFor(() => expect(writes).toHaveLength(MAX_PARALLEL));
+      const confirm = (person: typeof ada) => person.request("/api/projects/project/confirm", "work");
+      let member = false;
+      const own = confirm(grace).then((response) => { member = true; return response; });
+      const settled = new Promise((resolve) => setTimeout(resolve, 200, "waits"));
+      expect(await Promise.race([confirm(ada).then(({ status }) => status), settled])).toBe(200);
+      await settled;
+      expect(member).toBe(false);
+      for (const next of writes.splice(0)) next();
+      for (const response of await Promise.all([own, ...sent])) expect(response.ok).toBe(true);
+    } finally { for (const next of writes.splice(0)) next(); await t.close(); }
+  });
+
+  it("keeps the slot of a key check until its body is read", async () => {
+    const bodies: (() => void)[] = [];
+    let hold = false;
+    const t = await setup((query) => {
+      const answer = identity("second");
+      if (!hold || !query.includes("AccountTeams")) return answer;
+      return new Response(new ReadableStream({ async start(controller) {
+        const bytes = new Uint8Array(await answer.arrayBuffer());
+        bodies.push(() => { controller.enqueue(bytes); controller.close(); });
+      } }));
+    });
+    const release = () => { hold = false; for (const next of bodies.splice(0)) next(); };
+    try {
+      const ada = await t.account("ada");
+      const { connection } = await (await ada.request("/api/account/workspaces", undefined, "POST", { key: apiKey() })).json();
+      hold = true;
+      const checks = Array.from({ length: MAX_PARALLEL + 1 }, () =>
+        ada.request(`/api/account/workspaces/${connection.id}/key`, undefined, "PUT", { key: apiKey() }));
+      await vi.waitFor(() => expect(bodies).toHaveLength(MAX_PARALLEL));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(bodies).toHaveLength(MAX_PARALLEL);
+      release();
+      for (const response of await Promise.all(checks)) expect(response.status).toBe(200);
+    } finally { release(); await t.close(); }
+  });
+
+  it.each(["work", "second"])("holds the board reads after a rate limit of the plan check (%s)", async (workspace) => {
+    let limited = false;
+    const t = await setup((query) => query.includes("subscription") && limited ? new Response(null, { status: 429, headers: { "retry-after": "90" } })
+      : query.includes("AccountTeams") || query.includes("subscription") ? identity("second")
+      : Response.json({ data: { project: { id: "project", name: "Example", url: "u" } } }));
+    try {
+      const ada = await t.account("ada");
+      await ada.request("/api/account/workspaces", undefined, "POST", { key: apiKey() });
+      const { id } = (await t.tenants.accounts.readTenant(ada.id))!.connections.find((row) => row.workspaceId === workspace)!;
+      limited = true;
+      expect((await ada.request(`/api/account/workspaces/${id}`, undefined, "PATCH", { team: "WG" })).status).toBe(200);
+      t.fetch.mockClear();
+      const held = await ada.request("/api/projects/project/confirm", workspace);
+      expect(held.status).toBe(429);
+      expect(Number(held.headers.get("retry-after"))).toBeGreaterThan(80);
+      expect(t.fetch).not.toHaveBeenCalled();
+    } finally { await t.close(); }
+  });
+
   it("holds the board reads of a key after a rate limit of its check, and no other key", async () => {
     let limited = false;
     const t = await setup((query) => limited ? new Response(null, { status: 429, headers: { "retry-after": "90" } })

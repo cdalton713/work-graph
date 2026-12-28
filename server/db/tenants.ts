@@ -7,7 +7,7 @@ import { LinearReconnectRequired } from "../linear.ts";
 import { createAccounts } from "./accounts.ts";
 import { noCache, redisCache, type Cache, type CacheScope } from "./cache.ts";
 import { credentialCrypto, type CredentialCrypto } from "./crypto.ts";
-import { migrate, SCHEMA_VERSION } from "./migrations.ts";
+import { migrate, NEWEST_SCHEMA, SCHEMA_VERSION } from "./migrations.ts";
 import { databasePlace, postgresSql, type Sql } from "./sql.ts";
 
 const CACHE_MS = 10_000;
@@ -28,11 +28,15 @@ export interface DatabaseTenantOptions {
   shareSchemaCheck?: boolean;
 }
 
-/** The schema check, unless an instance of the same release made it in the last day. */
+/**
+ * The schema check, unless an instance found a version that this release accepts in the last day. Redis keeps the version
+ * of the database, not of the release. Two instances at the same time can leave an earlier version there: a release that
+ * needs a later one then only checks again.
+ */
 export async function migrateOnce(sql: Sql, cache: Cache) {
-  if (await cache.get("schema") === String(SCHEMA_VERSION)) return;
-  await migrate(sql);
-  await cache.set("schema", String(SCHEMA_VERSION));
+  const known = Number(await cache.get("schema"));
+  if (Number.isInteger(known) && known >= SCHEMA_VERSION && known <= NEWEST_SCHEMA) return;
+  await cache.set("schema", String(await migrate(sql)));
 }
 
 const openCache = ({ redis, prefix = LINK_PREFIX, cacheScope, now, answerMs }: DatabaseTenantOptions) =>

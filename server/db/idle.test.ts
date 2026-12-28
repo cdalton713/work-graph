@@ -460,4 +460,34 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
     await migrateOnce(sql, cache);
     expect(sql.transaction).toHaveBeenCalledTimes(2);
   });
+
+  test("a cold start on the schema of the next release keeps its version in Redis, and accounts work", async () => {
+    const { redis } = await instance();
+    const cache = redisCache(redis, prefix, scope());
+    const sql = { query: db.query, transaction: vi.fn(db.transaction) as Database["transaction"] };
+    await migrateOnce(sql, cache);
+    expect(await cache.get("schema")).toBe("15");
+    const before = await (await instance()).tenants.accounts.signIn(person("ada"), oauth("ada"));
+    await db.query("ALTER TABLE tenants DROP COLUMN send_usage_data");
+    await db.query("INSERT INTO schema_migrations (version) VALUES (16)");
+    // The next release wrote its version, or Redis has no entry, or an entry of an earlier check.
+    for (const [entry, checks] of [["16", 0], ["", 1], ["14", 1]] as const) {
+      vi.mocked(sql.transaction).mockClear();
+      await cache.set("schema", entry);
+      await migrateOnce(sql, cache);
+      expect(sql.transaction).toHaveBeenCalledTimes(checks);
+      expect(await cache.get("schema")).toBe("16");
+    }
+    const { accounts, byId } = (await instance()).tenants;
+    expect((await byId(before))?.id).toBe(before);
+    const grace = await accounts.signIn(person("grace"), oauth("grace"));
+    await accounts.setOnboarding(grace, true, undefined);
+    expect(await db.query("SELECT name_confirmed FROM tenants WHERE id = $1", [grace])).toEqual([{ name_confirmed: true }]);
+    await db.query("INSERT INTO schema_migrations (version) VALUES (17)");
+    for (const entry of ["17", "16.5", "x"]) {
+      await cache.set("schema", entry);
+      await expect(migrateOnce(sql, cache)).rejects.toThrow("Database schema is newer than this server");
+      expect(await cache.get("schema")).toBe(entry);
+    }
+  });
 });

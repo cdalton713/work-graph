@@ -167,12 +167,19 @@ const migrations = [
   ],
 ];
 
-/** The schema version of this release. */
+/** The schema version that this release makes. */
 export const SCHEMA_VERSION = migrations.length;
+/**
+ * The newest schema that this release works with. A migration that an earlier release cannot accept needs two releases:
+ * the first accepts the new version, and the second applies it when no instance from before the first can start.
+ * Version 16 drops `tenants.send_usage_data`, which no code uses.
+ */
+export const NEWEST_SCHEMA = Math.max(SCHEMA_VERSION, 16);
 
-export async function migrate(sql: Sql): Promise<void> {
+/** Gives the version of the database, which can be later than `SCHEMA_VERSION`. */
+export async function migrate(sql: Sql): Promise<number> {
   for (;;) {
-    const applied = await sql.transaction(async ({ query }) => {
+    const current = await sql.transaction(async ({ query }) => {
       await query("SET LOCAL statement_timeout = 0");
       await query("SELECT pg_advisory_xact_lock(1970310516, 1)");
       await query(`CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -181,15 +188,15 @@ export async function migrate(sql: Sql): Promise<void> {
       )`);
       const versions = new Set((await query<{ version: number }>("SELECT version FROM schema_migrations"))
         .map(({ version }) => version));
-      if ([...versions].some((version) => version > migrations.length)) {
+      if ([...versions].some((version) => version > NEWEST_SCHEMA)) {
         throw new Error(NEWER_SCHEMA_ERROR);
       }
       const index = migrations.findIndex((_, i) => !versions.has(i + 1));
-      if (index === -1) return false;
+      if (index === -1) return Math.max(...versions);
       for (const statement of migrations[index]) await query(statement);
       await query("INSERT INTO schema_migrations (version) VALUES ($1)", [index + 1]);
-      return true;
+      return null;
     });
-    if (!applied) return;
+    if (current !== null) return current;
   }
 }

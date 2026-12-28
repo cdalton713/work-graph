@@ -448,7 +448,12 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       return c.json(viewAnswer(admin.session, null));
     });
   }
-  const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
+  const { injectWebSocket, upgradeWebSocket, wss } = createNodeWebSocket({ app });
+  // The 101 answer tells a sender that this server confirms each save (`agents-saved`). A proxy can remove the header,
+  // so the first message of the socket tells it too.
+  wss.on("headers", (headers, request) => {
+    if (/[?&]receipts=1(?:&|$)/.test(request.url ?? "")) headers.push("X-WG-Receipts: 1");
+  });
   type CachedList = { at: number; list: ProjectList | null; limits?: Map<string, LinearReadLimited> };
   const newList = (): CachedList => ({ at: 0, list: null });
   // Tenant contexts on this host may use the same credential.

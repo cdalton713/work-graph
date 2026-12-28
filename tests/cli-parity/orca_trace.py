@@ -314,11 +314,15 @@ class Service:
             reply["type"] = "noop"
         ws_send(h.wfile, reply)
         if SESSION in ids:
+            assert h.rfile.read(6)[:2] == b"\x89\x80"
             self.messages.append(ws_read(h.rfile)["payload"])
         else:
-            # A page keeps the connection open. If it drops before wg closes it, wg must send the agents again.
+            # A page answers the ping and keeps the connection open. If it drops first, wg must send the agents again.
             with suppress(OSError):
-                h.rfile.read()
+                if h.rfile.read(1) == b"\x89":
+                    h.wfile.write(b"\x8a\x00")
+                    h.wfile.flush()
+                    h.rfile.read()
 
     def post(self, h):
         req = json.loads(h.rfile.read(int(h.headers["Content-Length"])))

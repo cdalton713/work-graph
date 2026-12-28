@@ -1543,7 +1543,12 @@ describe("/api/link over a real socket", () => {
       const inbox: string[] = [];
       const closed = new Promise((resolve) => ws.once("close", resolve));
       ws.on("message", (data) => inbox.push((JSON.parse(String(data)) as Envelope).type));
+      let offer: unknown;
+      ws.once("upgrade", (response) => { offer = response.headers["x-wg-receipts"]; });
+      // The offer comes before the first pong, so a sender does not need a time limit to know an older server.
+      ws.once("pong", () => inbox.push("pong"));
       await new Promise((ok, fail) => { ws.once("open", ok); ws.once("error", fail); });
+      expect(offer).toBe(query ? "1" : undefined);
       closers.push(() => ws.close());
       return { ws, inbox, closed };
     };
@@ -1559,10 +1564,11 @@ describe("/api/link over a real socket", () => {
       save = "later";
       const slow = await sender();
       slow.ws.send(msg("agents", { agents: [{ id: "two" }] }));
-      await vi.waitFor(() => expect(slow.inbox).toEqual(["receipts"]));
+      slow.ws.ping();
+      await vi.waitFor(() => expect(slow.inbox).toEqual(["receipts", "pong"]));
       save = "now";
       release();
-      await vi.waitFor(() => expect(slow.inbox).toEqual(["receipts", "agents-saved"]));
+      await vi.waitFor(() => expect(slow.inbox).toEqual(["receipts", "pong", "agents-saved"]));
       expect(await rows()).toEqual(["two"]);
 
       const lost = await sender();

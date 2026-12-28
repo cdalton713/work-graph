@@ -23,7 +23,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// What the page told the agent sender.
 #[derive(Debug, Default, PartialEq)]
 pub struct Sent {
-    /// The page confirms a save. False: an older page, or the caller did not ask.
+    /// The page confirmed the save. False: an older page, which cannot confirm.
     pub confirmed: bool,
     /// The page answered the reply poll, or the caller did not ask for replies.
     pub replies: bool,
@@ -102,9 +102,10 @@ impl Link {
             "project":{"workspace":"","id":self.project},"at":chrono::Utc::now().to_rfc3339(),"payload":payload}).to_string())
     }
     async fn handshake(&self) -> Result<WebSocket> {
-        self.handshake_at(&self.url).await
+        Ok(self.handshake_at(&self.url).await?.0)
     }
-    async fn handshake_at(&self, url: &url::Url) -> Result<WebSocket> {
+    /// The bool: the 101 answer says that this server confirms saved agents.
+    async fn handshake_at(&self, url: &url::Url) -> Result<(WebSocket, bool)> {
         for attempt in 0..4 {
             let mut request = self.http.get(url.clone());
             if let Some(token) = &self.credential {
@@ -127,10 +128,12 @@ impl Link {
             if response.status().as_u16() != 101 {
                 return Err(format!("link answered HTTP {}", response.status().as_u16()));
             }
-            return response
+            let receipts = response.headers().contains_key("x-wg-receipts");
+            let socket = response
                 .into_websocket()
                 .await
-                .map_err(|_| "link handshake failed".into());
+                .map_err(|_| "link handshake failed")?;
+            return Ok((socket, receipts));
         }
         unreachable!()
     }
@@ -162,19 +165,16 @@ impl Link {
     }
 
     /// A sender opens a separate short-lived connection. Only the coordinator sends hello.
-    /// With `receipts`, success means that the page has the agents, or that the page is older and gives no receipt.
+    /// Success means that the page has the agents, or that this connection showed an older page, which cannot confirm.
     pub fn send_agents(
         &self,
         payload: Value,
-        receipts: bool,
         deliver: impl FnOnce(&Value) -> Value,
     ) -> Result<Sent> {
         let end = tokio::time::Instant::now() + Duration::from_secs(9);
         let mut url = self.url.clone();
-        if receipts {
-            url.query_pairs_mut().append_pair("receipts", "1");
-        }
-        let mut socket = self.runtime.block_on(async {
+        url.query_pairs_mut().append_pair("receipts", "1");
+        let (mut socket, mut receipts) = self.runtime.block_on(async {
             timeout(Duration::from_secs(5), self.handshake_at(&url))
                 .await
                 .map_err(|_| "agents handshake timed out")?
@@ -188,25 +188,28 @@ impl Link {
             })
         };
         send(&mut socket, self.frame("agents", &payload))?;
+        // A page that confirms saves says so in its 101 answer and in its first message. That message comes before the
+        // pong, so a pong without it is an older page. No answer at all tells nothing: the rows then go out again.
+        send(&mut socket, Message::Ping(Default::default()))?;
         let poll = payload["replies"] == true;
         let mut sent = Sent {
             confirmed: false,
             replies: !poll,
         };
-        let mut offered = false;
-        let mut saved = false;
+        let mut older = false;
         let mut reply = Value::Null;
-        // An older page sends no offer, and an answer only to a reply poll. A page that made the offer gets more time.
-        let mut until = end.min(tokio::time::Instant::now() + Duration::from_secs(2));
-        while !sent.replies || (receipts && !saved) {
+        // An older page can also have no replies. Do not wait long for one.
+        let reply_end = end.min(tokio::time::Instant::now() + Duration::from_secs(2));
+        while !sent.replies || !(sent.confirmed || older) {
+            let until = if older { reply_end } else { end };
             let frame = self
                 .runtime
                 .block_on(async { tokio::time::timeout_at(until, socket.next()).await });
             let Ok(frame) = frame else {
-                if offered {
-                    return Err("the page did not confirm the agents".into());
+                if older {
+                    break;
                 }
-                break;
+                return Err("the page did not confirm the agents".into());
             };
             match frame
                 .ok_or("agents connection closed")?
@@ -219,19 +222,13 @@ impl Link {
                         continue;
                     }
                     match msg["type"].as_str() {
-                        Some("receipts") => {
-                            offered = true;
-                            until = end;
-                        }
-                        Some("agents-saved") => {
-                            saved = true;
-                            sent.confirmed = true;
-                        }
+                        Some("receipts") => receipts = true,
+                        Some("agents-saved") => sent.confirmed = true,
                         Some("agent-reply") => {
                             sent.replies = true;
                             reply = msg["payload"].take();
                             // An older page answers the poll after the save.
-                            saved = true;
+                            older = !receipts;
                         }
                         _ => (),
                     }
@@ -240,6 +237,7 @@ impl Link {
                     .runtime
                     .block_on(socket.flush())
                     .map_err(|_| "agents pong failed")?,
+                Message::Pong(_) => older = !receipts,
                 Message::Close { .. } => return Err("agents connection closed".into()),
                 _ => (),
             }

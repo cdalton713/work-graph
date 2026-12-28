@@ -375,9 +375,10 @@ fn missing_persona_refuses_the_release() {
     );
 }
 
-fn offline_origin() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("http://{}", listener.local_addr().unwrap())
+/// An origin that refuses each connection. A port of a closed listener is not safe here: the system can
+/// give it to the server of a parallel test, which then answers. Port 1 is never given out for port 0.
+fn offline_origin() -> &'static str {
+    "http://127.0.0.1:1"
 }
 
 #[test]
@@ -386,7 +387,7 @@ fn offline_check_records_the_result_and_preserves_current() {
     home.install_tag("v1");
     let offline = offline_origin();
     let output = home
-        .command(&offline, &["skills", "--update"])
+        .command(offline, &["skills", "--update"])
         .output()
         .unwrap();
     assert!(!output.status.success(), "{output:?}");
@@ -399,7 +400,7 @@ fn offline_check_records_the_result_and_preserves_current() {
         .unwrap();
     assert!(chrono::DateTime::parse_from_rfc3339(result).is_ok());
     let output = home
-        .command(&offline, &["update", "status"])
+        .command(offline, &["update", "status"])
         .output()
         .unwrap();
     assert!(stdout(&output).contains("egm v1: offline"));
@@ -410,7 +411,7 @@ fn offline_first_install_still_copies_the_bundled_skills() {
     let home = Home::new();
     let offline = offline_origin();
     let output = home
-        .command(&offline, &["skills", "--install"])
+        .command(offline, &["skills", "--install"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -420,7 +421,7 @@ fn offline_first_install_still_copies_the_bundled_skills() {
             .join(".agents/skills/grilling/SKILL.md")
             .is_file()
     );
-    let output = home.command(&offline, &["skills"]).output().unwrap();
+    let output = home.command(offline, &["skills"]).output().unwrap();
     assert!(!output.status.success(), "{output:?}");
     assert!(stdout(&output).contains("FAIL egm: not installed; run wg skills --install"));
 }

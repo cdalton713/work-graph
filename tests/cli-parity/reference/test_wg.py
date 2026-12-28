@@ -2,6 +2,7 @@ import contextlib
 import copy
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import re
@@ -363,6 +364,9 @@ wg.plan_review_lines = lambda plan_dir: []
 # Likewise the pause label and the answers from the page: CommandTests and AnswerTests use the real ones.
 ANSWER_LINES = wg.answer_lines
 wg.answer_lines = lambda plan_dir: []
+# A test must not depend on the plan that an earlier test read; the archive tests use the real free_plan.
+FREE_PLAN = wg.free_plan
+wg.free_plan = lambda: False
 PROJECT_PAUSED = wg.project_paused
 wg.project_paused = lambda project_id: False
 # The other tests mock pr_view and pr_checks PR by PR: with no batch answer, next_lines reads each PR alone.
@@ -6786,8 +6790,13 @@ class LinkTests(unittest.TestCase):
             try:
                 if not self.event.wait(3):
                     raise AssertionError("the coordinator did not connect")
-                listener.shutdown()
-                self.conns[0].close(1012)
+                # The port closes first, so that no retry reaches the old server. A shutdown that closes the
+                # connections (newer websockets) must use the restart code: its default is 1001.
+                if "code" in inspect.signature(listener.shutdown).parameters:
+                    listener.shutdown(code=1012)
+                else:
+                    listener.shutdown()
+                    self.conns[0].close(1012)
                 time.sleep(2)
                 self.to_send.append({"v": 1, "type": "answer", "id": "restart",
                                      "payload": {"issue": "WG-1", "key": "a", "body": "back online"}})
@@ -7649,6 +7658,7 @@ class FreePlanTests(DirTests):
         super().setUp()
         wg.FREE_PLAN.clear()
         self.addCleanup(wg.FREE_PLAN.clear)
+        self.enterContext(patch.object(wg, "free_plan", FREE_PLAN))
 
     def test_free_plan_is_a_workspace_with_no_subscription(self):
         for org, free in (({"subscription": None}, True), ({"subscription": {"type": "business"}}, False), ({}, False)):

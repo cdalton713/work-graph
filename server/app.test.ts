@@ -2034,7 +2034,7 @@ it("keeps queued commands and status in the request tenant", async () => {
     const wrongWorkspace = await page.request("/api/link?role=coordinator&workspace=extra&project=p1", {
       headers: { ...rolesHost, authorization: "Bearer ada" },
     });
-    expect(await wrongWorkspace.json()).toEqual({ error: "workspace extra is not configured" });
+    expect(await wrongWorkspace.json()).toEqual({ error: expect.stringContaining("Workspace extra is not connected") });
   } finally {
     page.link.stop();
   }
@@ -2102,6 +2102,69 @@ it.skipIf(!localRedis).each([
   } finally {
     await redis.close();
   }
+});
+
+it("checks the other tenants while one tenant waits for Linear or fails", async () => {
+  graphLinear();
+  const directory = testTenants(TEAM);
+  const page = createApp(hostedRoles, { team: TEAM, dist, auth: rolesAuth, tenants: directory.tenants, watchMs: 0 });
+  const answer = vi.mocked(fetch).getMockImplementation()!;
+  const asked = { ada: 0, grace: 0 };
+  let release = () => {}, broken = false;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (const tenant of ["ada", "grace"]) {
+      const socket = await page.link.hub.joinCoordinator({ close() {}, send() {} }, { workspace: "default", id: "p1", tenant });
+      await socket.receive(JSON.stringify({ v: 1, type: "hello", payload: { session: tenant } }));
+    }
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      const tenant = new Headers(init!.headers).get("authorization")!.startsWith("ada") ? "ada" as const : "grace" as const;
+      asked[tenant]++;
+      if (tenant === "ada") await held;
+      return answer(url, init);
+    });
+    const first = page.link.check();
+    await vi.waitFor(() => expect(asked).toEqual({ ada: expect.toSatisfy((count: number) => count > 0), grace: expect.toSatisfy((count: number) => count > 0) }));
+    const { ada } = asked;
+    // The next round of the timer: the slow tenant keeps its one check.
+    const second = page.link.check();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(asked.ada).toBe(ada);
+    release();
+    await Promise.all([first, second]);
+    // A tenant that fails does not end the round of the others.
+    const byId = directory.tenants.byId;
+    const checked: string[] = [];
+    directory.tenants.byId = async (id) => {
+      if (broken && id === "ada") throw new Error("tenant lookup failed");
+      checked.push(id);
+      return byId(id);
+    };
+    broken = true;
+    await page.link.check();
+    expect(checked).toContain("grace");
+    expect(error).toHaveBeenCalledWith("link:", expect.objectContaining({ message: "tenant lookup failed" }));
+  } finally {
+    release();
+    error.mockRestore();
+    page.link.stop();
+  }
+});
+
+it("gives a viewer the first workspace that is not attached when the request names none", async () => {
+  graphLinear();
+  const directory = testTenants(TEAM);
+  const ada = (await directory.tenants.byId("ada"))!;
+  directory.change({ ...ada, workspaces: [{ ...ada.workspaces[0], id: "attached", attached: true }, ...ada.workspaces] });
+  const page = createApp(hostedRoles, { team: TEAM, dist, auth: rolesAuth, tenants: directory.tenants, watchMs: 0 });
+  try {
+    const headers = await rolesHeaders("ada-viewer@example.com");
+    const read = async (workspace?: string) => (await page.request("/api/projects/p1/graph", {
+      headers: { ...headers, ...(workspace && { "x-workspace": workspace }) } })).json();
+    expect(await read()).toEqual(await read("default"));
+    expect(await read("attached")).toEqual({ error: "Workspace not found" });
+  } finally { page.link.stop(); }
 });
 
 it.each(["revoked token", "changed role", "changed tenant", "change notice", "notice at open"] as const)(
@@ -2417,7 +2480,7 @@ it("isolates site, projects, graphs and budgets for tenants with the same worksp
     expect((await get("/projects/p1/graph", adaViewer)).status).toBe(200);
     expect((await get("/projects/p1/graph", graceViewer)).status).toBe(404);
     expect(await (await get("/projects/p1/graph", { ...ada, "x-workspace": "extra" })).json())
-      .toEqual({ error: "workspace extra is not configured" });
+      .toEqual({ error: expect.stringContaining("Workspace extra is not connected") });
     const comment = await page.request("/api/issues/i1/comments", {
       method: "POST", headers: { ...ada, origin: "https://view.example.com", "content-type": "application/json" },
       body: JSON.stringify({ body: "A comment" }),
@@ -3044,7 +3107,10 @@ describe("sign-in of the viewer", () => {
   it.skipIf(!localRedis)("keeps signed-in reads and logout available during Redis loss", async () => {
     const redis = await startLocalRedis();
     const options = { team: "WG", dist, workspaces: [workWorkspace()], readOnly: false, auth: rolesAuth,
-      linkToken: rolesToken, watchMs: 0, redisUrl: redis.url };
+      linkToken: rolesToken, watchMs: 0, redisUrl: redis.url,
+      // Each step below waits for `readyWaitMs`, and the reconnect delay grows to `retryMaxMs` meanwhile. The default of
+      // 3 s for each one made the last wait a race with the reconnect of both servers.
+      redisTiming: { retryMaxMs: 100, readyWaitMs: 200 } };
     const first = createApp(hostedRoles, options), second = createApp(hostedRoles, options);
     const live = await rolesHeaders("ada@example.com", "live");
     const ended = await rolesHeaders("ada@example.com", "ended");
@@ -3078,7 +3144,8 @@ describe("sign-in of the viewer", () => {
       expect(logout.headers.get("set-cookie")).toContain("Max-Age=0");
       expect((await status(second, pending)).status).toBe(401);
       await redis.start();
-      await vi.waitFor(async () => expect((await status(first, pending)).status).toBe(401), { timeout: 4000 });
+      // The second server sends its waiting logout when its connection is back. The test timeout is the only limit.
+      await vi.waitFor(async () => expect((await status(first, pending)).status).toBe(401), { timeout: 20_000 });
     } finally {
       first.link.stop(); second.link.stop(); await redis.close();
     }

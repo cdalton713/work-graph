@@ -235,8 +235,13 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
   };
   return {
     async read(ref) { return withPages(ref, (await load(key(ref))).room); },
-    async rooms() {
-      const [keys, pageKeys] = await Promise.all([roomKeys(), roomKeys(pagePrefix)]);
+    async rooms(of) {
+      const wanted = (id: string) => {
+        if (!of) return true;
+        try { return JSON.parse(id)[2] === of.tenant; } catch { return false; }
+      };
+      const [keys, pageKeys] = await Promise.all([roomPrefix, pagePrefix].map(async (keyPrefix) =>
+        (await roomKeys(keyPrefix)).filter((item) => wanted(item.slice(keyPrefix.length)))));
       const rooms = new Map<string, LinkRoom>();
       await Promise.all(keys.map(async (roomKey) => {
         const { room } = await load(roomKey);

@@ -953,7 +953,9 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (!(await storage.list(account)).some(device => deviceId(device.endpoint) === id)) return c.json({ error: "Device not found" }, 404);
     return schedulePush(c, storage, account, { device: id });
   }));
-  const unknownWorkspace = (id: string) => ({ error: `workspace ${id} is not configured` });
+  // A workspace whose key Linear refused is not in the account's list, so the text names that cause too.
+  const unknownWorkspace = (id: string) => ({ error: tenants
+    ? `Workspace ${id} is not connected, or Linear refused its key. Check it in Settings.` : `workspace ${id} is not configured` });
   const isAgentReply = (path: string) => /^\/api\/projects\/[^/]+\/agents\/[^/]+\/reply\/?$/.test(path);
   app.use(async (c, next) => {
     const id = c.req.header("x-workspace");
@@ -1081,12 +1083,12 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (tenants && tokenTenant) { checkLinkTenant(tokenTenant.id); firstConnection(tokenTenant); }
     const listsWorkspaces = read && /^\/api\/(status|projects|overview)$/.test(c.req.path);
     const selected = listsWorkspaces ? undefined : header("x-workspace");
-    const id = selected || tenant.workspaces[0]?.id;
+    const id = selected || siteOf(tenant, viewer && !tokenTenant).defaultWorkspace;
     const workspace = tenant.workspaces.find((w) => w.id === id);
     if (viewer && !tokenTenant && !listsWorkspaces && workspace?.attached) return c.json({ error: "Workspace not found" }, 404);
     if (workspace?.needsKey) throw new LinearSignInRequired();
     if (!workspace && (selected || !listsWorkspaces)) {
-      return c.json({ error: `workspace ${id ?? "default"} is not configured` }, 400);
+      return c.json(unknownWorkspace(id), 400);
     }
     c.set("viewer", tenants && tokenTenant ? readOnly : viewer);
     c.set("ownLinear", !viewer && !view);
@@ -1667,7 +1669,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     const membership = role === "page" ? await directory.fromSession(session) : null;
     const account = tokenTenant ?? membership?.tenant ?? (!tenants ? await directory.byId(CONFIG_TENANT_ID) : null);
     if (!account) return c.json({ error: "sign in", login: LOGIN_PATH }, 401);
-    const requested = c.req.query("workspace") || siteOf(account).defaultWorkspace;
+    const requested = c.req.query("workspace") || siteOf(account, membership?.role === "viewer").defaultWorkspace;
     const shared = directory.sharedWorkspaces && requested.startsWith("shared:")
       ? (await directory.sharedWorkspaces(account.id)).find((entry) => entry.id === requested) : undefined;
     if (directory.sharedWorkspaces && requested.startsWith("shared:") && !shared) return c.json(unknownWorkspace(requested), 400);
@@ -1679,7 +1681,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     const selected = shared?.workspace ?? tenant.workspaces.find((w) => w.id === workspace);
     if (viewer && selected?.attached) return c.json({ error: "Workspace not found" }, 404);
     if (selected?.needsKey) throw new LinearSignInRequired();
-    if (!selected) return c.json({ error: `workspace ${workspace} is not configured` }, 400);
+    if (!selected) return c.json(unknownWorkspace(workspace), 400);
     const wanted = c.req.query("project");
     if (!wanted && (role === "coordinator" || shared)) return c.json({ error: role === "coordinator" ? "a coordinator names its project" : "this link names its project" }, 400);
     await dropIdle(tenant.id);
@@ -1843,7 +1845,8 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       runInTenant(tenant, () => sharedLinear.exit(() => linearWorkspace.run(workspace, run)));
 
     app.route("/api/account", accountRoutes({
-      runLinear, runInAccount: (tenant, run) => runInTenant(tenant, () => sharedLinear.exit(run)),
+      runLinear, runInAccount: (tenant, run) => runInTenant(tenant, () => sharedLinear.exit(run)), usageLimit: eventLimit,
+      report: (error, c) => sentry?.captureException(error, { tags: { route: routeOf(c), method: c.req.method } }),
       now: clock, redis: redis ?? undefined, prefix: linkPrefix ?? LINK_PREFIX,
       telemetry, pageUrl, access, oauthAttach: !!(linearAuth?.attachWorkspaces && tenants?.attach),
       async endSession(c, session) {
@@ -2020,13 +2023,15 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   // A hash of the node card: two card texts of the same length are still a change.
   const cardHash = (body: string | undefined) => (body === undefined ? "" : createHash("sha1").update(body).digest("hex"));
   const fingerprint = (data: GraphData) => new Map(data.issues.map((i) => [i.id, `${i.updatedAt}|${i.state.id}|${cardHash(i.card?.body)}`]));
+  // One check for each tenant at a time. A tenant that waits for Linear, or that fails, does not hold the others.
+  const checks = new Map<string, Promise<void>>();
   const check = () => boardRead.run(true, async () => {
     if (!linkEnabled || !linkAvailable()) return;
     const active = await hub.active({ forCheck: true });
     const present = linkMaxAgeMs ? await hub.active({ forCheck: true, includeGrace: true }) : active;
     const rooms = tenants ? (await hub.roomRefs()).filter((ref) => ref.tenant !== undefined) : [];
     const ids = new Set([...(tenants ? states.keys() : [CONFIG_TENANT_ID]), ...rooms.map((ref) => ref.tenant!)]);
-    await Promise.all([...ids].map(async (id) => {
+    const checkTenant = async (id: string) => {
       const lookupRevision = revision;
       const current = () => !tenantChangedSince(id, lookupRevision);
       const tenant = await directory.byId(id);
@@ -2053,9 +2058,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
           const workspace = tenant.workspaces.find((w) => w.id === ref.workspace);
           if (!workspace) continue;
           // The coordinator can go away while the check of all projects waits for Linear: then no load for it.
-          if (!(await hub.active({ forCheck: true })).some((r) => roomKey(r) === roomKey(ref))) {
-            continue;
-          }
+          if (!await hub.owns(ref)) continue;
           try {
             const { data } = await linearWorkspace.run(workspace, () => graphs().get(ref.id));
             if (!current()) return;
@@ -2069,6 +2072,11 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
           }
         }
       }, lookupRevision);
+    };
+    await Promise.all([...ids].map((id) => {
+      const job = checks.get(id) ?? checkTenant(id).catch(reportLinkError).finally(() => { checks.delete(id); });
+      checks.set(id, job);
+      return job;
     }));
   });
   const link = {
@@ -2076,11 +2084,8 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     stop: () => { stopTimers(); hub.stop(); redis?.close(); },
     shutdown: () => { stopTimers(); return hub.shutdown().finally(() => redis?.close()); },
   };
-  let checking = false;
   const timer = linkEnabled && watchMs > 0 ? setInterval(() => {
-    if (checking) return;
-    checking = true;
-    void link.check().catch(reportLinkError).finally(() => { checking = false; });
+    void link.check().catch(reportLinkError);
   }, watchMs) : null;
   timer?.unref();
   const stopTimers = () => {

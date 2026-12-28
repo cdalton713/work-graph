@@ -165,7 +165,8 @@ export type PrunedRoom = LinkRoom & { agentReplyExpirations?: AgentReplyExpirati
 
 export interface LinkRoomState {
   read(ref: RoomRef): Promise<LinkRoom | null>;
-  rooms(): Promise<LinkRoom[]>;
+  /** Each room, or only the rooms of one tenant (`{ tenant: undefined }` is the config installation). */
+  rooms(of?: { tenant?: string }): Promise<LinkRoom[]>;
   drop(ref: RoomRef): Promise<void>;
   /**
    * Atomically edit a room, creating it if needed. The callback can be retried and must have no external effects.
@@ -211,8 +212,8 @@ export function memoryLinkState(store: Store | null = null): LinkRoomState {
     async read(ref) {
       return structuredClone(roomOf(ref) ?? null);
     },
-    async rooms() {
-      return structuredClone([...rooms.values()]);
+    async rooms(of) {
+      return structuredClone([...rooms.values()].filter(({ ref }) => !of || ref.tenant === of.tenant));
     },
     async drop(ref) { if (rooms.delete(roomKey(ref))) save(); },
     async edit(ref, change) {

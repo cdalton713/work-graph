@@ -5,6 +5,7 @@ import type { createAccounts } from "./db/accounts.ts";
 import { holdCredential, inSlot, LinearAccessRefused, LinearError, readLinearTeams } from "./linear.ts";
 import { RedisCommandFailed, RedisUnavailable, type RedisLink } from "./redis.ts";
 import { defaultTeamLabels, LinearSignInRequired, revokeLinearToken } from "./linearauth.ts";
+import { DatabaseError } from "./db/sql.ts";
 import type { Session } from "./auth.ts";
 import type { Telemetry, UsageScope } from "./telemetry.ts";
 import type { Tenant } from "./tenants.ts";
@@ -37,6 +38,10 @@ type Options = {
   pageUrl: string;
   telemetry?: Telemetry | null;
   endSession: (c: Context, session: Session) => Promise<void>;
+  /** The limit of the usage events of one caller: 0, or the ms until the next one. */
+  usageLimit: (caller: string) => Promise<number>;
+  /** Record an error that the answer does not explain. */
+  report: (error: Error, c: Context) => void;
   /** Linear OAuth can attach more workspaces (`WG_LINEAR_ATTACH_OAUTH`). Off: the page offers only personal API keys. */
   oauthAttach?: boolean;
 };
@@ -154,17 +159,17 @@ export function accountRoutes(options: Options) {
   routes.use(bodyLimit({ maxSize: 16_384, onError: (c) => c.json({ error: "Request body too large" }, 413) }));
 
   routes.onError((error, c) => {
-    if (error instanceof RedisUnavailable || error instanceof RedisCommandFailed) {
+    if (error instanceof RedisUnavailable || error instanceof RedisCommandFailed || (error instanceof DatabaseError && error.unavailable)) {
       c.header("Retry-After", "1");
       return c.json({ error: "The account service is temporarily unavailable" }, 503);
     }
     if (error instanceof LinearSignInRequired) return c.json({ error: "Sign in with Linear to restore this workspace" }, 409);
     if (error instanceof LinearError) {
       const status = error.status;
-      if (status === 429 && error.retryAfter) c.header("Retry-After", error.retryAfter);
+      if ((status === 429 || status === 503) && error.retryAfter) c.header("Retry-After", error.retryAfter);
       switch (status) {
         case 502: return c.json({ error: error.message }, 502);
-        case 400: case 403: case 404: case 409: case 429: return c.json({ error: error.message }, status);
+        case 400: case 403: case 404: case 409: case 429: case 503: return c.json({ error: error.message }, status);
         case 401: return c.json({ error: "Linear refused the workspace key" }, 400);
       }
     }
@@ -179,6 +184,7 @@ export function accountRoutes(options: Options) {
       case "The workspace credential changed. Try again.": return c.json({ error: error.message }, 409);
       case "The replacement key must belong to the same Linear organization": return c.json({ error: error.message }, 400);
     }
+    options.report(error, c);
     return c.json({ error: "The account request could not be completed" }, 500);
   });
 
@@ -269,7 +275,9 @@ export function accountRoutes(options: Options) {
     }
     if (telemetry && (step === "workspaces" ||
         (step === "teams" && account.connections.every(({ team }) => !!team)) ||
-        (step === "setup" && (await accounts.tokenSummary(account.id)).tokens.length > 0))) {
+        (step === "setup" && (await accounts.tokenSummary(account.id)).tokens.length > 0))
+        // Usage data has one queue for all accounts. One account must not fill it, and it must not fail the request.
+        && await options.usageLimit(account.id).catch(() => 1) === 0) {
       telemetry.emit("onboarding_step", { step }, resolve, account.id);
     }
     if (complete && telemetry && account.nameConfirmed && account.connections.every(({ team }) => !!team)) {

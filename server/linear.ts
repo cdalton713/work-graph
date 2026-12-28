@@ -365,6 +365,13 @@ export class LinearKeyRequired extends LinearError {
   constructor() { super("Linear refused the workspace key. Replace it in your account.", 401); }
 }
 
+/** Linear did not answer, so the credential can be good. */
+function linearUnavailable(retryAfter: string | null): LinearError {
+  const error = new LinearError("Linear is not available now. Try again soon.", 503);
+  error.retryAfter = retryAfter ?? "30";
+  return error;
+}
+
 type ReadableTeam = { key: string; name: string; parent: string | null };
 type WorkspaceIdentity = { workspaceId: string; organization: string; name: string; ownerName: string };
 
@@ -393,10 +400,17 @@ export async function readLinearTeams(key: string, kind: "api_key" | "oauth", id
           method: "POST", redirect: "error", signal,
           headers: { Authorization: kind === "oauth" ? `Bearer ${key}` : key, "Content-Type": "application/json" },
           body: JSON.stringify({ query, variables: { after } }),
-        });
+        }).catch(() => { throw linearUnavailable(null); });
         if (response.ok) return response.json();
-        if (response.status === 429) await holdCredential(key, kind, connectionId, query, response.headers);
-        await response.body?.cancel().catch(() => {});
+        const body: { errors?: GraphQLError[] } | null = await response.json().catch(() => null);
+        const retryAfter = response.headers.get("retry-after");
+        if (response.status === 429 || body?.errors?.some((e) => e.extensions?.code === "RATELIMITED")) {
+          await holdCredential(key, kind, connectionId, query, response.headers);
+          const error = new LinearError("Linear limits the requests of this account. Try again later.", 429);
+          error.retryAfter = retryAfter ?? "30";
+          throw error;
+        }
+        if (response.status >= 500) throw linearUnavailable(retryAfter);
         throw new LinearError("Linear refused the workspace credential", response.status === 401 ? 401 : 400);
       });
       if (!data || errors?.length || !Array.isArray(data.teams?.nodes)) throw new Error();
@@ -415,7 +429,8 @@ export async function readLinearTeams(key: string, kind: "api_key" | "oauth", id
       cursors.add(cursor);
       after = cursor;
     } catch (error) {
-      if (error instanceof LinearError && error.status === 401) throw new LinearError("Linear refused the workspace credential", 401);
+      if (error instanceof LinearError && [401, 429, 503].includes(error.status)) throw error;
+      if (["TimeoutError", "AbortError"].includes((error as Error).name)) throw linearUnavailable(null);
       throw new LinearError("Linear did not verify the workspace credential", 400);
     }
   }

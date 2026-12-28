@@ -647,7 +647,7 @@ export class LinkHub {
   }
 
   async counts(tenant?: string): Promise<RoomCounts[]> {
-    return (await this.shared.rooms()).filter((room) => room.ref.tenant === tenant).map((r) => ({
+    return (await this.shared.rooms({ tenant })).map((r) => ({
       workspace: r.ref.workspace, project: r.ref.id,
       coordinators: roomAccounts(r).reduce((count, [, account]) => count + [...account.coordinators.values()].filter((c) => c.socket).length, 0),
       pages: [...r.sockets.values()].filter((role) => role === "page").length,
@@ -705,6 +705,13 @@ export class LinkHub {
       const reconnecting = includeGrace && coordinators.some((c) => (c.reconnectUntil ?? 0) > now);
       return reconnecting ? [room.ref] : [];
     });
+  }
+
+  /** Does the first connected coordinator of this project have its socket here? It reads one room. */
+  async owns(ref: RoomRef): Promise<boolean> {
+    const room = await this.shared.read(ref);
+    const first = room && roomAccounts(room).flatMap(([, account]) => [...account.coordinators.values()]).find(({ socket }) => socket)?.socket;
+    return !!first && this.sockets.has(first);
   }
 
   /**
@@ -838,7 +845,7 @@ export class LinkHub {
       });
     });
     try {
-      const rooms = !ref ? (await this.shared.rooms()).filter((room) => room.ref.tenant === tenant) : this.shared.openPage && !member ? [await this.shared.openPage(ref, socket.id)] : await this.shared.edit(ref, (room) => {
+      const rooms = !ref ? await this.shared.rooms({ tenant }) : this.shared.openPage && !member ? [await this.shared.openPage(ref, socket.id)] : await this.shared.edit(ref, (room) => {
         room.sockets.set(socket.id, "page");
         if (member) (room.memberSockets ??= new Map()).set(socket.id, { account: member.account, viewer: !!allows });
         return [room];

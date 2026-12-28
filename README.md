@@ -1088,11 +1088,11 @@ and [Host a read-only viewer](#host-a-read-only-viewer).
 Usage data is off by default. To enable it, set these values in the server environment.
 
 - `DD_API_KEY` is the Datadog intake key. Keep it secret.
-- `WG_TELEMETRY_WORKSPACES` lists the Linear workspaces to include. Use a comma or space between entries. An entry can be a Linear organization ID or URL key. A config installation also accepts the workspace ID from the config. The list applies to every project in each listed workspace.
+- `WG_TELEMETRY_WORKSPACES` lists the Linear workspaces to include. Use a comma or space between entries. An entry can be a Linear organization ID or URL key. Use the organization ID when you can: it stays the same after the workspace gets a new URL key. A config installation also accepts the workspace ID from the config. The list applies to every project in each listed workspace.
 - `DD_SITE` selects the Datadog site. The default is `datadoghq.com` (US1). A value outside the [list of accepted sites](server/telemetry.ts) turns usage data off without a log message.
 - `WG_SESSION_SECRET` must have at least 32 characters. The server derives a separate key from this secret to hash account and workspace IDs.
 
-The server sends count metrics and logs for sign-ups, sign-ins, account changes, setup progress, coordinator connections, page views, node opens, and types of page writes. Account events use the Linear workspace for sign-in. Other events use the workspace where the action occurred. Logs contain hashed account and workspace IDs. The data contains no names, email addresses, project or issue IDs, issue text, or tokens. The page sends its events through the server. The `wg` CLI sends no usage data.
+The server sends count metrics and logs for sign-ups, sign-ins, account changes, setup progress, coordinator connections, page views, node opens, and types of page writes. Account events use the Linear workspace for sign-in. Other events use the workspace where the action occurred. Logs contain hashed account and workspace IDs. Count events from the logs when you need exact numbers: two servers can send the same metric in the same second, and Datadog does not say that it adds them. The data contains no names, email addresses, project or issue IDs, issue text, or tokens. The page sends its events through the server. The `wg` CLI sends no usage data.
 
 When the operator enables usage data, each account in a listed workspace sends it. Accounts have no usage data switch. To turn off usage data for all accounts, the operator can remove `DD_API_KEY` or clear `WG_TELEMETRY_WORKSPACES`.
 

@@ -401,7 +401,7 @@ describe("gql retry and limit", () => {
 
   it("records the rate limit of a workspace check for the reads of the board", async () => {
     const fetch = answers(json(null, 429, { "retry-after": "90" }));
-    await expect(readLinearTeams("test-key", "api_key")).rejects.toThrow("did not verify");
+    await expect(readLinearTeams("test-key", "api_key")).rejects.toMatchObject({ status: 429, retryAfter: "90" });
     await expect(linearWorkspace.run({ ...linearWorkspace.getStore()!, key: "test-key" }, () =>
       boardRead.run(true, gql, "query{viewer{id}}"))).rejects.toMatchObject({ retryAfter: "90" });
     expect(fetch).toHaveBeenCalledTimes(1);

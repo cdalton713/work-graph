@@ -3178,7 +3178,8 @@ describe("sign-in of the viewer", () => {
     const server = await startLocalRedis();
     const admin = connectRedis(server.url, undefined, undefined, true);
     const options = { team: "WG", dist, workspaces: [workWorkspace()], auth: rolesAuth, linkToken: rolesToken,
-      redisUrl: server.url, watchMs: 0, readOnly: false };
+      redisUrl: server.url, watchMs: 0, readOnly: false,
+      redisTiming: { readyWaitMs: 200 } };
     const first = createApp(hostedRoles, options), second = createApp(hostedRoles, options);
     const ended = await rolesHeaders("ada@example.com", "refused-logout");
     const active = await rolesHeaders("ada@example.com", "still-active");

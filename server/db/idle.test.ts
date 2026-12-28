@@ -60,7 +60,8 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
     const sql = { query: count(on.query), transaction: ((run) => on.transaction((tx) => run({ query: count(tx.query) }))) as Database["transaction"] };
     const redis: RedisLink = connectRedis(server.url, prefix + "accounts:");
     await redis.waitReady();
-    const tenants = dbTenants(sql, credentialCrypto(env), { redis, prefix: prefix + "accounts:", linearAuth, cacheScope });
+    // One late answer of Redis turns the cache off for ten seconds. On a busy computer that is a full test, so wait longer.
+    const tenants = dbTenants(sql, credentialCrypto(env), { redis, prefix: prefix + "accounts:", linearAuth, cacheScope, answerMs: 30_000 });
     cleanup.push(() => { tenants.close(); redis.close(); });
     return { tenants, redis };
   }

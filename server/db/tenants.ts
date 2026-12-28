@@ -22,6 +22,8 @@ export interface DatabaseTenantOptions {
   prefix?: string;
   /** Absent: no answers in Redis (cache.ts). */
   cacheScope?: CacheScope;
+  /** How long a read waits for Redis before it asks Postgres. Default: 500 ms. Tests make it longer. */
+  answerMs?: number;
   /** A host that starts many instances: skip the schema check when another instance made it today. */
   shareSchemaCheck?: boolean;
 }
@@ -33,8 +35,8 @@ export async function migrateOnce(sql: Sql, cache: Cache) {
   await cache.set("schema", String(SCHEMA_VERSION));
 }
 
-const openCache = ({ redis, prefix = LINK_PREFIX, cacheScope, now }: DatabaseTenantOptions) =>
-  redis && cacheScope ? redisCache(redis, prefix, cacheScope, now) : noCache;
+const openCache = ({ redis, prefix = LINK_PREFIX, cacheScope, now, answerMs }: DatabaseTenantOptions) =>
+  redis && cacheScope ? redisCache(redis, prefix, cacheScope, now, answerMs) : noCache;
 
 export async function cacheScopeOf(url: string, env: NodeJS.ProcessEnv): Promise<CacheScope> {
   const { id, startupOptions } = await databasePlace(url);

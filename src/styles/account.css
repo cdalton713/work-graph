@@ -132,12 +132,12 @@
 .cal { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 10px; border: 1px solid var(--rail-2); border-radius: var(--r-2); background: var(--cab-2); }
 .cal-quick { display: flex; flex-wrap: wrap; gap: 6px; }
 @media (min-width: 560px) {
-  .cal { grid-template-columns: 150px minmax(0, 260px); align-items: start; column-gap: 16px; }
+  .cal { grid-template-columns: 150px minmax(0, var(--cal-width, 260px)); align-items: start; column-gap: 16px; }
   .cal-quick { flex-direction: column; }
   .cal-quick button { text-align: left; }
   .cal-summary { grid-column: 1 / -1; }
 }
-.cal-month { display: grid; gap: 4px; max-width: 280px; }
+.cal-month { display: grid; gap: 4px; max-width: var(--cal-width, 280px); }
 .cal-head { display: flex; align-items: center; justify-content: space-between; }
 .cal-title { font-weight: 600; }
 .cal-nav { min-width: 32px; font-size: 16px; }
@@ -152,7 +152,13 @@
 .cal-day:disabled { color: var(--ink-4); opacity: 0.5; cursor: default; }
 .cal-day.is-today { border-color: var(--rail-3); }
 .cal-day.is-on { border-color: var(--lamp-done); background: color-mix(in srgb, var(--lamp-done) 22%, transparent); color: var(--ink-1); font-weight: 600; }
-@media (pointer: coarse) { .cal-day { height: 40px; } .cal-quick button, .cal-nav { min-height: 40px; } }
+@media (pointer: coarse) {
+  .cal { --cal-width: 320px; }
+  /* Seven 44px days and their gaps need 320px. On a narrower screen the days share the width that is left. */
+  .cal .cal-day { min-width: 0; }
+  .cal-day { height: 40px; }
+  .cal-quick button, .cal-nav { min-height: 40px; }
+}
 .cal-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 28px; }
 
 /* The agent, model, and effort of each role (Agents.tsx). */

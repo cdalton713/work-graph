@@ -584,7 +584,8 @@ sends the agents of that project to its coordinator with the link command `agent
 A follow-up job uses the settings in the node's run row before the plan and
 config defaults. Command flags can override those settings. To apply changes
 to an installed coordinator automation, run `wg autostart <plan-dir> --install`
-again.
+again. `wg autostart` also takes `--agent`, `--model`, and `--effort`. They apply to that installation only: the
+next `--install` without them uses the plan and the config again.
 
 ## Run the page on this machine
 

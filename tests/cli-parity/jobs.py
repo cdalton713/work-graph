@@ -119,6 +119,7 @@ print(json.dumps(r))
     comments = []
     errors = []
     first_issue = []
+    claim_calls = []
     actions = []
     label_ops = []
     project_updates = []
@@ -132,6 +133,7 @@ print(json.dumps(r))
         data = json.loads(h.rfile.read(int(h.headers["Content-Length"])))
         if h.path.endswith("/claims/a"):
             assert h.headers["Authorization"]=="Bearer token" and (data.get("takeover") or data["job"]=="dispatch")
+            claim_calls.append(data)
             action=actions.pop(0)
             if action=="unavailable":return h.send_error(503)
             if action=="refused":return h.send_error(409)
@@ -215,7 +217,22 @@ print(json.dumps(r))
         excluded=work/git("rev-parse","--git-path","info/exclude")
         with excluded.open("a") as f:f.write("\n/.codex/config.toml\n")
         settings_file.write_text('model = "existing"\n')
-        run("dispatch","a","--model","fixture-model","--effort","high")
+        for worker,problem in (({"agent":None},"agent: must be claude or codex"),
+                               ({"agent":False},"agent: must be claude or codex"),
+                               ({"model":None},"model: must be nonempty text"),
+                               ({"model":False},"model: must be nonempty text"),
+                               ({"model":"m","effort":3},"effort: must be nonempty text"),
+                               ({"agent":"other"},"agent: must be claude or codex")):
+            plan["effort"]["agents"]={"worker":worker}
+            write(wgd(core) / "plan.json",plan)
+            refused=run("dispatch","a",code=2)
+            assert "agents.worker."+problem in refused.stderr,(worker,refused)
+            assert "a" not in read(wgd(core) / "keymap.json")["run"]["nodes"] and not label_ops,worker
+        # The flag replaces the bad agent of the plan.
+        run("dispatch","a","--agent","codex","--model","fixture-model","--effort","high")
+        assert row()["agent"]=="codex"
+        del plan["effort"]["agents"]
+        write(wgd(core) / "plan.json",plan)
         design_reads.clear()
         printed=run("dispatch","a","--worktree",str(work)).stdout.splitlines()
         assert design_reads == ["snapshot"], design_reads
@@ -306,6 +323,9 @@ print(json.dumps(r))
         cleanup_claims.clear()
         issue["labels"]=page([{"id":"old","name":"agent:claude"}])
         before=list(label_ops)
+        # A bad worker setting stops the takeover before the claim call.
+        assert "agents.worker.model" in run("claim","a","review","--takeover","--model","two words",code=2).stderr
+        assert not claim_calls
         actions.extend(["refused","uncertain","renewed","claimed","taken_over"])
         for _ in range(2):
             run("claim","a","review","--takeover",code=2)
@@ -366,6 +386,9 @@ print(json.dumps(r))
         issue.update(state={"type":"unstarted","name":"Ready"},labels=page([]))
         write(wgd(core) / "keymap.json",km)
         actions.append("claimed")
+        count=len(claim_calls)
+        assert "agents.worker.model" in run("dispatch","a","--model","two words",code=2).stderr
+        assert len(claim_calls)==count
         printed=run("dispatch","a").stdout
         assert "--worktree id:<parent-id> --display-name 'Example: 00 local' --json" in printed,printed
         assert "--worktree id:<child-id> --display-name 'Example: 01 a' --json" in printed,printed

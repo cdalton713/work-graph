@@ -3,6 +3,7 @@ mod config;
 mod json;
 pub(crate) use config::minute;
 pub use config::{Config, Workspace, validate_agents};
+pub(crate) use config::{check_agent, merge_agent};
 pub use json::write_pretty_json;
 
 use serde_json::{Value, json};

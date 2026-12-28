@@ -3,6 +3,7 @@ use super::*;
 use crate::host::{
     DispatchCommands, FollowUp, LaneCommands, StartKind, StartRequest, WorkerCommand, for_caller,
 };
+use crate::state::{check_agent, merge_agent};
 use serde_json::json;
 use std::{fs, io::Write};
 
@@ -16,38 +17,40 @@ pub(super) struct Agent {
     effort: Option<String>,
 }
 impl Agent {
+    /// The settings of a worker: the flags, then the run row of a node that has one, else the plan and the config.
+    /// Only the result is checked, so a flag can replace a bad value of a lower level.
     fn settings(&self, ctx: &Context, row: &Value) -> Result<Value, String> {
-        let mut s = json!({"agent":"codex"});
-        let flags = json!({"agent":self.agent,"model":self.model,"effort":self.effort});
+        const FIELDS: [&str; 3] = ["agent", "model", "effort"];
+        let present = |source: &Value| -> Value {
+            FIELDS
+                .iter()
+                .filter_map(|f| source.get(*f).map(|v| (f.to_string(), v.clone())))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        };
+        let mut settings = json!({"agent":"codex"});
+        let mut flags = json!({"agent":self.agent,"model":self.model,"effort":self.effort});
+        flags.as_object_mut().unwrap().retain(|_, v| !v.is_null());
         let sources = if row["dispatch"].is_string() || row["agent"].is_string() {
-            vec![row, &flags]
+            vec![present(row), flags]
         } else {
             vec![
-                &ctx.install.config.settings()["agents"]["worker"],
-                &ctx.plan["effort"]["agents"]["worker"],
-                &flags,
+                present(&ctx.install.config.settings()["agents"]["worker"]),
+                present(&ctx.plan["effort"]["agents"]["worker"]),
+                flags,
             ]
         };
-        for src in sources {
-            if src["agent"].is_string() && src["agent"] != s["agent"] {
-                s = json!({});
-            }
-            for f in ["agent", "model", "effort"] {
-                if let Some(v) = src[f].as_str() {
-                    if v.is_empty()
-                        || v.starts_with('-')
-                        || v.chars().any(|c| c.is_whitespace() || c.is_control())
-                    {
-                        return Err(format!("invalid agent {f}"));
-                    }
-                    s[f] = v.into();
-                }
-            }
+        for source in sources {
+            merge_agent(&mut settings, &source).map_err(|e| e.to_string())?;
         }
-        if s["effort"].is_string() && !s["model"].is_string() {
-            return Err("agents.worker.effort: needs a model".into());
+        check_agent("worker", &settings).map_err(|e| e.to_string())?;
+        if !settings["agent"]
+            .as_str()
+            .is_some_and(|agent| crate::host::AGENT_KINDS.contains(&agent))
+        {
+            return Err("agents.worker.agent: must be claude or codex".into());
         }
-        Ok(s)
+        Ok(settings)
     }
 }
 fn caller(flag: &str, cmd: &str) -> Result<(), String> {
@@ -536,6 +539,12 @@ pub(super) fn dispatch(
     if path.is_some() {
         ctx.lease(&km, k)?;
     }
+    // Before the claim: a refused worker setting must not change who holds the node.
+    let settings = if mine {
+        Value::Null
+    } else {
+        agent.settings(ctx, &Value::Null)?
+    };
     with_dispatch_lease(ctx, &km, k, path.is_none(), || {
         if mine
             && run
@@ -545,7 +554,6 @@ pub(super) fn dispatch(
             return Ok(1);
         }
         if !mine {
-            let settings = agent.settings(ctx, &Value::Null)?;
             ctx.change_on(k, "dispatch", Some(for_caller().name()), |r| {
                 let fields = json!({"state":"creating","job":"dispatch","step":"claim",
                                 "branch":n.branch,"parent":n.parent,"lower":n.lower,"place":n.place});
@@ -979,6 +987,12 @@ pub(super) fn claim(
         key: k,
     };
     let km = crate::host::view(&stored);
+    // Before the claim call: a refusal here must not change who holds the node.
+    let node = ctx.node(k)?;
+    if node["kind"] != "task" {
+        return Err(format!("{k}: wg claim is for a task"));
+    }
+    let settings = agent.settings(ctx, row)?;
     if !takeover {
         ctx.lease(&km, k)?;
     }
@@ -996,14 +1010,9 @@ pub(super) fn claim(
         release: matches!(action.as_str(), "claimed" | "taken_over"),
     };
     let snap = crate::workflow::snapshot(ctx.install, ctx.plan, &km)?;
-    let node = ctx.node(k)?;
-    if node["kind"] != "task" {
-        return Err(format!("{k}: wg claim is for a task"));
-    }
     let entry = &km["nodes"][k];
     let id = field(entry, "id")?;
     let mut issue = snap.live.get(id).cloned().ok_or("issue not found")?;
-    let settings = agent.settings(ctx, row)?;
     let same = send
         && row["job"] == job
         && ["agent", "model", "effort"]

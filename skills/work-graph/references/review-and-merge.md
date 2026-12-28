@@ -9,7 +9,7 @@ In herdr, use the reviewer start command in [host-herdr.md](host-herdr.md).
 <!-- explain: review -->
 ## Wave review
 
-`wg next` prints `review <key> #<n> round <k>` when a draft PR is code done. This section is the flow at review effort `thorough`; "Review effort" gives the other levels. The `review` line gives the other agent from the writer in the run row. Use Codex for a Claude writer and Claude for a Codex writer. If the run row has no agent, find the writer before you start the reviewer. Only a **blocking** finding holds the PR, and it holds only that PR's merge request. A PR whose issue has the `reviewed` label gets no review ("Mark a PR reviewed").
+`wg next` prints `review <key> #<n> round <k>[, agent <name>]` when a draft PR is code done. This section is the flow at review effort `thorough`; "Review effort" gives the other levels. The `review` line gives the other agent from the writer in the run row. Use Codex for a Claude writer and Claude for a Codex writer. If the run row has no agent, find the writer before you start the reviewer. Only a **blocking** finding holds the PR, and it holds only that PR's merge request. A PR whose issue has the `reviewed` label gets no review ("Mark a PR reviewed").
 
 1. Start the reviewer in your own worktree: `orca orchestration worker-start --spec-file <review-spec> --worktree current --agent <reviewer-agent> --json`. Then `wg run set <plan-dir> <key> review_round=<k> review_dispatch=<dispatch_id>`. Give it the PR, not the worker's report. The spec:
 

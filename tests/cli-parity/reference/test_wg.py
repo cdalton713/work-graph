@@ -3935,6 +3935,20 @@ class OneCommandTests(LaneTests):
         self.assertIn("--agent claude --environment local --model flag --effort high --json", self.calls()[-1])
         self.assertEqual(self.row("a")["effort"], "high")
 
+    def test_dispatch_claims_nothing_for_an_unknown_agent_of_the_plan(self):
+        self.status = ("Todo", [])
+        self.p["effort"]["agents"] = {"worker": {"agent": "other"}}
+        self.fake()
+        _, err = self.job(wg.dispatch_run, "a", None, None, live={"s": "Done", "a": "Todo"},
+                          rows={"a": {"approved": "x"}}, effort={"wave": "a"}, code=2)
+        self.assertIn("agents.worker.agent: must be claude or codex", err)
+        self.assertEqual(self.row("a"), {"approved": "x"})
+        self.assertEqual(self.updates, [])
+        # The flag replaces the bad agent of the plan.
+        self.job(wg.dispatch_run, "a", "codex", None, live={"s": "Done", "a": "Todo"},
+                 rows={"a": {"approved": "x"}}, effort={"wave": "a"})
+        self.assertEqual(self.row("a")["agent"], "codex")
+
     def test_dispatch_run_does_every_step_and_prints_two_lines(self):
         self.status = ("Todo", [])
         out, err = self.run_dispatch()
@@ -9691,6 +9705,17 @@ class CollaborativePlanTests(DirTests):
             self.assertEqual((method, path), ("POST", "/api/projects/project/claims/a"))
             self.assertEqual(headers["X-Workspace"], "shared-workspace")
             self.assertEqual(body.get("takeover"), True if index % 2 else None)
+
+    def test_a_bad_worker_setting_stops_a_job_before_the_claim_call(self):
+        with self.dispatch_fixture(), patch.object(wg, "issue_update") as write:
+            self.p["effort"]["agents"] = {"worker": {"agent": "other"}}
+            for start in (lambda: wg.dispatch(self.d, self.p, "a", None, None),
+                          lambda: wg.claim(self.d, self.p, "a", "review", None, takeover=True),
+                          lambda: wg.claim(self.d, self.p, "a", "review", None)):
+                _, err = self.call(start, code=2)
+                self.assertIn("agents.worker.agent: must be claude or codex", err)
+            write.assert_not_called()
+        self.assertEqual(self.requests, [])
 
     def test_takeover_needs_flag_and_workspace(self):
         self.enable_claims()

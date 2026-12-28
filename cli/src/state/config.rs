@@ -147,6 +147,31 @@ fn has_value(v: &Value) -> bool {
     }
 }
 
+/// Put the settings of a higher level over the lower ones. Another agent drops the lower model and effort.
+pub(crate) fn merge_agent(lower: &mut Value, higher: &Value) -> io::Result<()> {
+    if has_value(&lower["agent"])
+        && higher
+            .get("agent")
+            .is_some_and(|agent| *agent != lower["agent"])
+    {
+        *lower = json!({});
+    }
+    overlay(lower, higher)
+}
+
+/// The rules of the resolved settings of a role.
+pub(crate) fn check_agent(role: &str, settings: &Value) -> io::Result<()> {
+    for field in ["model", "effort"] {
+        if settings.get(field).is_some_and(|v| !safe_value(v)) {
+            return Err(invalid(format!("agents.{role}.{field}: {VALUE_ERROR}")));
+        }
+    }
+    if has_value(&settings["effort"]) && !has_value(&settings["model"]) {
+        return Err(invalid(format!("agents.{role}.effort: needs a model")));
+    }
+    Ok(())
+}
+
 fn resolved_agents(config: &Value, plan: &Value) -> io::Result<Value> {
     let mut roles = json!({"coordinator":{},"worker":{"agent":"codex"}});
     for role in ["coordinator", "worker", "reviewer"] {
@@ -161,23 +186,9 @@ fn resolved_agents(config: &Value, plan: &Value) -> io::Result<Value> {
             overlay(result, settings)?;
         }
         if let Some(settings) = plan.get(role) {
-            if has_value(&result["agent"])
-                && settings
-                    .get("agent")
-                    .is_some_and(|agent| *agent != result["agent"])
-            {
-                *result = json!({});
-            }
-            overlay(result, settings)?;
+            merge_agent(result, settings)?;
         }
-        for field in ["model", "effort"] {
-            if result.get(field).is_some_and(|v| !safe_value(v)) {
-                return Err(invalid(format!("agents.{role}.{field}: {VALUE_ERROR}")));
-            }
-        }
-        if has_value(&result["effort"]) && !has_value(&result["model"]) {
-            return Err(invalid(format!("agents.{role}.effort: needs a model")));
-        }
+        check_agent(role, result)?;
     }
     Ok(roles)
 }

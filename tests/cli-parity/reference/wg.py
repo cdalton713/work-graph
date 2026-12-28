@@ -35,12 +35,12 @@ that Python, and without it `wg next` polls Linear.
   wg tick      [--root <dir>]... [--channel none|notify] [--install | --uninstall]
   wg wake      <dir>
   wg hold      <dir> [--waiting-for "<text>" [--until <date>] [--check "<question>" [--every-hours <n>]] | --clear]
-  wg autostart <dir> [--install | --uninstall]
+  wg autostart <dir> [--install [--agent claude|codex] [--model <model>] [--effort <level>] | --uninstall]
   wg health    <dir> [--install | --uninstall | --due | --report <file>]
   wg doctor    [<dir>]
   wg login     [<page-url>] [--workspace <id>] [--token-stdin]
   wg logout    [<page-url>]
-  wg config
+  wg config    [<dir>]
   wg contract  [--write]
   wg ui        [--port N] [--project <name>] [--no-open] [--no-tailnet]
 
@@ -159,6 +159,13 @@ def resolve_agent(plan, role, agent=None, model=None, effort=None, row=None):
             die(f"agents.{role}.{field}: must be nonempty text with no leading dash, spaces, or control characters")
     if settings.get("effort") and not settings.get("model"):
         die(f"agents.{role}.effort: needs a model")
+    return settings
+
+
+def worker_agent(plan, *args):
+    settings = resolve_agent(plan, "worker", *args)
+    if settings.get("agent", "claude") not in ("claude", "codex"):
+        die("agents.worker.agent: must be claude or codex")
     return settings
 
 
@@ -10688,7 +10695,7 @@ def dispatch(plan_dir, plan, key, agent, worktree, model=None, effort=None):
         return 0
     if not mine:
         check_first_claim(plan_dir, plan, key, snap)
-    settings = resolve_agent(plan, "worker", agent, model, effort) if not mine else None
+    settings = worker_agent(plan, agent, model, effort) if not mine else None
     with dispatch_lease(plan_dir, plan, km, key) as retain:
         if not mine:
             first_claim(plan_dir, plan, key, settings, snap, names)
@@ -11039,7 +11046,7 @@ def first_job(plan_dir, plan, key, agent, model, effort, warnings):
         return 0
     if not mine:
         check_first_claim(plan_dir, plan, key, snap, quiet=True)
-    settings = resolve_agent(plan, "worker", agent, model, effort) if not mine else None
+    settings = worker_agent(plan, agent, model, effort) if not mine else None
     with dispatch_lease(plan_dir, plan, km, key) as retain:
         try:
             if not mine:
@@ -11461,18 +11468,19 @@ def claim(plan_dir, plan, key, job, agent, send=False, work_file=None, model=Non
             die(f"--work-file: {e}")
         if not work:
             die(f"--work-file {work_file} is empty")
+    # Before the claim call: a refusal here must not change who holds the node.
+    node = next((n for n in plan["nodes"] if n["key"] == key), None) or die(f"unknown key {key}")
+    if node["kind"] != "task":
+        die(f"{key}: wg claim is for a task")
+    settings = worker_agent(plan, agent, model, effort, run_rows(load_keymap(plan_dir))["nodes"].get(key))
     if not takeover:
         require_page_claim(plan, load_keymap(plan_dir), key)
     taken_over = start_page_claim(plan_dir, plan, key, job, takeover=takeover)
     km, live, nodes, st, deps, rows = snapshot(plan_dir, plan)
-    node = nodes.get(key) or die(f"unknown key {key}")
     entry = km["nodes"].get(key) or die(f"{key}: not loaded")
     ident, issue = entry["identifier"], live.get(entry["id"]) or die(f"{key}: issue not found")
-    if node["kind"] != "task":
-        die(f"{key}: wg claim is for a task")
     row = rows.setdefault(key, {})
     here = shlex.quote(str(Path(plan_dir).resolve()))
-    settings = resolve_agent(plan, "worker", agent, model, effort, row)
     agent = settings["agent"]
     same = send and row.get("job") == job and all(row.get(field) == value for field, value in settings.items())
     if same and row.get("state") == "running" and row.get("step") == "receipt":

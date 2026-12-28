@@ -133,7 +133,7 @@ fn pass(
     args: &Agents,
     machine: &str,
     state: &mut Value,
-    remote: &mut RemoteChecks<Value>,
+    remote: &mut RemoteChecks<Contact>,
 ) -> SenderResult<()> {
     let install = Installation::load()?;
     let settings = install.config.settings();
@@ -279,7 +279,7 @@ fn remote_routes(dir: &Path, km: &Value) -> Vec<(String, Route)> {
     crate::host::rows(km)
         .filter(|(host, _, _)| *host == NAME)
         .filter_map(|(_, _, row)| {
-            let label = remote::label(row)?;
+            let label = remote::placed(NAME, row)?;
             match remote::open(dir, row) {
                 Ok(true) => Some((label.to_owned(), Route::new(dir, row)?)),
                 Ok(false) => None,
@@ -292,38 +292,57 @@ fn remote_routes(dir: &Path, km: &Value) -> Vec<(String, Route)> {
         .collect()
 }
 
+/// What one pass learned from a machine that answered.
+struct Contact {
+    agents: Value,
+    /// The worktrees whose mail is not exchanged. They do not hold the other workers.
+    failures: remote::Failures,
+}
+
 /// All work with one machine in a pass: its mail, its agent list, and the nudges.
 fn visit(
     config: &crate::state::Config,
     label: &str,
     routes: &[Route],
-) -> std::result::Result<Value, Failure> {
+) -> std::result::Result<Contact, Failure> {
     let failed = |stage| move |error: String| Failure::new(stage, error);
     let machine = config
         .herdr_machine(label)
         .map_err(|error| failed("config")(error.to_string()))?;
-    let mail = remote::exchange(&machine, routes);
-    // An error of one worktree does not hide the state of the agents.
+    let mut failures = remote::exchange(&machine, routes)?;
     let agents = Error::outcome(Target::Machine(label.into()).agent_list())
         .into_result()
         .map_err(|error| failed("agent list")(error.to_string()));
-    mail?;
     let agents = agents?;
     for route in routes {
-        remote::nudge(super::ENTRY.host, route, Utc::now().timestamp())
-            .map_err(failed("agent prompt"))?;
+        if failures.contains_key(&route.path) {
+            continue;
+        }
+        if let Err(error) = remote::nudge(super::ENTRY.host, route, Utc::now().timestamp()) {
+            failures.insert(route.path.clone(), Failure::new("agent prompt", error));
+        }
     }
-    Ok(agents
-        .iter()
-        .map(|agent| json!([agent["name"], agent["pane_id"]]))
-        .collect())
+    Ok(Contact {
+        agents: agents
+            .iter()
+            .map(|agent| json!([agent["name"], agent["pane_id"]]))
+            .collect(),
+        failures,
+    })
 }
 
-fn record_contact(state: &mut Value, label: &str, result: std::result::Result<Value, Failure>) {
+fn record_contact(state: &mut Value, label: &str, result: std::result::Result<Contact, Failure>) {
     let entry = &mut state["machines"][label];
     match result {
-        Ok(agents) => {
-            *entry = json!({"contact":Utc::now().to_rfc3339(),"agents":agents});
+        Ok(contact) => {
+            let mut worktrees = json!({});
+            for (path, failure) in contact.failures {
+                eprintln!("warn agents: herdr machine {label}: {failure}");
+                worktrees[path] = json!({"stage":failure.stage,"error":failure.error});
+            }
+            *entry = json!({
+                "contact": Utc::now().to_rfc3339(), "agents": contact.agents, "worktrees": worktrees,
+            });
         }
         Err(failure) => {
             eprintln!("warn agents: herdr machine {label}: {failure}");
@@ -392,10 +411,16 @@ pub(crate) fn remote_worker(row: &Value) -> Option<RemoteWorker> {
             )
         },
     );
-    Some(if let Some(error) = entry["error"].as_str() {
+    // The machine did not answer, or it did not exchange the mail of this worker.
+    let failure = if entry["error"].is_string() {
+        &entry
+    } else {
+        &entry["worktrees"][text(&row["path"])]
+    };
+    Some(if let Some(error) = failure["error"].as_str() {
         RemoteWorker::Unknown(format!(
             "machine {label}: {} failed ({}); {seen}",
-            text(&entry["stage"]),
+            text(&failure["stage"]),
             activity::shortened(error, 200)
         ))
     } else if age.is_none_or(|age| age > 120) || contact < time(&row["started_at"]) {
@@ -512,7 +537,7 @@ impl<T: Send + 'static> RemoteChecks<T> {
 fn watch_local_mail(dir: &Path, km: &Value, now: DateTime<Utc>) -> SenderResult<()> {
     let mut local = km.clone();
     if let Some(nodes) = local["run"]["hosted"][NAME]["nodes"].as_object_mut() {
-        nodes.retain(|_, row| remote::label(row).is_none());
+        nodes.retain(|_, row| remote::placed(NAME, row).is_none());
     }
     crate::host::watch_mail(super::ENTRY.host, dir, &local)?;
     Mailbox::at(dir).prune_page_replies(now)?;

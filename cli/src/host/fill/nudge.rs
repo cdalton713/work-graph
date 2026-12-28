@@ -1,4 +1,4 @@
-use super::mailbox::{Kind, Mailbox};
+use super::mailbox::{Kind, Mailbox, job_state};
 use crate::host::{Host, Outcome};
 use serde_json::Value;
 use std::path::Path;
@@ -8,7 +8,8 @@ pub(super) const WORKER_LINE: &str = "wg: new mail. Run wg mail read.";
 
 pub(in crate::host) enum Target<'a> {
     Coordinator,
-    Worker(&'a Path, &'a str),
+    /// The worktree and the run row of the worker.
+    Worker(&'a Path, &'a Value),
 }
 
 pub(in crate::host) fn nudge(
@@ -39,9 +40,11 @@ pub(in crate::host) fn nudge(
     };
     for message in messages {
         let unread = match target {
-            Target::Worker(_, dispatch) => {
-                message.dispatch == dispatch
+            Target::Worker(_, row) => {
+                row["dispatch"] == message.dispatch
                     && message.kind.gets_read_receipt()
+                    && (!matches!(message.kind, Kind::Job | Kind::FollowUp)
+                        || job_state(row, &message.id).is_open())
                     && !mailbox.was_read(&message)?
             }
             Target::Coordinator => match message.kind {
@@ -212,6 +215,7 @@ mod tests {
         let mailbox = Mailbox::at(&worker);
         let host = ReadyHost::default();
         let dispatch = "wg-0123456789ab";
+        let row = json!({"state":"running","dispatch":dispatch,"mail_job":dispatch});
         let job = Message::new(
             dispatch.into(),
             Kind::Job,
@@ -224,7 +228,7 @@ mod tests {
         nudge(
             &host,
             effort.path(),
-            Target::Worker(&worker, dispatch),
+            Target::Worker(&worker, &row),
             &Value::Null,
             129,
         )
@@ -233,7 +237,7 @@ mod tests {
         nudge(
             &host,
             effort.path(),
-            Target::Worker(&worker, dispatch),
+            Target::Worker(&worker, &row),
             &Value::Null,
             130,
         )
@@ -243,11 +247,33 @@ mod tests {
         nudge(
             &host,
             effort.path(),
-            Target::Worker(&worker, dispatch),
+            Target::Worker(&worker, &row),
             &Value::Null,
             250,
         )
         .unwrap();
         assert_eq!(host.0.borrow().len(), 1);
+
+        // Mail of a job that is settled or replaced never wakes the worker.
+        let follow_up = Message::new(
+            "bbbbbbbbbbbb".into(),
+            Kind::FollowUp,
+            dispatch,
+            true,
+            Value::Null,
+        );
+        mailbox.receive(&follow_up).unwrap();
+        let nudge_at = |row: &Value, now| {
+            let target = Target::Worker(&worker, row);
+            nudge(&host, effort.path(), target, &Value::Null, now).unwrap();
+            host.0.borrow().len()
+        };
+        let mut row = json!({"state":"running","dispatch":dispatch,"mail_job":"cccccccccccc"});
+        assert_eq!(nudge_at(&row, 1000), 1);
+        row["mail_job"] = json!(follow_up.id);
+        row["mail_settled"] = json!(follow_up.id);
+        assert_eq!(nudge_at(&row, 2000), 1);
+        row["mail_settled"] = Value::Null;
+        assert_eq!(nudge_at(&row, 3000), 2);
     }
 }

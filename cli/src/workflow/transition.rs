@@ -881,11 +881,7 @@ pub(super) fn move_with_mail(
     }
     if !notes.is_empty() {
         if let Some(mail) = mail {
-            let jobs = crate::jobs::lifecycle::Context {
-                dir,
-                install: i,
-                plan: p,
-            };
+            let jobs = crate::jobs::lifecycle::Context::new(dir, i, p);
             jobs.mail_comment(id, &notes.join("\n\n"), mail)?;
         } else {
             comment(&mut linear, &entry["id"], &notes.join("\n\n"))?;

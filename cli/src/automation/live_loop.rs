@@ -72,15 +72,13 @@ fn levels(e: &mut Effort, a: &mut Actions, labels: &[Value], record: bool) -> Re
         if old != Some(value) {
             if matches!(level, Level::PlanReview) {
                 if record {
-                    crate::jobs::lifecycle::Context {
-                        dir: e.dir,
-                        install: e.install,
-                        plan: &e.plan,
-                    }
-                    .save("plan-review", |km| {
-                        workflow::plan_review::set_mode(km, value);
-                        Ok(())
-                    })?;
+                    crate::jobs::lifecycle::Context::new(e.dir, e.install, &e.plan).save(
+                        "plan-review",
+                        |km| {
+                            workflow::plan_review::set_mode(km, value);
+                            Ok(())
+                        },
+                    )?;
                 }
             } else {
                 fields.push((field, json!(value)));

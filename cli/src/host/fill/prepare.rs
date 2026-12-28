@@ -13,8 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, Read, Seek, Write},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -23,11 +26,17 @@ type Result<T> = std::result::Result<T, String>;
 #[derive(Deserialize, Serialize)]
 pub(super) struct Envelope {
     pub protocol: u8,
+    /// Ask for the result of the preparation that an earlier call of this command started.
+    pub poll: bool,
+    /// The seconds until this call answers that the preparation still runs.
+    pub wait: u64,
     pub repo: PathBuf,
     pub path: PathBuf,
     pub branch: String,
     /// The commit to start from: `origin/<branch>`.
     pub base: String,
+    /// The worker compares its work with the local branch of the base.
+    pub local_base: bool,
     /// The stax parent. A branch that stax does not track has none.
     pub parent: Option<String>,
     pub agent: String,
@@ -44,6 +53,13 @@ pub(super) struct WorkerJob {
     pub effort: PathBuf,
     pub dispatch: String,
     pub plan: PlanCopy,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Reply {
+    Ready(Receipt),
+    Running,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -82,7 +98,9 @@ fn identity(url: &str) -> Option<String> {
         .then(|| format!("{host}/{path}").to_lowercase())
 }
 
-pub(in crate::host) fn command() -> Result<()> {
+/// Answer within the wait of the envelope. A fetch and a setup can take longer than one SSH call,
+/// so a detached process does the work and saves the result in the record.
+pub(in crate::host) fn command(work: bool) -> Result<()> {
     let mut text = String::new();
     io::stdin()
         .read_to_string(&mut text)
@@ -96,19 +114,142 @@ pub(in crate::host) fn command() -> Result<()> {
         ));
     }
     let envelope: Envelope = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let receipt = run(&envelope)?;
-    println!("{}", json!(receipt));
+    if !envelope.path.is_absolute() || !envelope.job.effort.is_absolute() {
+        return Err("the worktree and effort paths must be absolute".into());
+    }
+    // One path for the lock, the record, and Git: a link in the configured path or a retry with
+    // the path of the receipt must find the same preparation.
+    let path = match envelope.path.canonicalize() {
+        Ok(path) => path,
+        Err(_) => {
+            let (Some(parent), Some(name)) = (envelope.path.parent(), envelope.path.file_name())
+            else {
+                return Err("invalid worktree path".into());
+            };
+            canonical(parent)?.join(name)
+        }
+    };
+    let record = machine::home()
+        .map_err(|e| e.to_string())?
+        .join(".local/state/work-graph/prepare")
+        .join(format!(
+            "{}.json",
+            mailbox::stable_id(&["prepare", &path.to_string_lossy()])
+        ));
+    if work {
+        return prepare(&envelope, &path, &record);
+    }
+    println!("{}", json!(wait(&envelope, &text, &record)?));
     Ok(())
 }
 
-fn run(envelope: &Envelope) -> Result<Receipt> {
+/// The receipt of a complete preparation. A lost reply gets it again with no new effect.
+fn ready(saved: &Value, envelope: &Envelope) -> Option<Receipt> {
+    (saved["dispatch"] == envelope.job.dispatch)
+        .then(|| serde_json::from_value::<Receipt>(saved["receipt"].clone()).ok())
+        .flatten()
+        .filter(|receipt| receipt.path.is_dir())
+}
+
+/// Start the preparation unless it runs or is complete, and wait for its result.
+fn wait(envelope: &Envelope, text: &str, record: &Path) -> Result<Reply> {
+    let end = Instant::now() + Duration::from_secs(envelope.wait);
+    let mut started = envelope.poll;
+    let mut child = None::<std::process::Child>;
+    loop {
+        let stopped = match &mut child {
+            Some(child) => child.try_wait().map_err(|e| e.to_string())?.is_some(),
+            None => true,
+        };
+        let lock = machine::state_lock(record).map_err(|e| e.to_string())?;
+        if stopped && lock.try_lock().is_ok() {
+            let mut saved = machine::read_state(record).map_err(|e| e.to_string())?;
+            if let Some(receipt) = ready(&saved, envelope) {
+                return Ok(Reply::Ready(receipt));
+            }
+            // An error from before this command can be out of date.
+            if saved["dispatch"] == envelope.job.dispatch
+                && let Some(error) = saved["error"].as_str().map(str::to_owned)
+            {
+                saved["error"] = Value::Null;
+                machine::save_state(record, &saved).map_err(|e| e.to_string())?;
+                if started {
+                    return Err(error);
+                }
+            }
+            let log = record.with_extension("log");
+            if child.is_some() {
+                return Err(format!(
+                    "the preparation stopped with no result: log {}",
+                    log.display()
+                ));
+            }
+            drop(lock);
+            child = Some(detach(text, &log).map_err(|e| e.to_string())?);
+            started = true;
+        }
+        if Instant::now() >= end {
+            return Ok(Reply::Running);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The end of the SSH call must not end this process, so it shares no pipe or process group.
+fn detach(text: &str, log: &Path) -> io::Result<std::process::Child> {
+    let mut input = tempfile::tempfile()?;
+    input.write_all(text.as_bytes())?;
+    input.rewind()?;
+    let log = fs::File::create(log)?;
+    Command::new(std::env::current_exe()?)
+        .args(["host", "prepare-worker", "--work"])
+        .process_group(0)
+        .stdin(Stdio::from(input))
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .spawn()
+}
+
+/// The detached process. It holds the lock of the record until its result is saved.
+fn prepare(envelope: &Envelope, path: &Path, record: &Path) -> Result<()> {
+    let lock = machine::state_lock(record).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let mut saved = machine::read_state(record).map_err(|e| e.to_string())?;
+    if ready(&saved, envelope).is_some() {
+        return Ok(());
+    }
+    if saved["dispatch"] != envelope.job.dispatch {
+        // A later job of the node uses the accepted worktree again.
+        let base = if !envelope.setup && saved["branch"] == envelope.branch {
+            saved["base"].take()
+        } else {
+            Value::Null
+        };
+        saved = json!({"path":path,"branch":envelope.branch,"dispatch":envelope.job.dispatch,"base":base});
+    }
+    let mut save = |saved: &Value| machine::save_state(record, saved).map_err(|e| e.to_string());
+    match run(envelope, path, &mut saved, &mut save) {
+        Ok(receipt) => saved["receipt"] = json!(receipt),
+        Err(error) => {
+            eprintln!("{error}");
+            saved["error"] = json!(error);
+        }
+    }
+    save(&saved)
+}
+
+/// Each step reads the state of this machine first. The record keeps what the worktree cannot
+/// show: the accepted base and the result of the setup.
+fn run(
+    envelope: &Envelope,
+    path: &Path,
+    saved: &mut Value,
+    save: &mut impl FnMut(&Value) -> Result<()>,
+) -> Result<Receipt> {
     let job = &envelope.job;
     let host = host::for_row(&json!({"host":job.host}))
         .filter(|host| host.name() != "orca")
         .ok_or_else(|| format!("unknown worker host {}", job.host))?;
-    if !envelope.path.is_absolute() || !job.effort.is_absolute() {
-        return Err("the worktree and effort paths must be absolute".into());
-    }
     let repo = canonical(&envelope.repo)?;
     let identity = origin(&repo)?;
     if identity != envelope.origin {
@@ -118,31 +259,16 @@ fn run(envelope: &Envelope) -> Result<Receipt> {
             envelope.origin
         ));
     }
-    // The setup result is the only step that the worktree itself cannot show.
-    let record = machine::home()
-        .map_err(|e| e.to_string())?
-        .join(".local/state/work-graph/prepare")
-        .join(format!(
-            "{}.json",
-            mailbox::stable_id(&["prepare", &envelope.path.to_string_lossy()])
-        ));
-    let lock = machine::state_lock(&record).map_err(|e| e.to_string())?;
-    lock.try_lock().map_err(|_| {
-        "an earlier preparation of this worktree still runs: run the same command later".to_owned()
-    })?;
-    let path = checkout(&repo, envelope)?;
+    checkout(&repo, envelope, path, saved, save)?;
+    let path = canonical(path)?;
     crate::workflow::settings::safe_target(&path, ".wg/").map_err(|e| e.to_string())?;
     if let Some(parent) = &envelope.parent {
         worktree::track(&path, &envelope.branch, parent)?;
     }
-    let mut saved = machine::read_state(&record).map_err(|e| e.to_string())?;
-    if saved["dispatch"] != job.dispatch || saved["path"] != json!(path) {
-        saved = json!({"path":path,"branch":envelope.branch,"dispatch":job.dispatch});
-    }
     if envelope.setup && !saved["setup"].is_string() {
         let ran = host.setup_worker(&path, &job.dispatch)?;
         saved["setup"] = json!(if ran { "ok" } else { "none" });
-        machine::save_state(&record, &saved).map_err(|e| e.to_string())?;
+        save(saved)?;
     }
     apply_settings(&path, &envelope.agent);
     {
@@ -176,8 +302,15 @@ fn run(envelope: &Envelope) -> Result<Receipt> {
     })
 }
 
-/// Find the worktree of the branch, or create it from the pushed base.
-fn checkout(repo: &Path, envelope: &Envelope) -> Result<PathBuf> {
+/// Find the worktree of the branch, or create it from the pushed base. A worktree counts only
+/// after its branch was compared with the base that origin has now.
+fn checkout(
+    repo: &Path,
+    envelope: &Envelope,
+    path: &Path,
+    saved: &mut Value,
+    save: &mut impl FnMut(&Value) -> Result<()>,
+) -> Result<()> {
     let reference = format!("refs/heads/{}", envelope.branch);
     git(repo, &["check-ref-format", &reference])?;
     let listed = git(repo, &["worktree", "list", "--porcelain", "-z"])?;
@@ -188,21 +321,22 @@ fn checkout(repo: &Path, envelope: &Envelope) -> Result<PathBuf> {
             .any(|field| field.strip_prefix("branch ") == Some(&reference))
             .then(|| PathBuf::from(path))
     });
-    if let Some(existing) = existing {
-        let path = canonical(&existing)?;
-        if envelope.path.canonicalize().ok().as_ref() != Some(&path) {
+    if let Some(existing) = &existing {
+        let existing = canonical(existing)?;
+        if existing != path {
             return Err(format!(
                 "{} is checked out in {}",
                 envelope.branch,
-                path.display()
+                existing.display()
             ));
         }
-        return Ok(path);
-    }
-    if envelope.path.exists() {
+        if saved["base"].is_string() {
+            return Ok(());
+        }
+    } else if path.exists() {
         return Err(format!(
             "{} exists and is not the worktree of {}",
-            envelope.path.display(),
+            path.display(),
             envelope.branch
         ));
     }
@@ -211,34 +345,59 @@ fn checkout(repo: &Path, envelope: &Envelope) -> Result<PathBuf> {
         .strip_prefix("origin/")
         .filter(|base| git(repo, &["check-ref-format", "--branch", base]).is_ok())
         .ok_or_else(|| format!("invalid base {}", envelope.base))?;
-    git(repo, &["fetch", "--no-recurse-submodules", "origin"])?;
+    let pushed = format!("refs/heads/{base}");
     let upstream = format!("refs/remotes/origin/{base}");
-    git(repo, &["show-ref", "--verify", "--quiet", &upstream]).map_err(|_| {
-        format!(
-            "origin/{base} is missing: push {base} before you place a node above it on another machine"
-        )
-    })?;
+    // Only this fetch proves the base: a remote-tracking ref can be old or deleted on origin.
+    let refspec = format!("+{pushed}:{upstream}");
+    if let Err(error) = git(
+        repo,
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "origin",
+            &refspec,
+        ],
+    ) {
+        return Err(
+            if git(repo, &["ls-remote", "origin", &pushed]).is_ok_and(|found| found.is_empty()) {
+                format!(
+                    "origin/{base} is missing: push {base} before you place a node above it on another machine"
+                )
+            } else {
+                error
+            },
+        );
+    }
+    let commit = git(repo, &["rev-parse", "--verify", &upstream])?;
+    let branch_exists = git(repo, &["show-ref", "--verify", "--quiet", &reference]).is_ok();
+    if branch_exists {
+        git(repo, &["merge-base", "--is-ancestor", &commit, &reference])
+            .map_err(|_| format!("{} does not contain origin/{base}", envelope.branch))?;
+    }
     if let Some(parent) = &envelope.parent {
         worktree::fetch_shared_parent(repo, parent)?;
-        if parent == base {
-            follow_parent(repo, parent)?;
+    }
+    if envelope.local_base {
+        worktree::fetch_shared_parent(repo, base)?;
+        follow_parent(repo, base)?;
+    }
+    if existing.is_none() {
+        let path = path.to_str().ok_or("invalid worktree path")?;
+        let mut args = vec!["worktree", "add"];
+        if branch_exists {
+            args.extend(["--", path, &envelope.branch]);
+        } else {
+            args.extend(["--no-track", "-b", &envelope.branch, "--", path, &commit]);
         }
+        git(repo, &args)?;
+        saved["setup"] = Value::Null;
     }
-    let path = envelope.path.to_str().ok_or("invalid worktree path")?;
-    let mut args = vec!["worktree", "add"];
-    if git(repo, &["show-ref", "--verify", "--quiet", &reference]).is_ok() {
-        args.extend(["--", path, &envelope.branch]);
-    } else {
-        args.extend(["--no-track", "-b", &envelope.branch, "--", path, &upstream]);
-    }
-    git(repo, &args)?;
-    let path = canonical(&envelope.path)?;
-    git(&path, &["merge-base", "--is-ancestor", &upstream, "HEAD"])
-        .map_err(|_| format!("{} does not contain origin/{base}", envelope.branch))?;
-    Ok(path)
+    saved["base"] = json!(commit);
+    save(saved)
 }
 
-/// The worker compares its work with the local parent branch, so that branch must be the pushed one.
+/// The worker compares its work with this local branch, so it must be the pushed one.
 fn follow_parent(repo: &Path, parent: &str) -> Result<()> {
     let (local, remote) = (
         format!("refs/heads/{parent}"),
@@ -276,7 +435,8 @@ fn worker(path: &Path) -> Result<Worker> {
 }
 
 /// Print the outbox of each worktree and move nothing. A last row for each worktree has the
-/// count, so that a cut reply cannot look like an empty outbox.
+/// count, so that a cut reply cannot look like an empty outbox. Mail that cannot be read gives
+/// an error in place of the count, because it can be a result.
 pub(crate) fn export(worktrees: &[PathBuf]) -> Result<()> {
     for path in worktrees {
         let messages = worker(path).and_then(|worker| {
@@ -285,11 +445,15 @@ pub(crate) fn export(worktrees: &[PathBuf]) -> Result<()> {
             mailbox.queued(&worker.dispatch, COORDINATOR)
         });
         match messages {
-            Ok(messages) => {
+            Ok((messages, problems)) => {
                 for message in &messages {
                     row(json!({"worktree":path,"message":message}))?;
                 }
-                row(json!({"worktree":path,"count":messages.len()}))?;
+                if problems.is_empty() {
+                    row(json!({"worktree":path,"count":messages.len()}))?;
+                } else {
+                    row(json!({"worktree":path,"error":problems.join("; ")}))?;
+                }
             }
             Err(error) => row(json!({"worktree":path,"error":error}))?,
         }

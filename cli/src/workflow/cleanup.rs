@@ -180,7 +180,8 @@ fn cleanup(
         {
             continue;
         }
-        if let (Some(machine), Some(path)) = (crate::host::remote::label(row), row["path"].as_str())
+        if let (Some(machine), Some(path)) =
+            (crate::host::remote::placed(host, row), row["path"].as_str())
         {
             eprintln!(
                 "warning: {k}: worktree {path} is on {machine}: remove it there, then run wg run set {} {k} worktree_removed=yes",

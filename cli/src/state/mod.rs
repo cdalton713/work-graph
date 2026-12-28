@@ -156,6 +156,19 @@ pub fn files(dir: &Path) -> PathBuf {
     folder
 }
 
+/// Read one effort file and change nothing: no move of older files, and no `.gitignore` line.
+pub(crate) fn peek(dir: &Path, name: &str) -> io::Result<Value> {
+    let bytes = match fs::read(dir.join(FOLDER).join(name)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::read(dir.join(name))?,
+        result => result?,
+    };
+    let value: Value = serde_json::from_slice(&bytes)?;
+    if !value.is_object() {
+        return Err(invalid("expected an object"));
+    }
+    Ok(value)
+}
+
 /// [`files`], created when it is missing.
 pub fn files_for_write(dir: &Path) -> io::Result<PathBuf> {
     worktree_root(dir)?;

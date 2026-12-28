@@ -32,10 +32,11 @@ Prepare the machine once:
 
 Keep the sender running (`wg agents --install` in herdr). Only the sender and the commands below exchange mail with the other machine.
 
-Place a node with `wg dispatch <plan-dir> <key> --machine <label> --run`, with `agents.worker.machine` in the node, or with `effort.agents.worker.machine` in the plan. The flag wins over the node, and the node wins over the plan. The base branch of the node must be on `origin`: push it first.
+Place a node with `wg dispatch <plan-dir> <key> --machine <label> --run`, with `agents.worker.machine` in the node, or with `effort.agents.worker.machine` in the plan. The flag wins over the node, and the node wins over the plan. The base branch of the node must be on `origin`: push it first. `wg` fetches that branch and refuses a worktree that does not contain it.
 
-- `wg next` makes no SSH call. It shows what the sender last saw: the machine, the failed step, and the age of the last contact. Mail on a machine that is down stays there until the next contact.
-- After an interrupted dispatch or a lost connection, run the same `wg dispatch` command again. It finds the worktree that exists and does not repeat a completed setup.
+- `wg next` makes no SSH call. It shows what the sender last saw: the machine, the failed step, and the age of the last contact. An error of one worktree does not hold the other workers of the machine. Mail on a machine that is down stays there until the next contact.
+- After an interrupted dispatch or a lost connection, run the same `wg dispatch` command again. It finds the worktree that exists and does not repeat a completed setup. A slow setup goes on there without the connection: the command asks for its result for 20 minutes, and other `wg` commands of the effort can run in that time. The log is on that machine in `~/.local/state/work-graph/prepare/`.
+- A result that the machine cannot read blocks a new start. Repair the file that `wg next` names. A job that you close before its delivery never reaches the worker.
 - The worker gets a copy of the plan in `<worktree>/.wg/plan/`. It cannot move issues or change run rows, so it sends an escalation.
 - `wg done --mail <id>` saves the receipt of the job: the commit, the state of the tree, and the test record. `wg verify` compares the pushed branch and the PR with that receipt. If the branch moves after the job, send a follow-up job that runs the tests again.
 - The page does not show agents on another machine.

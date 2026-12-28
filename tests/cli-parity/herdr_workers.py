@@ -240,6 +240,10 @@ def check(root, binary, settings, part):
             saved["run"]["hosted"]["herdr"]["nodes"]["a"].update(
                 state="starting", step="claim", mail_pending=pending)
             write(keymap, saved)
+            # wg saves the exact spec before it reserves the ID. It never guesses another one.
+            assert "the saved job spec is missing" in run(*dispatch, code=2)
+            spec = fixture.core / f".wg/mail/specs/{pending}.md"
+            spec.write_text((fixture.core / ".wg/specs/a-review.md").read_text())
             run(*dispatch)
             assert len(calls("tab", "create")) == 2
             assert show_job("Use the live agent.") == pending
@@ -540,6 +544,48 @@ def check(root, binary, settings, part):
                 run(*(dispatch if action == "exited" else claim))
                 adopted(NAME, starts)
 
+        def unreadable_result():
+            """A result in the worker outbox that cannot be read blocks a restart."""
+            run(*claim)
+            run(*next_cmd)
+            show_job("Use the live agent.")
+            run("mail", "done", "Complete.", worker=True)
+            sent = fixture.work / f".wg/mail/sent/{worker_done()}.json"
+            # Put the result back in the outbox, as if its delivery had failed.
+            (fixture.core / ".wg/mail/in" / sent.name).unlink()
+            queued = sent.rename(fixture.work / ".wg/mail/out" / sent.name)
+            exit_agent()
+            before, starts = current(), calls("agent", "start")
+            queued.chmod(0)
+            assert queued.name in run(*dispatch, code=2)
+            assert (current(), calls("agent", "start")) == (before, starts)
+            steps = run(*next_cmd)
+            assert "wait worker a EX-1" in steps and queued.name in steps, steps
+            queued.chmod(0o600)
+            run(*next_cmd)
+            run(*settle, "--mail", worker_done())
+
+        def closed_follow_up():
+            """A follow-up that was closed before its delivery never reaches the worker."""
+            def send(text):
+                body = root / "follow-up"
+                body.write_text(text)
+                run("mail", "send", fixture.core, "a", "--subject", "Follow-up", "--body-file", body)
+                body.unlink()
+                return current()["mail_job"]
+
+            outbox = fixture.work / ".wg/mail/in"
+            old = send("Open the original document.")
+            run(*settle)
+            new = send("Read the new draft.")
+            run(*next_cmd)
+            assert not (outbox / f"{old}.json").exists() and (outbox / f"{new}.json").exists()
+            assert old not in (output := run("mail", "read", worker=True)) and new in output, output
+            # Its replacement gets the text of this follow-up, and the file of the sender is gone.
+            write(state_file, {"tabs": {}})
+            run(*dispatch)
+            assert show_job("Read the new draft.") != new
+
         if part == "session_restart":
             session_restart()
         else:
@@ -548,7 +594,7 @@ def check(root, binary, settings, part):
             {scenario.__name__: scenario for scenario in (
                 adopted_jobs, finish_during_claim, interrupted_restart_lives, finished_restart,
                 replaced_result, prompted_claim, claim_receipt, done_without_mail, result_as_claim,
-                split_tab, repeated_claim, first_start)}[part]()
+                split_tab, repeated_claim, first_start, unreadable_result, closed_follow_up)}[part]()
 
     assert not service.errors, service.errors
 

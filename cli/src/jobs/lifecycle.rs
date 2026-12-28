@@ -16,8 +16,57 @@ pub struct Context<'a> {
     pub dir: &'a Path,
     pub install: &'a Installation,
     pub plan: &'a Value,
+    /// The job lock while this command holds it.
+    pub(crate) job_lock: std::cell::RefCell<std::rc::Weak<std::fs::File>>,
 }
-impl Context<'_> {
+impl<'a> Context<'a> {
+    pub fn new(dir: &'a Path, install: &'a Installation, plan: &'a Value) -> Self {
+        Self {
+            dir,
+            install,
+            plan,
+            job_lock: Default::default(),
+        }
+    }
+
+    /// Make a call to another machine with the job lock released, so that a slow machine holds
+    /// no other command of the effort. The run row reserves the work first. If another command
+    /// changed the reservation during the call, this command must record nothing.
+    pub(crate) fn unlocked<T>(&self, k: &str, call: impl FnOnce() -> T) -> Result<T, String> {
+        let Some(lock) = self.job_lock.borrow().upgrade() else {
+            return Ok(call());
+        };
+        let reservation = || -> Result<_, String> {
+            let km = self.km()?;
+            let row = &km["run"]["nodes"][k];
+            Ok([
+                "host",
+                "machine",
+                "state",
+                "step",
+                "job",
+                "dispatch",
+                "binding",
+                "mail_job",
+                "mail_pending",
+                "mail_settled",
+                "mail_start",
+                "mail_claim",
+            ]
+            .map(|field| row[field].clone()))
+        };
+        let before = reservation()?;
+        lock.unlock().map_err(|e| e.to_string())?;
+        let result = call();
+        lock.lock().map_err(|e| e.to_string())?;
+        if reservation()? != before {
+            return Err(format!(
+                "{k}: another command changed the job during the call to its machine: run wg next"
+            ));
+        }
+        Ok(result)
+    }
+
     pub fn km(&self) -> Result<Value, String> {
         let km = load_keymap(self.dir).map_err(|e| e.to_string())?;
         Ok(match crate::host::view(&km) {

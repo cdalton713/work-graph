@@ -14,7 +14,61 @@ use wg::{
 
 #[test]
 fn herdr_runs_a_worker_on_another_machine() {
-    run_fixture("herdr_remote.py", &[]);
+    herdr_remote("sequence");
+}
+
+#[test]
+fn a_lost_start_reply_starts_no_finished_remote_worker_again() {
+    herdr_remote("lost_start_reply");
+}
+
+#[test]
+fn an_unreadable_remote_outbox_is_an_error_and_not_empty() {
+    herdr_remote("unreadable_outbox");
+}
+
+#[test]
+fn a_closed_job_never_reaches_or_wakes_a_remote_worker() {
+    herdr_remote("cancelled_jobs");
+}
+
+#[test]
+fn a_restarted_remote_worker_gets_the_exact_spec_of_its_job() {
+    herdr_remote("restart_spec");
+}
+
+#[test]
+fn a_remote_worktree_needs_the_base_that_origin_has_now() {
+    herdr_remote("base_checks");
+}
+
+#[test]
+fn a_retry_finds_one_slow_remote_preparation_through_a_link() {
+    herdr_remote("one_preparation");
+}
+
+#[test]
+fn a_command_during_a_remote_call_stops_the_start() {
+    herdr_remote("command_during_call");
+}
+
+#[test]
+fn a_missing_remote_worktree_keeps_no_prompt_from_another_worker() {
+    herdr_remote("missing_worktree");
+}
+
+fn herdr_remote(part: &str) {
+    run_fixture("herdr_remote.py", &[part]);
+}
+
+#[test]
+fn an_unreadable_local_result_blocks_a_herdr_restart() {
+    herdr_workers("unreadable_result");
+}
+
+#[test]
+fn a_closed_herdr_follow_up_never_reaches_the_worker() {
+    herdr_workers("closed_follow_up");
 }
 
 fn herdr_workers(part: &str) {

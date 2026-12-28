@@ -106,8 +106,11 @@ fn claim_label(ctx: &Context, issue: &Value, agent: &str) -> Result<(), String> 
     }
     ctx.labels(field(issue,"id")?,json!({"addedLabelIds":[team_id.ok_or_else(||format!("label {name} not found (wg preflight)"))?]}))
 }
-pub(super) fn job_lock(ctx: &Context) -> Result<fs::File, String> {
-    lock_dir(ctx.dir)
+/// `Context::unlocked` releases this lock during a call to another machine.
+pub(super) fn job_lock(ctx: &Context) -> Result<std::rc::Rc<fs::File>, String> {
+    let lock = std::rc::Rc::new(lock_dir(ctx.dir)?);
+    *ctx.job_lock.borrow_mut() = std::rc::Rc::downgrade(&lock);
+    Ok(lock)
 }
 
 pub(crate) fn lock_dir(dir: &Path) -> Result<fs::File, String> {
@@ -421,11 +424,42 @@ fn with_dispatch_lease(
     result
 }
 
+/// Check the machine of a new herdr placement before the first write of the command, and without
+/// a lock. Even a regular read of the plan can add `.gitignore`, so this only looks at the files.
+/// The row of an earlier start names its machine already.
+pub(super) fn admit_machine(
+    install: &crate::linear::Installation,
+    dir: &Path,
+    k: &str,
+    flag: Option<&str>,
+) -> Result<Option<String>, String> {
+    if for_caller().name() != "herdr" {
+        return Ok(None);
+    }
+    let (Ok(plan), Ok(km)) = (
+        crate::state::peek(dir, "plan.json"),
+        crate::state::peek(dir, "keymap.json"),
+    ) else {
+        return Ok(None);
+    };
+    let ctx = Context::new(dir, install, &plan);
+    let Ok(node) = ctx.node(k) else {
+        return Ok(None);
+    };
+    match placement(&ctx, node, flag) {
+        Some(machine) if crate::host::selected_row(&km, k).1["state"].is_null() => {
+            remote::admit(&ctx, for_caller(), machine)?;
+            Ok(Some(machine.to_owned()))
+        }
+        _ => Ok(None),
+    }
+}
+
 pub(super) fn dispatch(
     ctx: &Context,
     k: &str,
     agent: &Agent,
-    machine: Option<&str>,
+    (machine, admitted): (Option<&str>, Option<&str>),
     path: Option<&Path>,
     run: bool,
 ) -> Result<u8, String> {
@@ -562,8 +596,14 @@ pub(super) fn dispatch(
     if path.is_some() {
         ctx.lease(&km, k)?;
     }
-    if !mine && let Some(machine) = machine {
-        remote::admit(ctx, for_caller(), machine)?;
+    if !mine && machine != admitted {
+        // Another host refuses each machine.
+        if for_caller().name() != "herdr"
+            && let Some(machine) = machine
+        {
+            remote::admit(ctx, for_caller(), machine)?;
+        }
+        return Err(format!("{k}: the plan changed: run wg dispatch again"));
     }
     // Before the claim: a refused worker setting must not change who holds the node.
     let settings = if mine {
@@ -1065,6 +1105,7 @@ pub(super) fn claim(
         key: k,
     };
     let km = crate::host::view(&stored);
+    let row = &km["run"]["nodes"][k];
     // Before the claim call: a refusal here must not change who holds the node.
     let node = ctx.node(k)?;
     if node["kind"] != "task" {

@@ -98,6 +98,13 @@ impl Message {
             .map(|(_, key, row)| (key, row))
     }
 
+    /// Whether the worker still needs this message. A job that is settled, replaced or already
+    /// answered starts no work. Other mail always goes to the worker.
+    fn wanted(&self, row: &Value, answered: Option<&str>) -> bool {
+        !matches!(self.kind, Kind::Job | Kind::FollowUp)
+            || job_state(row, &self.id).is_open() && answered != Some(&self.id)
+    }
+
     /// The state of the job that this result is from.
     pub(crate) fn completion(&self, row: &Value) -> JobState {
         self.body["job"]
@@ -120,6 +127,11 @@ pub(crate) enum JobState {
 }
 
 impl JobState {
+    /// Only an open job can start, go to a worker, or wake it.
+    pub(crate) fn is_open(self) -> bool {
+        matches!(self, Self::Pending | Self::Adopted)
+    }
+
     /// Why `wg done` cannot settle a job in this state.
     pub(crate) fn refusal(self) -> &'static str {
         match self {
@@ -353,11 +365,46 @@ impl Mailbox {
         self.has("in", id)
     }
 
-    /// The outgoing messages from one sender to one recipient, oldest first.
-    pub(super) fn queued(&self, from: &str, to: &str) -> Result<Vec<Message>> {
-        let mut messages = self.messages("out")?;
+    /// The outgoing messages from one sender to one recipient, oldest first, and what this
+    /// outbox could not read. With a problem, the list is not complete.
+    pub(super) fn queued(&self, from: &str, to: &str) -> Result<(Vec<Message>, Vec<String>)> {
+        let (mut messages, problems) = self.scan("out")?;
         messages.retain(|message| message.from == from && message.to == to);
-        Ok(messages)
+        Ok((messages, problems))
+    }
+
+    /// Split the queued mail for one worker: what it needs, and jobs that it must not get.
+    pub(super) fn for_worker(
+        &self,
+        row: &Value,
+        messages: Vec<Message>,
+    ) -> Result<(Vec<Message>, Vec<Message>)> {
+        let answered = self.unsettled_done(row)?.map(|done| done.job);
+        Ok(messages
+            .into_iter()
+            .partition(|message| message.wanted(row, answered.as_deref())))
+    }
+
+    /// The exact spec of one job, saved before its ID is reserved in the run row.
+    fn spec_file(&self, job: &str) -> Result<PathBuf> {
+        if !valid_id(job) {
+            return Err(format!("invalid job id {job}"));
+        }
+        Ok(self.0.join("specs").join(format!("{job}.md")))
+    }
+
+    pub(super) fn save_spec(&self, job: &str, source: &Path) -> Result<PathBuf> {
+        let path = self.spec_file(job)?;
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            let body = fs::read_to_string(source)
+                .map_err(|e| format!("the saved job spec is missing: {}: {e}", source.display()))?;
+            crate::jobs::launch::write_spec(&path, body.strip_suffix('\n').unwrap_or(&body))?;
+        }
+        Ok(path)
+    }
+
+    pub(super) fn spec(&self, job: &str) -> Result<Option<PathBuf>> {
+        Ok(Some(self.spec_file(job)?).filter(|path| path.is_file()))
     }
 
     /// Move a delivered message out of the outbox. A repeated call has no effect.
@@ -373,18 +420,21 @@ impl Mailbox {
         fs::rename(self.file("out", id)?, self.file("sent", id)?).map_err(|e| e.to_string())
     }
 
-    /// Whether a worker on another machine has delivered mail with no read receipt.
-    /// The start saves the first job on that machine directly, so `job` names it.
-    pub(super) fn unread_by(&self, dispatch: &str, job: Option<&str>) -> Result<bool> {
-        if let Some(job) = job
-            && !self.has("out", job)?
-            && !self.has_received(&format!("r-{job}"))?
+    /// Whether the worker of a row on another machine has delivered mail with no read receipt.
+    /// A start saves its job on that machine directly, so only the row names every job.
+    pub(super) fn unread_by(&self, row: &Value) -> Result<bool> {
+        if let Some(job) = current_job(row).filter(|job| job.state == JobState::Adopted)
+            && row["state"] == "running"
+            && !self.has("out", job.id)?
+            && !self.has_received(&format!("r-{}", job.id))?
+            && self.unsettled_done(row)?.is_none()
         {
             return Ok(true);
         }
         for message in self.messages("sent")? {
-            if message.to == dispatch
+            if message.to == row["dispatch"]
                 && message.kind.gets_read_receipt()
+                && !matches!(message.kind, Kind::Job | Kind::FollowUp)
                 && !self.has_received(&format!("r-{}", message.id))?
             {
                 return Ok(true);
@@ -402,19 +452,40 @@ impl Mailbox {
         save(&self.0.join(format!("nudged_at-{dispatch}.json")), &at)
     }
 
+    /// The readable messages of a folder. A bad file does not hold the others.
     fn messages(&self, folder: &str) -> Result<Vec<Message>> {
+        let (messages, problems) = self.scan(folder)?;
+        for problem in problems {
+            eprintln!("warn mail: {problem}");
+        }
+        Ok(messages)
+    }
+
+    /// Every message of a folder. A file that cannot be read can hold a result, so it is an
+    /// error here and never looks like an empty folder.
+    fn complete(&self, folder: &str) -> Result<Vec<Message>> {
+        let (messages, problems) = self.scan(folder)?;
+        if problems.is_empty() {
+            Ok(messages)
+        } else {
+            Err(problems.join("; "))
+        }
+    }
+
+    fn scan(&self, folder: &str) -> Result<(Vec<Message>, Vec<String>)> {
         let dir = self.0.join(folder);
         let files = match fs::read_dir(&dir) {
             Ok(files) => files,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
             Err(e) => return Err(format!("{}: {e}", dir.display())),
         };
         let mut messages = Vec::new();
+        let mut problems = Vec::new();
         for file in files {
             let path = match file {
                 Ok(entry) => entry.path(),
                 Err(error) => {
-                    eprintln!("warn mail: {}: {error}", dir.display());
+                    problems.push(format!("{}: {error}", dir.display()));
                     continue;
                 }
             };
@@ -429,16 +500,16 @@ impl Mailbox {
                 {
                     messages.push(message)
                 }
-                Ok(Some(_)) => eprintln!(
-                    "warn mail: {}: mail id does not match the file name",
+                Ok(Some(_)) => problems.push(format!(
+                    "{}: mail id does not match the file name",
                     path.display()
-                ),
+                )),
                 Ok(None) => (),
-                Err(error) => eprintln!("warn mail: {error}"),
+                Err(error) => problems.push(error),
             }
         }
         messages.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
-        Ok(messages)
+        Ok((messages, problems))
     }
 
     pub(crate) fn inbox(&self) -> Result<Vec<Message>> {
@@ -538,7 +609,7 @@ impl Mailbox {
     /// `wg done` has not settled yet. A restart first would make it stale.
     fn unsettled_done(&self, row: &Value) -> Result<Option<Unsettled>> {
         let handled = self.handled()?;
-        Ok(current_done(self.inbox()?, row, |id| {
+        Ok(current_done(self.complete("in")?, row, |id| {
             handled.get(id).is_none_or(|entry| {
                 entry.effect == Effect::Done && entry.state == EffectState::Acting
             })
@@ -626,13 +697,20 @@ impl Mailbox {
     }
 }
 
+/// The run row of one worker, or null.
+pub(super) fn worker_row<'a>(km: &'a Value, host: &str, dispatch: &str) -> &'a Value {
+    super::super::rows(km)
+        .find(|(store, _, row)| *store == host && row["dispatch"] == dispatch)
+        .map_or(&Value::Null, |(_, _, row)| row)
+}
+
 pub(crate) fn deliver_pending(effort: &Path, km: &Value, host: &str) -> Result<()> {
     let coordinator = Mailbox::at(effort);
     let _lock = coordinator.lock()?;
     let mut workers = BTreeMap::new();
     for (store, node, row) in super::super::rows(km) {
         if store == host
-            && row["machine"].is_null()
+            && super::remote::placed(store, row).is_none()
             && let (Some(dispatch), Some(path)) = (row["dispatch"].as_str(), row["path"].as_str())
             && Path::new(path).is_dir()
             && let Some(worker) = Worker::at(Path::new(path))?
@@ -651,6 +729,16 @@ pub(crate) fn deliver_pending(effort: &Path, km: &Value, host: &str) -> Result<(
         else {
             return Ok(false);
         };
+        // The row reserves a job before its message is queued, so a row that is read now
+        // names every job of the outbox.
+        if matches!(message.kind, Kind::Job | Kind::FollowUp) {
+            let km = crate::state::load_keymap(effort).map_err(|e| e.to_string())?;
+            let row = worker_row(&km, host, &message.dispatch);
+            let answered = coordinator.unsettled_done(row)?.map(|done| done.job);
+            if !message.wanted(row, answered.as_deref()) {
+                return Ok(true);
+            }
+        }
         let worker = Mailbox::at(path);
         let _worker_lock = worker.lock()?;
         worker.receive(message)?;
@@ -728,8 +816,8 @@ pub(crate) fn unsettled_completion(effort: &Path, row: &Value) -> Result<Option<
     // out of the worker outbox, so this order cannot miss a moving message.
     // The outbox on another machine reaches the coordinator inbox by the mail exchange only.
     let queued = match row["path"].as_str() {
-        Some(path) if row["machine"].is_null() => {
-            current_done(Mailbox::at(Path::new(path)).messages("out")?, row, |_| true)
+        Some(path) if super::remote::label(row).is_none() => {
+            current_done(Mailbox::at(Path::new(path)).complete("out")?, row, |_| true)
         }
         _ => None,
     };

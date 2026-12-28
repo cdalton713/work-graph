@@ -592,11 +592,14 @@ class Fixture:
             self.keymap["run"]["effort"]["wave"] = "a"
         if self.name == "claim-send":
             (root / "work-file").write_text("Review the changes.\n")
-        if self.name in {"cleanup", "move-merged", "doctor", "next", "claim-send"}:
+        if self.name in WORKER_ROW_CASES:
             self.keymap["run"]["nodes"].setdefault("a", {}).update(
                 branch="wg/sample-child", parent="main", lower="main", pr="1",
                 dispatch="fixture-id-dispatch", agent="codex", path=str(self.work),
                 worktree="fixture-id-child")
+            if case.get("legacy_machine"):
+                rows = self.keymap["run"]["nodes"]
+                rows["a"] = LEGACY_MACHINE | rows["a"]
         if self.name == "next":
             self.env["WG_LINK"] = "on"
             self.keymap["run"]["nodes"]["a"].update(state="running", job="work", run_id="fixture-id-run")
@@ -851,6 +854,29 @@ def run_case(case, binary, tracer, probe=None, *, contract):
             assert len(service.messages) == 4 and any(row.get("status") == "delivered"
                    for row in service.messages if isinstance(row, dict)), service.messages
         return traces
+
+
+# `wg run set` keeps unknown fields, so an Orca row can have a `machine` of its own meaning.
+# Only a herdr row places a worker with it. Each case with a worker row must not change.
+LEGACY_MACHINE = {"machine": "previous-office"}
+WORKER_ROW_CASES = {"cleanup", "move-merged", "doctor", "next", "claim-send"}
+
+
+def check_legacy_machine(runs, cases, contract):
+    changed = []
+    for name, binary, traces in runs:
+        if name not in WORKER_ROW_CASES:
+            continue
+        legacy = run_case(dict(cases[name], legacy_machine=True), binary, None, contract=contract)
+        text = json.dumps(legacy, ensure_ascii=False)
+        assert "previous-office" in text, f"{name}: the fixture has no machine field"
+        # The field stays in the saved rows, and nowhere else.
+        text = re.sub(r' *\\"machine\\": \\"previous-office\\",\\n', "", text)
+        text = re.sub(r'\\?"machine\\?": \\?"previous-office\\?", ', "", text)
+        expected = [{key: value for key, value in trace.items() if key != "strace"} for trace in traces]
+        changed.extend(difference(expected, json.loads(text), f"{name} with a machine field"))
+    if changed:
+        raise SystemExit("".join(changed))
 
 
 def probe_timeouts(runs, expected):
@@ -1162,6 +1188,7 @@ def main():
             continue
         binary = Path(binary).resolve(strict=True)
         runs.append((name, binary, run_case(cases[name], binary, tracer, contract=contract)))
+    check_legacy_machine(runs, cases, contract)
     expected_by_case = {}
     for name, _, _ in runs:
         target = GOLDEN / f"{name}.json"

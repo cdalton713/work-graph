@@ -127,17 +127,19 @@ fn execute(job: Job) -> Result<u8, String> {
         | Job::Cleanup { dir, .. }
         | Job::Evidence { dir, .. } => dir,
     };
+    let admitted = match &job {
+        Job::Dispatch { key, machine, .. } => {
+            launch::admit_machine(&install, dir, key, machine.as_deref())?
+        }
+        _ => None,
+    };
     if admit {
         crate::page::refresh_admitted(&install, dir)?;
     } else {
         crate::page::refresh_workflow(&install, dir, false)?;
     }
     let plan = install.config.load_plan(dir).map_err(|e| e.to_string())?;
-    let ctx = lifecycle::Context {
-        dir,
-        install: &install,
-        plan: &plan,
-    };
+    let ctx = lifecycle::Context::new(dir, &install, &plan);
     match &job {
         Job::Dispatch {
             key,
@@ -150,7 +152,7 @@ fn execute(job: Job) -> Result<u8, String> {
             &ctx,
             key,
             agent,
-            machine.as_deref(),
+            (machine.as_deref(), admitted.as_deref()),
             worktree.as_deref(),
             *run,
         ),

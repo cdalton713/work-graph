@@ -41,10 +41,7 @@ fn worktrees(km: &Value, statuses: &BTreeMap<String, String>) -> Lines {
             let Some(path) = row["path"].as_str().filter(|p| !p.is_empty()) else {
                 continue;
             };
-            if crate::host::remote::label(row).is_none()
-                && !statuses.get(key).is_some_and(|s| settled(s))
-                && !Path::new(path).exists()
-            {
+            if !statuses.get(key).is_some_and(|s| settled(s)) && !Path::new(path).exists() {
                 lines.push(line(
                     "FAIL",
                     format!("worktree {key}: {path} does not exist"),

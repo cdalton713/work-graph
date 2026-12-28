@@ -234,23 +234,11 @@ fn rollback_marker(marker: Marker) -> Result<(), String> {
 }
 
 fn rollback_keymap(dir: &Path) -> io::Result<Value> {
-    let read = |name| {
-        let path = dir.join(crate::state::FOLDER).join(name);
-        let bytes = match fs::read(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::read(dir.join(name))?,
-            result => result?,
-        };
-        let value: Value = serde_json::from_slice(&bytes)?;
-        if !value.is_object() {
-            return Err(crate::state::invalid("expected an object"));
-        }
-        Ok(value)
-    };
-    let plan = read("plan.json")?;
+    let plan = crate::state::peek(dir, "plan.json")?;
     if !plan["effort"].is_object() || !plan["nodes"].is_array() {
         return Err(crate::state::invalid("invalid plan"));
     }
-    let km = read("keymap.json")?;
+    let km = crate::state::peek(dir, "keymap.json")?;
     validate_hosted(&km)?;
     Ok(km)
 }

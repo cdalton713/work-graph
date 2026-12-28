@@ -31,7 +31,8 @@ export async function startLocalRedis() {
   const start = async () => {
     const child = spawn("redis-server", [
       "--bind", "127.0.0.1", "--port", String(address.port), "--dir", dir,
-      "--appendonly", "yes", "--appendfsync", "always",
+      // SIGTERM saves the file. A sync after each write makes the tests depend on the speed of the disk.
+      "--appendonly", "yes", "--appendfsync", "no",
     ], { stdio: ["ignore", "pipe", "ignore"] });
     running = child;
     // Redis says when it is ready. The time to start depends on the load of the computer, so only the test limits it.

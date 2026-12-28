@@ -4,7 +4,6 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { vi } from "vitest";
 
 export const localRedis = spawnSync("redis-server", ["--version"]).status === 0;
 export const testRedis = localRedis || !!process.env.WG_TEST_REDIS_URL;
@@ -35,12 +34,15 @@ export async function startLocalRedis() {
       "--appendonly", "yes", "--appendfsync", "always",
     ], { stdio: ["ignore", "pipe", "ignore"] });
     running = child;
-    let output = "";
-    child.stdout.on("data", (data) => { output += data.toString(); });
-    await once(child, "spawn");
-    await vi.waitFor(() => {
-      if (child.exitCode !== null) throw new Error("test Redis exited");
-      if (!/ready to accept connections/i.test(output)) throw new Error("test Redis is starting");
+    // Redis says when it is ready. The time to start depends on the load of the computer, so only the test limits it.
+    await new Promise<void>((resolve, reject) => {
+      let output = "";
+      child.once("error", reject);
+      child.once("exit", () => reject(new Error("test Redis exited")));
+      child.stdout.on("data", (data) => {
+        output += data.toString();
+        if (/ready to accept connections/i.test(output)) resolve();
+      });
     });
   };
   const close = async () => { await stop(); await rm(dir, { recursive: true, force: true }); };

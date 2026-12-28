@@ -76,6 +76,7 @@ Each `wg` command that changes a status, a claim, or a run row also appends one 
 | Field | Written by |
 |---|---|
 | `branch`, `parent`, `lower`, `agent`, `job`, `state` (`creating`, `starting`, `running`, `failed`) | `wg dispatch`, `wg claim`, `wg started`, `wg done` |
+| `place` | `wg dispatch`: the number of the lane or the spike under the coordinator in Orca (ordering.md "Branches and worktrees") |
 | `path`, `worktree`, `task`, `dispatch`; `@effort` `run_id` | `wg dispatch --worktree` (`path`), `wg dispatch --run`, `wg claim --send`, `wg started` |
 | `model` | `wg dispatch --model`: the model that `worker-start` passes to the agent |
 | `step` (`claim`, `status`, `parent`, `child`, `track`, `spec`, `start`, `send`, `receipt`), `retry_request` | `wg dispatch` and `wg claim --send`: the step that runs or failed, and the request id of a lost Orca reply. `wg started` removes `retry_request`, and `step` after the claim comment. `step=receipt` with `state=running`: the claim comment is missing (`wg next` prints `reconcile`). |

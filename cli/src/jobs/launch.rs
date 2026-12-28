@@ -548,7 +548,7 @@ pub(super) fn dispatch(
             let settings = agent.settings(ctx, &Value::Null)?;
             ctx.change_on(k, "dispatch", Some(for_caller().name()), |r| {
                 let fields = json!({"state":"creating","job":"dispatch","step":"claim",
-                                "branch":n.branch,"parent":n.parent,"lower":n.lower});
+                                "branch":n.branch,"parent":n.parent,"lower":n.lower,"place":n.place});
                 let map = r.as_object_mut().ok_or("invalid run row")?;
                 map.extend(fields.as_object().unwrap().clone());
                 map.extend(settings.as_object().unwrap().clone());
@@ -585,7 +585,9 @@ pub(super) fn dispatch(
             let prefix = (node["kind"] != "spike")
                 .then(|| field(ctx.install.config.settings(), "branch_prefix"))
                 .transpose();
-            let lane = if let Ok(Some(prefix)) = prefix {
+            let lane = if let Ok(Some(prefix)) = prefix
+                && !n.in_core
+            {
                 lane_branch = format!("{}{}", prefix, n.stack);
                 lane_base = if n.lower.starts_with("origin/") {
                     n.lower.clone()
@@ -594,6 +596,7 @@ pub(super) fn dispatch(
                 };
                 Some(LaneCommands {
                     name: &n.stack,
+                    display: &n.stack_display,
                     branch: &lane_branch,
                     base: &lane_base,
                 })

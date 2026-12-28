@@ -931,23 +931,83 @@ Generated from plan.json by `wg load`. Change plan.json, not this comment."""
             self.assertIn("CD-50: issue is not in team CD", err)
             request.assert_not_called()
 
+    def test_a_worktree_title_is_shorter_than_40_characters_and_keeps_one_effort_name(self):
+        for effort, part, title in (
+                ("Share links", "core", "Share links: core"),
+                ("Exactly twenty chars", "core", "Exactly twenty chars: core"),
+                ("Share links: move each team to it", "00 a", "Share links: move: 00 a"),
+                ("A word ends right at the limit", "00 a", "A word ends right at: 00 a"),
+                ("Oneverylongwordwithoutspaces", "00 a", "Oneverylongwordwitho: 00 a"),
+                ("Share links", "01 " + "k" * 40, "Share links: 01 " + "k" * 23)):
+            with self.subTest(effort=effort, part=part):
+                self.assertEqual(wg.worktree_title(effort, part), title)
+
+    def test_a_lane_and_a_spike_show_their_place_under_the_coordinator(self):
+        p = {"effort": {"name": "Example", "slug": "ex"},
+             "phases": [{"key": "1", "target": "main"}, {"key": "2", "target": "main"}],
+             "nodes": [{"key": "a", "kind": "task", "phase": "1", "lane": "one"},
+                       {"key": "b", "kind": "task", "phase": "1", "lane": "one"},
+                       {"key": "mp", "kind": "merge-point", "phase": "1"},
+                       {"key": "look", "kind": "spike", "phase": "1"},
+                       {"key": "c", "kind": "task", "phase": "2", "lane": "one"},
+                       {"key": "s", "kind": "task", "phase": "2", "role": "sync"}],
+             "edges": [{"from": "b", "to": "a"}]}
+        nodes, deps = {n["key"]: n for n in p["nodes"]}, {"a": [], "b": ["a"], "c": []}
+        names = {k: wg.branch_plan(p, k, nodes, deps, {"a": "Merged"}, {}) for k in ("a", "b", "look", "c", "s")}
+        self.assertEqual({k: (n.get("stack_display"), n["display"]) for k, n in names.items()}, {
+            "a": ("Example: 00 one", "Example: 00 a"), "b": ("Example: 00 one", "Example: 01 b"),
+            "look": (None, "Example: 01 spike look"), "c": ("Example: 02 p2-one", "Example: 00 c"),
+            "s": ("Example: 03 p2-sync", "Example: 00 sync")})
+
+    # The same cases as `places_under_the_coordinator` in cli/src/jobs/worktree.rs.
+    def test_a_number_under_the_coordinator_counts_its_children_and_never_changes(self):
+        for name, plan_nodes, saved, places in (
+                ("plan order", "one:a one:b spike:x two:c", {}, "00 00 01 02"),
+                ("each node of a lane core is a child of the coordinator", "core:a core:b two:c", {}, "00 01 02"),
+                ("a spike key can look like a lane name", "local:a spike:ex-local", {}, "00 01"),
+                ("a lane before a numbered lane", "one:a mid:m two:c three:d", {"a": "00", "c": "01"}, "00 00.1 01 02"),
+                ("a second lane at the same place", "one:a mid:m new:n two:c", {"m": "00.1", "c": "01"}, "00 00.1 00.2 01"),
+                ("a lane before the first lane", "new:n one:a two:c", {"a": "00", "c": "01"}, "02 00 01"),
+                ("a lane that left the plan", "one:a three:d four:e", {"a": "00", "d": "02"}, "00 02 03"),
+                ("one saved number holds for the lane", "one:a one:b two:c", {"b": "04"}, "04 04 05")):
+            with self.subTest(name):
+                pairs = [n.split(":") for n in plan_nodes.split()]
+                nodes = {key: {"key": key, "phase": "1"} | ({"kind": "spike"} if lane == "spike" else
+                                                           {"kind": "task", "lane": lane}) for lane, key in pairs}
+                deps = {key: [b for b in nodes if b < key and nodes[b].get("lane") == nodes[key].get("lane") is not None]
+                        for key in nodes}
+                plan = {"effort": {"name": "Example", "slug": "ex"}, "nodes": list(nodes.values()),
+                        "phases": [{"key": "1", "target": "main"}]}
+                rows = {k: {"place": v} for k, v in saved.items()}
+                self.assertEqual([wg.core_place(plan, n, nodes, deps, rows) for n in plan["nodes"]], places.split())
+
+    def test_a_node_of_a_lane_core_shows_its_place_under_the_coordinator(self):
+        plan = {"effort": {"name": "Example", "slug": "ex"}, "phases": [{"key": "1", "target": "main"}],
+                "nodes": [{"key": "x", "kind": "spike", "phase": "1"},
+                          {"key": "a", "kind": "task", "phase": "1", "lane": "core"}], "edges": []}
+        names = wg.branch_plan(plan, "a", {n["key"]: n for n in plan["nodes"]}, {"a": []}, {}, {})
+        self.assertEqual((names["stack"], names["child"], names["display"], names["place"]),
+                         ("ex-core", "ex-core-00-a", "Example: 01 a", "01"))
+
     def test_load_names_the_coordinators_orca_worktree_after_the_project(self):
         tree = {"id": "r::core", "path": str(self.d), "displayName": "ex-core"}
         with patch.object(wg, "orca_worktrees", return_value={"r::core": tree}), patch.object(wg, "orca_result") as orca:
             changes = []
             wg.name_coordinator(self.d, "Example effort", False, changes)
-            self.assertEqual(changes, ["name the Orca worktree 'ex-core' as 'Example effort'"])
+            self.assertEqual(changes, ["name the Orca worktree 'ex-core' as 'Example effort: core'"])
             orca.assert_not_called()
             wg.name_coordinator(self.d, "Example effort", True, changes)
-            orca.assert_called_once_with("worktree", "set", "--worktree", "id:r::core", "--display-name", "Example effort")
+            orca.assert_called_once_with("worktree", "set", "--worktree", "id:r::core", "--display-name", "Example effort: core")
             # The name is already right, or the plan folder is not an Orca worktree: no change and no call.
             orca.reset_mock()
             changes = []
-            wg.name_coordinator(self.d, "ex-core", True, changes)
+            tree["displayName"] = "Example effort: core"
+            wg.name_coordinator(self.d, "Example effort", True, changes)
             wg.name_coordinator(self.d / "other", "Example effort", True, changes)
             self.assertEqual(changes, [])
             orca.assert_not_called()
             # A failure of Orca is a warning: the load continues.
+            tree["displayName"] = "ex-core"
             orca.side_effect = wg.ReadError("no Orca")
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
@@ -3052,7 +3112,8 @@ class JobTests(LaneTests):
         out, _ = self.job(wg.dispatch, "a", "codex", None, live={"s": "Done"},
                           rows={"a": {"approved": "x"}}, effort={"wave": "a"})
         self.assertEqual(self.updates, [("a", {"addedLabelIds": ["L-codex"]}), ("a", {"stateId": "In Progress"})])
-        self.assertEqual(self.row("a"), {"approved": "x", "state": "creating", "job": "dispatch", "agent": "codex"} | BRANCH)
+        self.assertEqual(self.row("a"), {"approved": "x", "state": "creating", "job": "dispatch", "agent": "codex",
+                                         "place": "00"} | BRANCH)
         here = wg.shlex.quote(str(self.d.resolve()))
         for text in ("claimed CD-1 agent:codex\n", "branch wg/ex-one-00-a on origin/main, stax parent main\n",
                      "  orca worktree list --json    # find the parent worktree ex-one and the coordinator (path " + here + ")\n",
@@ -3060,7 +3121,8 @@ class JobTests(LaneTests):
                      "--base-branch origin/main --setup skip --json    # only when ex-one is missing\n",
                      "  orca worktree create --name ex-one-00-a --branch wg/ex-one-00-a --base-branch origin/main "
                      "--parent-worktree id:<parent-id> --setup run --json\n",
-                     "  orca worktree set --worktree id:<child-id> --display-name '00 a' --json\n",
+                     "  orca worktree set --worktree id:<child-id> --display-name 'Example: 00 a' --json\n",
+                     "  orca worktree set --worktree id:<parent-id> --display-name 'Example: 00 one' --json    # only after that create\n",
                      '  (cd "<child-path>" && st branch track --parent main)\n',
                      f' dispatch {here} a --worktree "<child-path>"\n'):
             self.assertIn(text, out)
@@ -3709,7 +3771,7 @@ state["calls"].append(["orca"] + args)
 def value(flag):
     return args[args.index(flag) + 1] if flag in args else None
 verb = " ".join(args[:2])
-name = value("--name") or ""
+name = value("--name") or Path((value("--worktree") or "")[3:]).name
 fail = state["fail"].pop(f"{verb}:{name}", None) or state["fail"].pop(verb, None)
 def out(code, answer, err=""):
     state_path.write_text(json.dumps(state))
@@ -3746,12 +3808,13 @@ if verb == "worktree list":
 if verb == "worktree create":
     path = str(Path(state["root"]) / name)
     Path(path).mkdir(parents=True, exist_ok=True)
-    tree = {"id": f"repo::{path}", "path": path, "branch": "refs/heads/" + value("--branch") + ("-2" if fail == "suffix" else ""),
+    tree = {"id": f"repo::{path}", "path": path, "displayName": name, "branch": "refs/heads/" + value("--branch") + ("-2" if fail == "suffix" else ""),
             "parentWorktreeId": value("--parent-worktree")[3:]}
     state["trees"].append(tree)
     out(0, {"ok": True, "result": {"worktree": tree}})
 if verb == "worktree set":
     state["names"][value("--worktree")[3:]] = value("--display-name")
+    next(t for t in state["trees"] if t["id"] == value("--worktree")[3:])["displayName"] = value("--display-name")
     out(0, {"ok": True, "result": {"worktree": {"id": value("--worktree")[3:]}}})
 if verb in ("orchestration worker-start", "orchestration send"):
     state["jobs"] += 1
@@ -3859,7 +3922,8 @@ class OneCommandTests(LaneTests):
         self.assertEqual(sorted(t["branch"] for t in state["trees"]),
                          ["refs/heads/wg/ex-core", "refs/heads/wg/ex-one", "refs/heads/wg/ex-one-00-a"])
         self.assertEqual(state["jobs"], 1)  # one worker
-        self.assertEqual(state["names"], {f"repo::{self.d / 'trees' / 'ex-one-00-a'}": "00 a"})
+        self.assertEqual(state["names"], {f"repo::{self.d / 'trees' / 'ex-one'}": "Example: 00 one",
+                                          f"repo::{self.d / 'trees' / 'ex-one-00-a'}": "Example: 00 a"})
 
     def test_dispatch_run_resolves_each_worker_setting(self):
         self.fake()
@@ -3879,17 +3943,18 @@ class OneCommandTests(LaneTests):
         self.assertEqual(self.updates, [("a", {"addedLabelIds": ["L-claude"]}), ("a", {"stateId": "In Progress"})])
         calls = self.calls()
         self.assertEqual([c.split(" --")[0] for c in calls], [
-            "orca worktree list", "orca worktree create", "orca worktree create", "orca worktree set",
+            "orca worktree list", "orca worktree create", "orca worktree set", "orca worktree create", "orca worktree set",
             "st branch track", "orca orchestration worker-start"])
         self.assertIn(f"--name ex-one --branch wg/ex-one --parent-worktree id:{self.core['id']} "
                       "--base-branch origin/main --setup skip --json", calls[1])
         self.assertIn(f"--name ex-one-00-a --branch wg/ex-one-00-a --base-branch origin/main "
-                      f"--parent-worktree id:{self.lane_id} --setup run --json", calls[2])
-        self.assertIn("--display-name 00 a --json", calls[3])
-        self.assertEqual(calls[4], f"st branch track --parent main @{self.child}")
+                      f"--parent-worktree id:{self.lane_id} --setup run --json", calls[3])
+        self.assertEqual(calls[2], f"orca worktree set --worktree id:{self.lane_id} --display-name Example: 00 one --json")
+        self.assertIn("--display-name Example: 00 a --json", calls[4])
+        self.assertEqual(calls[5], f"st branch track --parent main @{self.child}")
         spec = wgd(self.d.resolve()) / "specs" / "a.md"
         self.assertIn(f"--spec-file {spec} --task-title CD-1: a --worktree id:repo::{self.d / 'trees' / 'ex-one-00-a'} "
-                      "--agent claude --environment local --model opus-x --json", calls[5])
+                      "--agent claude --environment local --model opus-x --json", calls[6])
         row = self.row("a")
         self.assertEqual((row["state"], row["dispatch"], row["task"], row["path"], row["model"]),
                          ("running", "ctx_1", "task_1", self.child, "opus-x"))
@@ -3909,7 +3974,8 @@ class OneCommandTests(LaneTests):
             ({"fail": {"worktree create:ex-one": "garbage"}}, "parent"),  # made, reply lost
             ({"fail": {"worktree create:ex-one-00-a": "error"}}, "child"),
             ({"fail": {"worktree create:ex-one-00-a": "garbage"}}, "child"),  # made, reply lost
-            ({"fail": {"worktree set": "error"}}, "child"),
+            ({"fail": {"worktree set:ex-one": "error"}}, "parent"),
+            ({"fail": {"worktree set:ex-one-00-a": "error"}}, "child"),
             ({"fail": {"st": "error"}}, "track"),
             ({"spec": OSError("disk full")}, "spec"),
             ({"fail": {"orchestration worker-start": "error"}}, "spec"),  # a refusal: start again
@@ -3955,7 +4021,7 @@ class OneCommandTests(LaneTests):
 
     def test_existing_worktrees_of_the_effort_are_reused_and_others_are_not(self):
         lane = {"id": "repo::lane", "path": str(self.d / "lane"), "branch": "refs/heads/wg/ex-one",
-                "parentWorktreeId": self.core["id"]}
+                "displayName": "My lane", "parentWorktreeId": self.core["id"]}
         other = {"id": "other::/x", "path": "/x", "branch": "refs/heads/wg/ex-one-00-a", "parentWorktreeId": "repo::lane"}
         self.fake(trees=[self.core, lane, other])
         self.status = ("Todo", [])
@@ -3965,9 +4031,37 @@ class OneCommandTests(LaneTests):
         self.assertIn("--name ex-one-00-a", calls[1])
         self.assertIn("--parent-worktree id:repo::lane", calls[1])
         self.assertNotIn("other::", " ".join(calls))
+        self.assertEqual(list(self.state()["names"].values()), ["Example: 00 a"])  # the name of a person stays
+
+    def test_a_worktree_with_the_name_that_orca_gives_gets_its_display_name(self):
+        for shown in ("ex-one", "wg/ex-one"):
+            with self.subTest(shown):
+                self.keymap(rows={})
+                self.fake(trees=[self.core, {"id": "repo::lane", "path": str(self.d / "lane"), "displayName": shown,
+                                             "branch": "refs/heads/wg/ex-one", "parentWorktreeId": self.core["id"]}])
+                self.status = ("Todo", [])
+                self.run_dispatch()
+                self.assertEqual(self.state()["names"]["repo::lane"], "Example: 00 one")
+
+    def test_a_lane_parent_on_another_branch_stops_the_call_before_a_name_or_a_child(self):
+        self.status = ("Todo", [])
+        out, _ = self.run_dispatch(code=1, fail={"worktree create:ex-one": "suffix"})
+        self.assertIn("FAIL parent: Orca made ", out)
+        self.assertIn("on wg/ex-one-2, not wg/ex-one (Orca adds a number to a taken name)", out)
+        self.assertEqual([c.split(" --")[0] for c in self.calls()], ["orca worktree list", "orca worktree create"])
+        self.assertEqual((self.state()["names"], self.state()["jobs"]), ({}, 0))
+
+    def test_a_new_worktree_must_be_in_the_repository_and_under_the_parent(self):
+        parent = {"id": "repo::core", "path": "/core"}
+        made = {"id": "repo::x", "path": "/x", "branch": "refs/heads/wg/x", "parentWorktreeId": "repo::core"}
+        self.assertEqual(wg.check_created(made, "wg/x", parent), made)
+        for change, message in (({"id": "other::x"}, "another repository"), ({"parentWorktreeId": None}, "another parent")):
+            with self.subTest(message), self.assertRaisesRegex(wg.ReadError, message):
+                wg.check_created(made | change, "wg/x", parent)
 
     def test_a_worktree_in_the_wrong_place_stops_before_wg_changes_it(self):
-        lane = {"id": "repo::lane", "path": str(self.d / "lane"), "branch": "refs/heads/wg/ex-one", "parentWorktreeId": None}
+        lane = {"id": "repo::lane", "path": str(self.d / "lane"), "branch": "refs/heads/wg/ex-one", "displayName": "My lane",
+                "parentWorktreeId": None}
         child = {"id": "repo::c", "path": str(self.d / "c"), "branch": "refs/heads/wg/ex-one-00-a",
                  "parentWorktreeId": "repo::elsewhere"}
         cases = [([self.core, lane], "parent", "is not under the coordinator: orca worktree set --worktree id:repo::lane "
@@ -3989,7 +4083,8 @@ class OneCommandTests(LaneTests):
         with patch.object(wg, "git_common_dir", side_effect=lambda path: "/other/.git" if "trees" in str(path) else "/repo/.git"):
             out, _ = self.run_dispatch(code=1)
         self.assertIn(f"FAIL child: a: {self.child} is not a checkout of the repository of", out)
-        self.assertFalse(any(c.startswith(("orca worktree set", "st ")) for c in self.calls()))
+        self.assertFalse(any(c.startswith("st ") for c in self.calls()))
+        self.assertNotIn(f"repo::{self.d / 'trees' / 'ex-one-00-a'}", self.state()["names"])
 
     def test_the_branch_plan_decides_stax_also_for_a_stacked_hotfix(self):
         node = self.p["nodes"][0]
@@ -4025,15 +4120,15 @@ class OneCommandTests(LaneTests):
     def test_a_lost_start_reply_is_retried_with_its_request_id_until_orca_answers(self):
         self.status = ("Todo", [])
         _, err = self.run_dispatch(code=1, fail={"orchestration worker-start": "lost"})
-        self.assertEqual(self.row("a")["retry_request"], "req_6")
-        self.assertIn("orca orchestration request-show --request req_6 --json", err)
+        self.assertEqual(self.row("a")["retry_request"], "req_7")
+        self.assertIn("orca orchestration request-show --request req_7 --json", err)
         _, err = self.run_again(code=1, fail={"orchestration worker-start": "garbage"})
-        self.assertEqual((self.row("a")["retry_request"], self.row("a")["step"]), ("req_6", "start"))
-        self.assertIn("the next call retries request req_6", err)
+        self.assertEqual((self.row("a")["retry_request"], self.row("a")["step"]), ("req_7", "start"))
+        self.assertIn("the next call retries request req_7", err)
         out, _ = self.run_again()
         self.assertTrue(out.startswith("started a dispatch=ctx_2 "), out)
         self.assertEqual(len(self.calls()), 1)
-        self.assertTrue(self.calls()[0].endswith("--json --retry-request req_6"))
+        self.assertTrue(self.calls()[0].endswith("--json --retry-request req_7"))
         self.assertNotIn("retry_request", self.row("a"))
 
     def test_a_replay_that_cannot_run_keeps_its_request_id(self):
@@ -4048,10 +4143,10 @@ class OneCommandTests(LaneTests):
         with patch.object(wg, "command", side_effect=command):
             out, err = self.run_again(code=1)
         self.assertIn("FAIL start: orca did not run", out)
-        self.assertIn("the next call retries request req_6", err)
-        self.assertEqual((self.row("a")["retry_request"], self.row("a")["step"]), ("req_6", "start"))
+        self.assertIn("the next call retries request req_7", err)
+        self.assertEqual((self.row("a")["retry_request"], self.row("a")["step"]), ("req_7", "start"))
         self.run_again()
-        self.assertTrue(self.calls()[0].endswith("--json --retry-request req_6"), self.calls())
+        self.assertTrue(self.calls()[0].endswith("--json --retry-request req_7"), self.calls())
         self.assertEqual(self.state()["jobs"], 1)
 
     def test_multiline_errors_stay_within_three_lines(self):
@@ -4115,14 +4210,14 @@ class OneCommandTests(LaneTests):
             with self.subTest(worktree=worktree):
                 out, err = self.job(wg.dispatch, "a", "claude", worktree, live=live, rows={"a": self.row("a")}, code=1)
                 self.assertNotIn("worker-start", out)
-                self.assertIn("worker-start request req_6 has no known result", err)
-                self.assertIn("--run (it retries with --retry-request req_6)", err)
+                self.assertIn("worker-start request req_7 has no known result", err)
+                self.assertIn("--run (it retries with --retry-request req_7)", err)
         row = self.row("a")
         row.pop("retry_request")
         _, err = self.job(wg.dispatch, "a", "claude", self.child, live=live, rows={"a": row}, code=1)
         self.assertIn("an earlier start stopped with no known outcome", err)
         self.status = ("In Progress", ["agent:claude"])
-        self.keymap(rows={"a": row | {"retry_request": "req_6"}})
+        self.keymap(rows={"a": row | {"retry_request": "req_7"}})
         out, _ = self.run_dispatch()
         self.assertEqual(out, f"started a dispatch=ctx_1 worktree={self.child}\n")
         self.assertEqual(self.state()["jobs"], 1)
@@ -4131,11 +4226,11 @@ class OneCommandTests(LaneTests):
         self.status = ("Todo", [])
         self.run_dispatch(code=1, fail={"orchestration worker-start": "lost-acted"})
         _, err = self.run_again(code=1, fail={"orchestration worker-start": "error"})
-        self.assertEqual((self.row("a")["retry_request"], self.row("a")["step"]), ("req_6", "start"))
-        self.assertIn("the next call retries request req_6", err)
+        self.assertEqual((self.row("a")["retry_request"], self.row("a")["step"]), ("req_7", "start"))
+        self.assertIn("the next call retries request req_7", err)
         out, _ = self.run_again()
         self.assertEqual(out, f"started a dispatch=ctx_1 worktree={self.child}\n")
-        self.assertTrue(self.calls()[0].endswith("--retry-request req_6"))
+        self.assertTrue(self.calls()[0].endswith("--retry-request req_7"))
         self.assertEqual(self.state()["jobs"], 1)
 
     def test_a_resume_writes_a_removed_claim_and_status_before_it_starts(self):
@@ -4159,13 +4254,15 @@ class OneCommandTests(LaneTests):
         self.assertIn("FAIL child: Orca made ", out)
         self.assertIn("on wg/ex-one-00-a-2, not wg/ex-one-00-a (Orca adds a number to a taken name)", out)
         self.assertNotIn("worktree", self.row("a"))
-        self.assertFalse(any(c.startswith(("orca worktree set", "st ")) for c in self.calls()))
+        self.assertFalse(any(c.startswith("st ") for c in self.calls()))
+        self.assertNotIn(f"repo::{self.d / 'trees' / 'ex-one-00-a'}", self.state()["names"])
         self.keymap(rows={})
         self.fake(trees=[self.core])
         with patch.object(wg, "checked_out", return_value="main"):  # a checkout that moved to another branch
             out, _ = self.run_dispatch(code=1)
         self.assertIn(f"FAIL child: a: {self.child} is on main, not wg/ex-one-00-a", out)
-        self.assertFalse(any(c.startswith(("orca worktree set", "st ")) for c in self.calls()))
+        self.assertFalse(any(c.startswith("st ") for c in self.calls()))
+        self.assertNotIn(f"repo::{self.d / 'trees' / 'ex-one-00-a'}", self.state()["names"])
 
     def test_a_failed_spec_write_resumes_with_no_second_track(self):
         self.status = ("Todo", [])
@@ -7222,7 +7319,8 @@ class CleanupTests(LaneTests):
         super().setUp()
         self.a = self.tree("ex-one-00-a", "wg/ex-one-00-a", parent="repo::lane")
         self.b = self.tree("ex-one-01-b", "wg/ex-one-01-b", parent="repo::lane")
-        self.lane = self.tree("ex-one", "wg/ex-one", children=[self.a["id"], self.b["id"]])
+        self.core = self.tree(".", "wg/ex-core")
+        self.lane = self.tree("ex-one", "wg/ex-one", parent=self.core["id"], children=[self.a["id"], self.b["id"]])
         self.rows = {"a": {"worktree": self.a["id"], "path": self.a["path"], "pr": "7"},
                      "b": {"worktree": self.b["id"], "path": self.b["path"], "pr": "8"}}
 
@@ -7245,7 +7343,7 @@ class CleanupTests(LaneTests):
              patch.object(wg, "gql", return_value=STATES), patch.object(wg, "issue_update"), \
              patch.object(wg, "comment"), patch.object(wg, "move_guard", return_value=([], [])), \
              patch.object(wg, "sync_ready"), \
-             patch.object(wg, "orca_worktrees", return_value={t["id"]: copy.deepcopy(t) for t in trees}), \
+             patch.object(wg, "orca_worktrees", return_value={t["id"]: copy.deepcopy(t) for t in [self.core, *trees]}), \
              patch.object(wg, "orca_result", side_effect=orca_result), patch.object(wg, "command", side_effect=command):
             out, err = self.call(wg.move, self.d, self.p, key, status, None, None, keep)
         return out, err, removed, wg.run_rows(wg.load_keymap(self.d))["nodes"]
@@ -7263,6 +7361,14 @@ class CleanupTests(LaneTests):
         rows = self.rows | {"a": self.rows["a"] | {"worktree_removed": "2026-11-22T10:00:00Z"}}
         _, _, removed, _ = self.run_move("b", "Done", {"a": "Merged", "b": "Merged"}, rows=rows, trees=[lane, self.b])
         self.assertEqual([args[3] for args in removed], [f"id:{self.b['id']}", f"id:{self.lane['id']}"])
+
+    def test_a_lane_parent_that_is_not_under_this_coordinator_stays(self):
+        lane = self.lane | {"childWorktreeIds": []}
+        rows = self.rows | {"a": self.rows["a"] | {"worktree_removed": "2026-11-22T10:00:00Z"}}
+        for other in (lane | {"id": "other::lane"}, lane | {"parentWorktreeId": None}):
+            with self.subTest(other["id"]):
+                _, _, removed, _ = self.run_move("b", "Done", {"a": "Merged", "b": "Merged"}, rows=rows, trees=[other, self.b])
+                self.assertEqual([args[3] for args in removed], [f"id:{self.b['id']}"])
 
     def test_a_dirty_worktree_and_its_lane_parent_stay(self):
         lane = self.lane | {"childWorktreeIds": [self.b["id"]]}
@@ -9420,10 +9526,12 @@ class CollaborativePlanTests(DirTests):
              patch.object(wg, "git_output", side_effect=git), \
              patch.object(wg, "orca_caller", return_value=True), \
              patch.object(wg, "created_tree", return_value=tree) as create, \
+             patch.object(wg, "orca_result") as named, \
              patch.object(wg, "preflight", return_value=0) as preflight, \
              patch.object(wg, "next_command", return_value=0) as next_command:
             out, _ = self.join_cli("--repo", str(self.d), code=0)
         create.assert_called_once()
+        named.assert_called_once_with("worktree", "set", "--worktree", "id:repo::core", "--display-name", "Example: core")
         preflight.assert_called_once()
         next_command.assert_called_once()
         self.assertIn("The owner keeps merge points, ship points, and deploys", out)

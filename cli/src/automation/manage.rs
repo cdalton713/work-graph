@@ -3,7 +3,11 @@ use super::{
     arguments::{Autostart, Health},
     machine::*,
 };
-use crate::state::{Config, load_keymap};
+use crate::{
+    jobs::worktree,
+    state::{Config, load_keymap},
+    workflow::worktree_title,
+};
 use serde_json::{Value, json};
 use std::{env, path::Path, process::Command, time::Duration};
 
@@ -314,7 +318,8 @@ pub fn health_schedule(args: &Health, config: &Config, program: &Path) -> Result
                 .is_ok_and(|p| p == here)
         })
         .ok_or_else(|| format!("{} is not an Orca worktree", here.display()))?;
-    let branch = format!("{}{slug}-health", text(&cfg["branch_prefix"]));
+    let name = format!("{slug}-health");
+    let branch = format!("{}{name}", text(&cfg["branch_prefix"]));
     let tree = if let Some(t) = trees.iter().find(|t| {
         repo(t) == repo(core) && text(&t["branch"]).trim_start_matches("refs/heads/") == branch
     }) {
@@ -332,11 +337,11 @@ pub fn health_schedule(args: &Health, config: &Config, program: &Path) -> Result
         } else {
             current.trim()
         };
-        orca(&[
+        let made = orca(&[
             "worktree",
             "create",
             "--name",
-            &format!("{slug}-health"),
+            &name,
             "--branch",
             &branch,
             "--parent-worktree",
@@ -346,8 +351,21 @@ pub fn health_schedule(args: &Health, config: &Config, program: &Path) -> Result
             "--setup",
             "skip",
         ])?["worktree"]
-            .clone()
+            .clone();
+        worktree::check_created(&made, &branch, core)?;
+        made
     };
+    if worktree::unnamed(&tree, &name, &branch) {
+        let effort = text(&plan["effort"]["name"]);
+        orca(&[
+            "worktree",
+            "set",
+            "--worktree",
+            &format!("id:{}", required(&tree, "id")?),
+            "--display-name",
+            &worktree_title(effort, "health"),
+        ])?;
+    }
     let worktree = std::path::absolute(required(&tree, "path")?)?
         .display()
         .to_string();

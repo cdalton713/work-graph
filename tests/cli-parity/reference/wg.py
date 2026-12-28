@@ -3396,9 +3396,20 @@ def adopt_project(plan_dir, plan, km, project, team_id):
     return 0
 
 
-def name_coordinator(plan_dir, name, apply, changes):
-    """Give the coordinator's Orca worktree the name of the Linear project. Only the display name in Orca
-    changes: the path and the branch stay `<slug>-core`. A failure of Orca is a warning; it never stops `wg load`."""
+def worktree_title(effort, part):
+    """The Orca display name of a worktree: `<Effort>: <part>`, shorter than 40 characters. A long effort name is cut
+    before the part, so each worktree of the effort shows the same effort name."""
+    effort = effort.strip()
+    if len(effort) > 20:
+        head = effort[:20]
+        effort = (head if effort[20] == " " or " " not in head else head[:head.rindex(" ")]).rstrip(" :-,")
+    return f"{effort}: {part}"[:39].rstrip()
+
+
+def name_coordinator(plan_dir, effort, apply, changes):
+    """Give the coordinator's Orca worktree the display name `<Effort>: core`. The path and the branch stay
+    `<slug>-core`. A failure of Orca is a warning; it never stops `wg load`."""
+    name = worktree_title(effort, "core")
     try:
         tree = find_tree(orca_worktrees(), path=plan_dir)
         if not tree or tree.get("displayName") == name:
@@ -6839,6 +6850,10 @@ def join_worktree(repo, plan, page, project):
     path = Path(tree["path"])
     if problem := repo_problem(name, path, repo) or branch_problem(name, path, branch):
         raise ReadError(problem)
+    try:  # the join goes on without the name: it is only what Orca shows
+        name_tree(tree, worktree_title(plan["effort"]["name"], "core"))
+    except (ReadError, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+        print(f"warn join: the coordinator worktree has no display name ({one_line(e, 120)})", file=sys.stderr)
     return path
 
 
@@ -8416,8 +8431,11 @@ def health_command(plan_dir, plan, install=False, uninstall=False, due=False, re
     branch = f"{BRANCH_PREFIX}{slug}-health"
     tree = find_tree({i: t for i, t in trees.items() if tree_repo(t) == tree_repo(core)}, branch=branch)
     if not tree:
-        tree = created_tree("--name", f"{slug}-health", "--branch", branch, "--parent-worktree", f"id:{core['id']}",
-                            "--base-branch", checked_out(here) or "HEAD", "--setup", "skip")
+        tree = check_created(created_tree(
+            "--name", f"{slug}-health", "--branch", branch, "--parent-worktree", f"id:{core['id']}",
+            "--base-branch", checked_out(here) or "HEAD", "--setup", "skip"), branch, core)
+    if unnamed(tree, f"{slug}-health", branch):
+        name_tree(tree, worktree_title(plan["effort"]["name"], "health"))
     worktree = str(Path(tree["path"]).resolve())
     agents = {a["id"] for a in orca_result("agent", "installed")["agents"]}
     agent = CONFIG["health_agent"]
@@ -10275,6 +10293,54 @@ def lane_stack(plan, node):
     return f"{slug}-{node['lane']}" if str(plan["phases"][0]["key"]) == phase else f"{slug}-p{phase}-{node['lane']}"
 
 
+def core_sibling(plan, node, nodes, deps):
+    """The worktree directly under the coordinator that holds this node: its spike worktree or its lane parent.
+
+    A first-phase lane `core` has no parent of its own: the coordinator is its parent, so each of its nodes counts."""
+    stack = lane_stack(plan, node)
+    if node["kind"] == "spike":
+        return f"{plan['effort']['slug']}-spike-{node['key']}"
+    if stack == f"{plan['effort']['slug']}-core":
+        return f"{stack}-{lane_index(node['key'], nodes, deps):02d}-{node['key']}"
+    return stack
+
+
+def lane_index(key, nodes, deps):
+    """The number of the nodes below this one in its lane."""
+    index, cursor = 0, lane_below(key, nodes, deps)
+    while cursor:
+        index, cursor = index + 1, lane_below(cursor, nodes, deps)
+    return index
+
+
+def core_place(plan, node, nodes, deps, rows):
+    """The number of that worktree under the coordinator: plan order, from `00`.
+
+    A number that a run row holds never changes. A lane that comes later, before a numbered one, gets a decimal:
+    `00.1`."""
+    places = {}
+    for n in plan["nodes"]:
+        # A node without a lane (a merge point, an integration task) adds no worktree here.
+        if n["kind"] == "spike" or n.get("role") == "sync" or n.get("lane"):
+            name, saved = core_sibling(plan, n, nodes, deps), (rows.get(n["key"]) or {}).get("place")
+            if not places.get(name):
+                whole, _, part = (saved or "").partition(".")
+                places[name] = (int(whole), int(part or 0)) if whole else None
+    used, last, order = {p for p in places.values() if p}, None, list(places)
+    for i, name in enumerate(order):
+        if not places[name]:
+            number = (last[0] + 1 if last else 0, 0)
+            if any(places[other] and places[other] <= number for other in order[i + 1:]):
+                number = (last[0], last[1] + 1) if last else (max(used)[0] + 1, 0)
+            while number in used:
+                number = (number[0], number[1] + 1) if number[1] else (number[0] + 1, 0)
+            places[name] = number
+            used.add(number)
+        last = places[name]
+    whole, part = places[core_sibling(plan, node, nodes, deps)]
+    return f"{whole:02d}.{part}" if part else f"{whole:02d}"
+
+
 # ---------------------------------------------------------------- worktree cleanup
 
 
@@ -10359,7 +10425,10 @@ def cleanup_worktrees(plan_dir, plan, keys=None, settled=None, dry_run=False):
             kept += 1
 
     # A lane parent goes when every node of its lane is settled and Orca shows no child under it.
-    slug = plan["effort"].get("slug")
+    # Another repository can have a worktree on the same branch name: only a child of the coordinator is a lane parent.
+    slug, home = plan["effort"].get("slug"), find_tree(trees, path=plan_dir)
+    under_core = {i: w for i, w in trees.items()
+                  if home and tree_repo(w) == tree_repo(home) and w.get("parentWorktreeId") == home["id"]}
     core = f"{slug}-core"
     lanes = {}
     for key, node in nodes.items():
@@ -10370,7 +10439,7 @@ def cleanup_worktrees(plan_dir, plan, keys=None, settled=None, dry_run=False):
             continue
         if any(st.get(k) not in SETTLED for k in members):
             continue
-        parent = next((w for w in trees.values() if short_branch(w.get("branch")) == f"{BRANCH_PREFIX}{stack}"), None)
+        parent = find_tree(under_core, branch=f"{BRANCH_PREFIX}{stack}")
         if not parent or parent.get("isMainWorktree") or Path(parent["path"]).resolve() == Path(plan_dir).resolve():
             continue
         if [c for c in parent.get("childWorktreeIds") or [] if c in trees]:
@@ -10412,18 +10481,22 @@ def branch_plan(plan, key, nodes, deps, st, rows, recorded=None, shared=None):
     node = nodes[key]
     slug = plan["effort"].get("slug") or die("effort.slug is missing in plan.json")
     phase, target = str(node["phase"]), phase_of(plan, node)["target"]
+    place = core_place(plan, node, nodes, deps, rows)
+
+    def title(part):
+        return worktree_title(plan["effort"]["name"], part)
+
     if node["kind"] == "spike":
-        return {"stack": f"{slug}-core", "child": f"{slug}-spike-{key}", "branch": f"{BRANCH_PREFIX}{slug}-spike-{key}",
-                "display": f"spike {key}", "lower": f"origin/{target}", "parent": target, "stax": False}
+        return {"place": place, "stack": f"{slug}-core", "child": f"{slug}-spike-{key}", "branch": f"{BRANCH_PREFIX}{slug}-spike-{key}",
+                "display": title(f"{place} spike {key}"), "lower": f"origin/{target}", "parent": target, "stax": False}
     stack = lane_stack(plan, node)
+    stack_display = title(f"{place} {stack.removeprefix(f'{slug}-')}")
     if node.get("role") == "sync":
-        return {"stack": stack, "child": f"{stack}-00-sync", "branch": f"sync/{slug}-p{phase}",
-                "display": "00 sync", "lower": "origin/main", "parent": "main", "stax": False}
-    below = cursor = lane_below(key, nodes, deps)
-    index = 0
-    while cursor:
-        index, cursor = index + 1, lane_below(cursor, nodes, deps)
-    names = {"stack": stack, "child": f"{stack}-{index:02d}-{key}", "display": f"{index:02d} {key}"}
+        return {"place": place, "stack": stack, "stack_display": stack_display, "child": f"{stack}-00-sync", "branch": f"sync/{slug}-p{phase}",
+                "display": title("00 sync"), "lower": "origin/main", "parent": "main", "stax": False}
+    below, index = lane_below(key, nodes, deps), f"{lane_index(key, nodes, deps):02d}"
+    names = {"place": place, "stack": stack, "stack_display": stack_display, "child": f"{stack}-{index}-{key}",
+             "display": title(f"{place if stack == f'{slug}-core' else index} {key}")}
     # effort.stacked_hotfix: HOTFIX nodes stack like any lane node (the bottom one starts from the release branch).
     if node.get("role") == "hotfix" and not plan["effort"].get("stacked_hotfix"):
         parent = target if integration_target(target) else RELEASE_BRANCH
@@ -10481,7 +10554,7 @@ def first_claim(plan_dir, plan, key, settings, snap, names, quiet=False, warning
     km, _, _, _, _, rows = snap
     row = rows[key]
     row.update(state="creating", job="dispatch", step="claim",
-               branch=names["branch"], parent=names["parent"], lower=names["lower"])
+               branch=names["branch"], parent=names["parent"], lower=names["lower"], place=names["place"])
     row.update(settings)
     save_keymap(plan_dir, km)
     claim_steps(plan_dir, plan, key, snap, quiet, warnings)
@@ -10602,7 +10675,7 @@ def dispatch(plan_dir, plan, key, agent, worktree, model=None, effort=None):
                "Run these in order. Each <...> is an id or a path from Orca's output:",
                "  orca worktree list --json    # find "]
         core = f"{plan['effort']['slug']}-core"
-        # Orca shows the coordinator with the name of the Linear project (wg load), so find it by its path.
+        # The display name of the coordinator is not its directory name (wg load), so find it by its path.
         if names["stack"] == core:
             out[-1] += f"the parent worktree: the coordinator (path {here})"
         else:
@@ -10611,6 +10684,8 @@ def dispatch(plan_dir, plan, key, agent, worktree, model=None, effort=None):
             out.append(f"  orca worktree create --name {names['stack']} --branch {BRANCH_PREFIX}{names['stack']} "
                        f"--parent-worktree id:<core-id> --base-branch {lane_base} --setup skip --json"
                        f"    # only when {names['stack']} is missing")
+            out.append(f"  orca worktree set --worktree id:<parent-id> --display-name "
+                       f"{shlex.quote(names['stack_display'])} --json    # only after that create")
         out += [f"  orca worktree create --name {names['child']} --branch {names['branch']} "
                 f"--base-branch {names['lower']} --parent-worktree id:<parent-id> --setup run --json",
                 f"  orca worktree set --worktree id:<child-id> --display-name {shlex.quote(names['display'])} --json"]
@@ -10717,6 +10792,29 @@ def created_tree(*args):
     if not tree.get("id") or not tree.get("path"):
         raise ReadError("orca worktree create gave no worktree id or path")
     return tree
+
+
+def check_created(tree, branch, parent):
+    """Orca can answer a taken name with another branch (`<branch>-2`): check a new worktree before wg names it or
+    puts another one under it."""
+    found = short_branch(tree.get("branch"))
+    if found != branch:
+        raise ReadError(f"Orca made {tree['path']} on {found or 'no branch'}, not {branch} "
+                        "(Orca adds a number to a taken name): free the name, then run again")
+    if tree_repo(tree) != tree_repo(parent):
+        raise ReadError(f"Orca made the worktree on {branch} in another repository")
+    if tree.get("parentWorktreeId", parent["id"]) != parent["id"]:
+        raise ReadError(f"Orca made the worktree on {branch} under another parent")
+    return tree
+
+
+def unnamed(tree, name, branch):
+    """Orca shows a worktree with its name or its branch until wg names it. Any other name is the choice of a person."""
+    return tree.get("displayName") in (None, name, branch)
+
+
+def name_tree(tree, title):
+    orca_result("worktree", "set", "--worktree", f"id:{tree['id']}", "--display-name", title)
 
 
 def git_common_dir(path):
@@ -11025,7 +11123,8 @@ def first_worktree(plan_dir, plan, key, names, row):
     parent = core
     if names["stack"] != f"{plan['effort']['slug']}-core":
         row = update_row(plan_dir, key, step="parent")
-        parent = find_tree(trees, branch=f"{BRANCH_PREFIX}{names['stack']}")
+        lane = f"{BRANCH_PREFIX}{names['stack']}"
+        parent = find_tree(trees, branch=lane)
         if parent and parent.get("parentWorktreeId") != core["id"]:
             raise ReadError(f"the lane parent {parent['path']} is not under the coordinator: orca worktree set "
                             f"--worktree id:{parent['id']} --parent-worktree id:{core['id']} --json")
@@ -11033,23 +11132,26 @@ def first_worktree(plan_dir, plan, key, names, row):
             raise ReadError(f"the worktree {child['path']} on {row['branch']} has no lane parent {names['stack']}")
         if not parent:
             lane_base = names["lower"] if names["lower"].startswith("origin/") else f"origin/{phase_of(plan, get_node(plan, key))['target']}"
-            parent = created_tree("--name", names["stack"], "--branch", f"{BRANCH_PREFIX}{names['stack']}",
-                                  "--parent-worktree", f"id:{core['id']}", "--base-branch", lane_base, "--setup", "skip")
+            parent = check_created(created_tree(
+                "--name", names["stack"], "--branch", lane, "--parent-worktree", f"id:{core['id']}",
+                "--base-branch", lane_base, "--setup", "skip"), lane, core)
+        # A call that stopped after the create left the name that Orca gives.
+        if unnamed(parent, names["stack"], lane):
+            name_tree(parent, names["stack_display"])
     row = update_row(plan_dir, key, step="child")
     if child and child.get("parentWorktreeId") != parent["id"]:
         raise ReadError(f"the worktree {child['path']} on {row['branch']} is not under {parent['path']}")
     if not child:
-        child = created_tree("--name", names["child"], "--branch", row["branch"], "--base-branch", row["lower"],
-                             "--parent-worktree", f"id:{parent['id']}", "--setup", "run")
-    if short_branch(child.get("branch")) != row["branch"]:
-        raise ReadError(f"Orca made {child['path']} on {short_branch(child.get('branch')) or 'no branch'}, not "
-                        f"{row['branch']} (Orca adds a number to a taken name): free the name, then run again")
+        child = check_created(created_tree(
+            "--name", names["child"], "--branch", row["branch"], "--base-branch", row["lower"],
+            "--parent-worktree", f"id:{parent['id']}", "--setup", "run"), row["branch"], parent)
     path = str(Path(child["path"]).resolve())
     problem = repo_problem(key, path, plan_dir) or branch_problem(key, path, row["branch"])
     if problem:
         raise ReadError(problem)
     row = update_row(plan_dir, key, worktree=child["id"], path=path)
-    orca_result("worktree", "set", "--worktree", f"id:{child['id']}", "--display-name", names["display"])
+    if unnamed(child, names["child"], row["branch"]):
+        name_tree(child, names["display"])
     return update_row(plan_dir, key, step="track")
 
 

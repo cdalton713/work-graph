@@ -122,8 +122,8 @@ impl Host for Orca {
             WorkspaceParent::Core { repo, selector } => {
                 return write(
                     collaboration::create_core_worktree(repo, name, branch, selector, base).map(
-                        |path| Workspace {
-                            details: Value::Null,
+                        |(path, details)| Workspace {
+                            details,
                             local_path: Some(path),
                         },
                     ),
@@ -235,6 +235,10 @@ impl Host for Orca {
             let base = quote(lane.base);
             writeln!(text,
                 "  orca worktree create --name {stack} --branch {stack_branch} --parent-worktree id:<core-id> --base-branch {base} --setup skip --json    # only when {stack} is missing"
+            ).unwrap();
+            writeln!(text,
+                "  orca worktree set --worktree id:<parent-id> --display-name {} --json    # only after that create",
+                quote(lane.display)
             ).unwrap();
         }
         writeln!(text,

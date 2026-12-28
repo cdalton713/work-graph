@@ -155,13 +155,28 @@ pub(crate) fn agent(dir: &Path, agent: &str, values: &Value, apply: bool) -> io:
     Ok(true)
 }
 
+/// The Orca display name of a worktree: `<Effort>: <part>`, shorter than 40 characters. A long effort name is cut
+/// before the part, so each worktree of the effort shows the same effort name.
+pub(crate) fn worktree_title(effort: &str, part: &str) -> String {
+    let mut effort = effort.trim();
+    if let Some((cut, next)) = effort.char_indices().nth(20) {
+        let head = &effort[..cut];
+        let end = if next == ' ' { None } else { head.rfind(' ') };
+        effort = head[..end.unwrap_or(cut)].trim_end_matches([' ', ':', '-', ',']);
+    }
+    let title = format!("{effort}: {part}");
+    let title = title.chars().take(39).collect::<String>();
+    title.trim_end().into()
+}
+
 pub(super) fn coordinator(
     dir: &Path,
-    name: &str,
+    effort: &str,
     cfg: &Value,
     apply: bool,
     changes: &mut Vec<String>,
 ) {
+    let name = worktree_title(effort, "core");
     let host = for_workflow();
     let rename = || -> Result<Option<(String, String)>, String> {
         let found = host
@@ -192,7 +207,7 @@ pub(super) fn coordinator(
         if let Some((id, old)) = tree {
             changes.push(format!("name the Orca worktree '{old}' as '{name}'"));
             if apply {
-                host.name_workspace(&id, name)
+                host.name_workspace(&id, &name)
                     .into_result()
                     .map_err(|err| err.to_string())?;
             }
@@ -253,4 +268,39 @@ pub(crate) fn coordinator_settings(
         ));
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::worktree_title;
+
+    #[test]
+    fn a_worktree_title_is_short_and_keeps_one_effort_name() {
+        for (effort, part, title) in [
+            ("Share links", "core", "Share links: core"),
+            ("Exactly twenty chars", "core", "Exactly twenty chars: core"),
+            (
+                "Share links: move each team to it",
+                "00 a",
+                "Share links: move: 00 a",
+            ),
+            (
+                "A word ends right at the limit",
+                "00 a",
+                "A word ends right at: 00 a",
+            ),
+            (
+                "Oneverylongwordwithoutspaces",
+                "00 a",
+                "Oneverylongwordwitho: 00 a",
+            ),
+            (
+                "Share links",
+                "01 kkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+                "Share links: 01 kkkkkkkkkkkkkkkkkkkkkkk",
+            ),
+        ] {
+            assert_eq!(worktree_title(effort, part), title);
+        }
+    }
 }

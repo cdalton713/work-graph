@@ -313,7 +313,7 @@ fn array<'a>(v: &'a Value, k: &str) -> Result<&'a [Value], String> {
         .map(Vec::as_slice)
         .ok_or_else(|| format!("missing {k} array"))
 }
-pub(super) fn display(v: &Value) -> String {
+pub(crate) fn display(v: &Value) -> String {
     match v {
         Value::Null => "-".into(),
         Value::String(s) if s.is_empty() => "-".into(),

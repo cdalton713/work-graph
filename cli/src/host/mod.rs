@@ -111,7 +111,7 @@ pub struct WorkspaceRequest<'a> {
 }
 
 pub struct Workspace {
-    /// Worktree details from the host. Coordinator creation returns the path separately.
+    /// Worktree details from the host.
     pub details: Value,
     /// Canonical local path of a newly created coordinator worktree.
     pub local_path: Option<PathBuf>,
@@ -179,6 +179,7 @@ pub struct DispatchCommands<'a> {
 
 pub struct LaneCommands<'a> {
     pub name: &'a str,
+    pub display: &'a str,
     pub branch: &'a str,
     pub base: &'a str,
 }

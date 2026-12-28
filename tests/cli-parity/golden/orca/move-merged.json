@@ -300,6 +300,16 @@
       [
         "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"worktree\", \"rm\", \"--worktree\", \"id:<ID1>\", \"--json\"] ok"
       ]
+    ],
+    "strace_delta": [
+      [
+        [],
+        [
+          "readlinkat [\"<TMP>/sample-core\"] EINVAL",
+          "readlinkat [\"/tmp\"] EINVAL",
+          "readlinkat [\"<TMP>\"] EINVAL"
+        ]
+      ]
     ]
   }
 ]

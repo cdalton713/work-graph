@@ -4,7 +4,7 @@ mod command;
 pub use command::command;
 #[cfg(test)]
 pub(crate) use command::run_test_command;
-pub(crate) use command::{archive, ordered};
+pub(crate) use command::{archive, display, ordered};
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -176,7 +176,7 @@ mod load;
 mod transition;
 
 pub(crate) mod settings;
-pub(crate) use settings::coordinator_settings;
+pub(crate) use settings::{coordinator_settings, worktree_title};
 
 fn journal(dir: &std::path::Path, cmd: &str, old: &Value, new: &Value) {
     if let Err(e) = crate::local::record_workflow(dir, cmd, old, new) {

@@ -1,0 +1,568 @@
+//! The coordinator side of a worker on another machine: SSH calls and mail exchange.
+//!
+//! The mail lock of the coordinator is never held during an SSH call. Every message has an ID, so
+//! a call whose reply was lost can run again without a second effect.
+use super::{
+    mailbox::{self, COORDINATOR, JobFiles, Kind, Mailbox, Message, PROTOCOL_VERSION, PlanCopy},
+    nudge::RETRY_SECONDS,
+    prepare::{self, Envelope, Receipt, WorkerJob},
+};
+use crate::{
+    automation::machine,
+    host::{Context, Host, Outcome},
+    jobs::lifecycle::field,
+    state::HerdrMachine,
+};
+use chrono::Utc;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt, fs,
+    io::{Seek, Write},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+type Result<T> = std::result::Result<T, String>;
+
+const LIMIT: Duration = Duration::from_secs(30);
+/// Setup can run for 15 minutes on the other machine, and a fetch comes before it.
+const PREPARE_LIMIT: Duration = Duration::from_secs(20 * 60);
+const DOCTOR_LIMIT: Duration = Duration::from_secs(10);
+
+/// A failed step of the work with one machine. `wg next` shows the stage.
+#[derive(Clone, Debug)]
+pub(in crate::host) struct Failure {
+    pub stage: &'static str,
+    pub error: String,
+    /// The machine gave no answer.
+    pub unreachable: bool,
+}
+
+impl Failure {
+    pub(in crate::host) fn new(stage: &'static str, error: impl Into<String>) -> Self {
+        Self {
+            stage,
+            error: error.into(),
+            unreachable: false,
+        }
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.stage, self.error)
+    }
+}
+
+/// The machine of a worker row. A worker on this computer has none.
+pub(crate) fn label(row: &Value) -> Option<&str> {
+    row["machine"].as_str()
+}
+
+pub(super) fn of(ctx: &Context<'_>, row: &Value) -> Result<Option<HerdrMachine>> {
+    label(row)
+        .map(|label| ctx.install.config.herdr_machine(label))
+        .transpose()
+        .map_err(|e| e.to_string())
+}
+
+/// An SSH command with the limits of every call. The calls to one machine share a connection.
+pub(super) fn ssh(alias: &str, remote: &str) -> Command {
+    let mut command = Command::new("ssh");
+    command.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=2",
+    ]);
+    if let Some(socket) = control_socket(alias) {
+        command.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-o"]);
+        command.arg(format!("ControlPath={socket}"));
+    }
+    command.args(["--", alias, remote]);
+    command
+}
+
+fn control_socket(alias: &str) -> Option<String> {
+    let dir = machine::home().ok()?.join(".local/state/work-graph/ssh");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .ok()?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).ok()?;
+    let socket = dir.join(mailbox::stable_id(&["ssh", alias]));
+    // A socket path has room for 104 bytes, and SSH adds a suffix of 17 while it connects.
+    // SSH expands % and stops at a space, so such a home gets no shared connection.
+    let socket = socket.to_str()?;
+    (socket.len() <= 86 && !socket.contains(['%', ' ', '"'])).then(|| socket.into())
+}
+
+/// Run one `wg` command on the machine. `changes` marks a command that changes state there:
+/// after a lost reply, its result is unknown, and the caller must run it again.
+fn call(
+    machine: &HerdrMachine,
+    stage: &'static str,
+    remote: &str,
+    input: Option<&str>,
+    limit: Duration,
+    changes: bool,
+) -> std::result::Result<std::process::Output, Failure> {
+    let failed = |error: String| Failure::new(stage, error);
+    let stdin = match input {
+        None => Stdio::null(),
+        Some(text) => (|| {
+            let mut file = tempfile::tempfile()?;
+            file.write_all(text.as_bytes())?;
+            file.rewind()?;
+            std::io::Result::Ok(file.into())
+        })()
+        .map_err(|e| failed(e.to_string()))?,
+    };
+    let unknown = |error: String| Failure {
+        stage,
+        error: if changes {
+            format!("{error}; the result on the machine is not confirmed")
+        } else {
+            error
+        },
+        unreachable: true,
+    };
+    let output = machine::capture_with_input(&mut ssh(&machine.ssh, remote), limit, stdin)
+        .map_err(|e| {
+            if e.downcast_ref::<std::io::Error>().is_some() {
+                failed(e.to_string())
+            } else {
+                unknown(e.to_string())
+            }
+        })?;
+    match output.status.code() {
+        Some(0) => Ok(output),
+        // SSH itself uses 255. A signal also leaves the result open.
+        Some(255) | None => Err(unknown(machine::process_error(&output))),
+        Some(_) => Err(failed(machine::process_error(&output))),
+    }
+}
+
+/// Check that the machine answers and speaks the same mail protocol.
+pub(in crate::host) fn check_version(
+    machine: &HerdrMachine,
+    doctor: bool,
+) -> std::result::Result<(), Failure> {
+    let limit = if doctor { DOCTOR_LIMIT } else { LIMIT };
+    let output = call(
+        machine,
+        "wg mail version",
+        "wg mail version",
+        None,
+        limit,
+        false,
+    )?;
+    let version = String::from_utf8_lossy(&output.stdout);
+    if version.trim() == PROTOCOL_VERSION.to_string() {
+        return Ok(());
+    }
+    Err(Failure::new(
+        "wg mail version",
+        format!(
+            "the machine has mail protocol {:?}, this computer has {PROTOCOL_VERSION}: install the same wg on both",
+            version.trim()
+        ),
+    ))
+}
+
+pub(in crate::host) fn hostname(alias: &str) -> std::result::Result<String, String> {
+    machine::output(&mut ssh(alias, "hostname"), DOCTOR_LIMIT)
+        .map(|name| name.trim().to_owned())
+        .map_err(|e| e.to_string())
+}
+
+/// The check before a node gets a place on a machine. It changes nothing.
+pub(crate) fn admit(ctx: &Context<'_>, host: &dyn Host, label: &str) -> Result<()> {
+    if host.name() != "herdr" {
+        return Err(format!(
+            "machine {label}: only a herdr effort can run a worker on another machine"
+        ));
+    }
+    let machine = ctx
+        .install
+        .config
+        .herdr_machine(label)
+        .map_err(|e| e.to_string())?;
+    host.resolve_machine(label)
+        .into_result()
+        .map_err(|e| e.to_string())?;
+    check_version(&machine, false).map_err(|failure| format!("machine {label}: {failure}"))
+}
+
+/// The worktree of a node on its machine: a sibling of the clone, as on this computer.
+pub(crate) fn worktree(ctx: &Context<'_>, label: &str, name: &str) -> Result<PathBuf> {
+    let machine = ctx
+        .install
+        .config
+        .herdr_machine(label)
+        .map_err(|e| e.to_string())?;
+    Ok(machine.repo.with_file_name(name))
+}
+
+fn plan_copy(ctx: &Context<'_>, key: &str, row: &Value) -> Result<PlanCopy> {
+    let km = ctx.km()?;
+    let spec = crate::state::files(ctx.dir)
+        .join("specs")
+        .join(format!("{key}.md"));
+    let run: Value = ["branch", "parent", "lower", "pr"]
+        .into_iter()
+        .filter(|name| !row[*name].is_null())
+        .map(|name| (name.to_owned(), row[name].clone()))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    let mut effort = json!({});
+    if let Some(baseline) = km["run"]["effort"].get("baseline") {
+        effort["baseline"] = baseline.clone();
+    }
+    Ok(PlanCopy {
+        key: key.into(),
+        plan: ctx.plan.clone(),
+        keymap: json!({"nodes":{key: km["nodes"][key]},"run":{"nodes":{key: run},"effort":effort}}),
+        dispatch_spec: spec
+            .is_file()
+            .then(|| fs::read_to_string(&spec).map_err(|e| e.to_string()))
+            .transpose()?,
+    })
+}
+
+/// A job message that carries its files, because the coordinator cannot write them there.
+pub(super) fn job(
+    ctx: &Context<'_>,
+    key: &str,
+    row: &Value,
+    spec: &Path,
+    id: &str,
+    kind: Kind,
+) -> Result<Message> {
+    let mut message = mailbox::job_message(
+        Path::new(field(row, "path")?),
+        id,
+        field(row, "dispatch")?,
+        kind,
+    );
+    message.body["files"] = json!(JobFiles {
+        spec: fs::read_to_string(spec).map_err(|e| e.to_string())?,
+        plan: plan_copy(ctx, key, row)?,
+    });
+    Ok(message)
+}
+
+/// Prepare the worktree and the first job of a worker on its machine.
+pub(super) fn prepare(
+    ctx: &Context<'_>,
+    key: &str,
+    machine: &HerdrMachine,
+    row: &Value,
+    spec: &Path,
+    host: &str,
+    setup: bool,
+) -> Result<Receipt> {
+    let lower = field(row, "lower")?;
+    let parent = field(row, "parent")?;
+    let node = ctx.node(key)?;
+    let envelope = Envelope {
+        protocol: PROTOCOL_VERSION,
+        repo: machine.repo.clone(),
+        path: field(row, "path")?.into(),
+        branch: field(row, "branch")?.into(),
+        base: if lower.starts_with("origin/") {
+            lower.into()
+        } else {
+            format!("origin/{lower}")
+        },
+        parent: crate::jobs::worktree::stacked(ctx, node).then(|| parent.to_owned()),
+        agent: field(row, "agent")?.into(),
+        origin: prepare::origin(ctx.dir)?,
+        setup,
+        spec: fs::read_to_string(spec).map_err(|e| e.to_string())?,
+        job: WorkerJob {
+            host: host.into(),
+            effort: mailbox::canonical(ctx.dir)?,
+            dispatch: field(row, "dispatch")?.into(),
+            plan: plan_copy(ctx, key, row)?,
+        },
+    };
+    let text = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
+    let output = call(
+        machine,
+        "wg host prepare-worker",
+        "wg host prepare-worker",
+        Some(&text),
+        PREPARE_LIMIT,
+        true,
+    )
+    .map_err(|failure| format!("machine {}: {failure}", machine.label))?;
+    // Progress of the setup can precede the receipt, which is the last line.
+    let text = String::from_utf8_lossy(&output.stdout);
+    let receipt: Receipt = serde_json::from_str(text.lines().last().unwrap_or_default())
+        .map_err(|e| format!("machine {}: invalid receipt: {e}", machine.label))?;
+    if !receipt.path.is_absolute() {
+        return Err(format!("machine {}: invalid receipt path", machine.label));
+    }
+    Ok(receipt)
+}
+
+/// One worker on a machine, as the mail exchange needs it.
+#[derive(Clone)]
+pub(in crate::host) struct Route {
+    pub effort: PathBuf,
+    pub path: String,
+    pub dispatch: String,
+    pub job: Option<String>,
+    pub binding: Value,
+}
+
+impl Route {
+    pub(in crate::host) fn new(effort: &Path, row: &Value) -> Option<Self> {
+        Some(Self {
+            effort: effort.into(),
+            path: row["path"].as_str()?.into(),
+            dispatch: row["dispatch"].as_str()?.into(),
+            job: mailbox::current_job(row).map(|job| job.id.to_owned()),
+            binding: row["binding"].is_object().then(|| row["binding"].clone())?,
+        })
+    }
+}
+
+/// Whether a row still has work or mail for its machine.
+pub(in crate::host) fn open(effort: &Path, row: &Value) -> Result<bool> {
+    if matches!(row["state"].as_str(), Some("starting" | "running")) {
+        return Ok(true);
+    }
+    match row["dispatch"].as_str() {
+        Some(dispatch) => Ok(!Mailbox::at(effort)
+            .queued(COORDINATOR, dispatch)?
+            .is_empty()),
+        None => Ok(false),
+    }
+}
+
+fn json_lines(output: &[u8]) -> impl Iterator<Item = Value> {
+    String::from_utf8_lossy(output)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+/// Exchange the mail of every listed worker with at most three commands: export, ack, import.
+/// A worktree that cannot be read is an error, never "no mail", and does not hold the others.
+pub(in crate::host) fn exchange(
+    machine: &HerdrMachine,
+    routes: &[Route],
+) -> std::result::Result<(), Failure> {
+    if routes.is_empty() {
+        return Ok(());
+    }
+    let mut problem = None::<Failure>;
+    let mut keep = |stage, error: String| {
+        problem.get_or_insert(Failure::new(stage, error));
+    };
+    let mut command = String::from("wg mail export");
+    for route in routes {
+        command.push_str(&format!(" --worktree {}", machine::quote(&route.path)));
+    }
+    let output = call(machine, "wg mail export", &command, None, LIMIT, false)?;
+    let mut mail = BTreeMap::<String, Vec<Message>>::new();
+    let mut complete = BTreeSet::new();
+    for line in json_lines(&output.stdout) {
+        let Some(path) = line["worktree"].as_str() else {
+            continue;
+        };
+        if let Some(error) = line["error"].as_str() {
+            complete.insert(path.to_owned());
+            keep("wg mail export", format!("{path}: {error}"));
+        } else if let Some(count) = line["count"].as_u64() {
+            if mail.get(path).map_or(0, Vec::len) as u64 == count {
+                complete.insert(path.to_owned());
+            }
+        } else {
+            match serde_json::from_value(line["message"].clone()) {
+                Ok(message) => mail.entry(path.to_owned()).or_default().push(message),
+                Err(error) => keep("wg mail export", format!("{path}: {error}")),
+            }
+        }
+    }
+    let mut acks = Vec::new();
+    for route in routes {
+        if !complete.contains(&route.path) {
+            keep(
+                "wg mail export",
+                format!("{}: the reply is incomplete", route.path),
+            );
+        }
+        // Save what arrived. Each message is complete, and the next export repeats the rest.
+        let coordinator = Mailbox::at(&route.effort);
+        let saved = (|| -> Result<()> {
+            let messages = mail.remove(&route.path).unwrap_or_default();
+            if messages.is_empty() {
+                return Ok(());
+            }
+            let _lock = coordinator.lock()?;
+            for message in messages {
+                if message.from != route.dispatch
+                    || message.dispatch != route.dispatch
+                    || message.to != COORDINATOR
+                {
+                    return Err(format!("mail {} is from another worker", message.id));
+                }
+                coordinator.receive(&message)?;
+                acks.push(format!("{}:{}", route.path, message.id));
+            }
+            Ok(())
+        })();
+        if let Err(error) = saved {
+            keep("save mail", error);
+        }
+    }
+    if !acks.is_empty() {
+        let mut command = String::from("wg mail ack");
+        for pair in &acks {
+            command.push(' ');
+            command.push_str(&machine::quote(pair));
+        }
+        // Mail with no ack stays in the remote outbox. The next export repeats it.
+        if let Err(failure) = call(machine, "wg mail ack", &command, None, LIMIT, true) {
+            keep(failure.stage, failure.error);
+        }
+    }
+    let mut lines = String::new();
+    for route in routes {
+        let coordinator = Mailbox::at(&route.effort);
+        let queued = coordinator
+            .lock()
+            .and_then(|_lock| coordinator.queued(COORDINATOR, &route.dispatch));
+        match queued {
+            Ok(messages) => {
+                for message in messages {
+                    lines.push_str(&json!({"worktree":route.path,"message":message}).to_string());
+                    lines.push('\n');
+                }
+            }
+            Err(error) => keep("read mail", error),
+        }
+    }
+    if !lines.is_empty() {
+        for (path, id, error) in import(machine, &lines)? {
+            let Some(route) = routes.iter().find(|route| route.path == path) else {
+                continue;
+            };
+            let coordinator = Mailbox::at(&route.effort);
+            let result = match error {
+                Some(error) => Err(format!("{path}: {error}")),
+                None => coordinator
+                    .lock()
+                    .and_then(|_lock| coordinator.mark_sent(&id)),
+            };
+            if let Err(error) = result {
+                keep("wg mail import", error);
+            }
+        }
+    }
+    problem.map_or(Ok(()), Err)
+}
+
+/// The path, message ID, and error of each imported line.
+type Imported = Vec<(String, String, Option<String>)>;
+
+fn import(machine: &HerdrMachine, lines: &str) -> std::result::Result<Imported, Failure> {
+    let output = call(
+        machine,
+        "wg mail import",
+        "wg mail import",
+        Some(lines),
+        LIMIT,
+        true,
+    )?;
+    Ok(json_lines(&output.stdout)
+        .filter_map(|line| {
+            Some((
+                line["worktree"].as_str()?.to_owned(),
+                line["id"].as_str()?.to_owned(),
+                line["error"].as_str().map(str::to_owned),
+            ))
+        })
+        .collect())
+}
+
+/// Save one job on the machine now. A restarted agent reads it with its first prompt.
+pub(super) fn deliver(machine: &HerdrMachine, path: &str, message: &Message) -> Result<()> {
+    let line = json!({"worktree":path,"message":message}).to_string();
+    let replies = import(machine, &line).map_err(|error| error.to_string())?;
+    match replies.iter().find(|(_, id, _)| *id == message.id) {
+        Some((_, _, None)) => Ok(()),
+        Some((_, _, Some(error))) => Err(format!("machine {}: {error}", machine.label)),
+        None => Err(format!(
+            "machine {}: the import of job {} is not confirmed",
+            machine.label, message.id
+        )),
+    }
+}
+
+/// Wake a worker with unread mail. The mail lock is free while the machine answers.
+pub(in crate::host) fn nudge(host: &dyn Host, route: &Route, now: i64) -> Result<()> {
+    let coordinator = Mailbox::at(&route.effort);
+    {
+        let _lock = coordinator.lock()?;
+        if coordinator
+            .remote_nudged_at(&route.dispatch)?
+            .is_some_and(|at| now.saturating_sub(at) < RETRY_SECONDS)
+            || !coordinator.unread_by(&route.dispatch, route.job.as_deref())?
+        {
+            return Ok(());
+        }
+    }
+    if !host.ready_for_input(&route.binding) {
+        return Ok(());
+    }
+    match host.prompt(&route.binding, super::nudge::WORKER_LINE) {
+        Outcome::Done(()) | Outcome::Unconfirmed(_, _) => {
+            let _lock = coordinator.lock()?;
+            coordinator.record_remote_nudge(&route.dispatch, now)
+        }
+        Outcome::Refused(_) => Ok(()),
+        Outcome::Unavailable(error) => Err(error.to_string()),
+    }
+}
+
+pub(super) fn record_nudge(effort: &Path, dispatch: &str) -> Result<()> {
+    let coordinator = Mailbox::at(effort);
+    let _lock = coordinator.lock()?;
+    coordinator.record_remote_nudge(dispatch, Utc::now().timestamp())
+}
+
+/// Save the receipt of a finished job: the head that the worker tested and its test record.
+/// `wg verify` uses it in place of the checkout, which is on the other machine.
+pub(crate) fn save_receipt(ctx: &Context<'_>, key: &str, message: &Message) -> Result<()> {
+    let km = ctx.km()?;
+    if label(&km["run"]["nodes"][key]).is_none() {
+        return Ok(());
+    }
+    let receipt = &message.body["receipt"];
+    let evidence = &receipt["evidence"];
+    if evidence["key"] == key {
+        let path = crate::state::files_for_write(ctx.dir)
+            .map_err(|e| e.to_string())?
+            .join("evidence")
+            .join(format!("{key}.json"));
+        machine::save_state(&path, evidence).map_err(|e| e.to_string())?;
+    }
+    ctx.change(key, "done", |row| {
+        row["receipt"] = json!({"head":receipt["head"],"clean":receipt["clean"]});
+        Ok(())
+    })
+}

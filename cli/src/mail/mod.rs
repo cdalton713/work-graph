@@ -62,6 +62,20 @@ enum Mail {
         #[arg(long)]
         body_file: PathBuf,
     },
+    /// Print the mail protocol number.
+    Version,
+    /// Print the outgoing mail of worker worktrees for a coordinator on another machine.
+    Export {
+        #[arg(long = "worktree", required = true)]
+        worktrees: Vec<PathBuf>,
+    },
+    /// Mark exported mail as sent.
+    Ack {
+        #[arg(required = true, value_name = "WORKTREE:ID")]
+        mail: Vec<String>,
+    },
+    /// Save mail from a coordinator on another machine: JSON lines on stdin.
+    Import,
 }
 
 pub fn command() -> Option<ExitCode> {
@@ -128,6 +142,13 @@ fn execute(verb: Mail) -> Result<(), String> {
             coordinator_keymap(&dir)?;
             crate::host::send_follow_up(&dir, &key, &subject, &body_file)
         }
+        Mail::Version => {
+            println!("{}", mailbox::PROTOCOL_VERSION);
+            Ok(())
+        }
+        Mail::Export { worktrees } => host::prepare::export(&worktrees),
+        Mail::Ack { mail } => host::prepare::ack(&mail),
+        Mail::Import => host::prepare::import(),
     }
 }
 
@@ -166,7 +187,7 @@ fn worker_command(send: Option<(Kind, String)>) -> Result<(), String> {
         let _lock = inbox.lock()?;
         let mut worker = Worker::at(&dir)?.ok_or("worker file was removed")?;
         if let Some((kind, body)) = send {
-            send_worker_mail(&inbox, &worker, kind, &body)?;
+            send_worker_mail(&dir, &inbox, &worker, kind, &body)?;
         } else {
             read_worker_mail(&dir, &inbox, &mut worker)?;
         }
@@ -193,7 +214,7 @@ fn read_worker_mail(dir: &Path, inbox: &Mailbox, worker: &mut Worker) -> Result<
             Kind::Job | Kind::FollowUp => {
                 let job: Job =
                     serde_json::from_value(msg.body.clone()).map_err(|e| e.to_string())?;
-                if job.protocol != 1
+                if job.protocol != mailbox::PROTOCOL_VERSION
                     || job.dispatch != worker.dispatch
                     || job.job != msg.id
                     || job.spec.parent() != Some(dir.join(".wg/specs").as_path())
@@ -239,6 +260,7 @@ fn read_worker_mail(dir: &Path, inbox: &Mailbox, worker: &mut Worker) -> Result<
 }
 
 fn send_worker_mail(
+    dir: &Path,
     inbox: &Mailbox,
     worker: &Worker,
     kind: Kind,
@@ -256,13 +278,13 @@ fn send_worker_mail(
     } else {
         mailbox::random_id()
     };
-    let message = Message::new(
-        id,
-        kind,
-        &worker.dispatch,
-        false,
-        json!({"job":job,"text":body}),
-    );
+    let mut content = json!({"job":job,"text":body});
+    if kind == Kind::WorkerDone
+        && let Some(receipt) = host::prepare::done_receipt(dir, &worker.node)?
+    {
+        content["receipt"] = receipt;
+    }
+    let message = Message::new(id, kind, &worker.dispatch, false, content);
     if inbox.enqueue(&message)? {
         println!("Queued mail {}", message.id);
     } else {

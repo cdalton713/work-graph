@@ -12,13 +12,24 @@ use wg::{
     host::{HOSTS, Outcome, Scope, WorkspaceParent, WorkspaceRequest, for_row},
 };
 
+#[test]
+fn herdr_runs_a_worker_on_another_machine() {
+    run_fixture("herdr_remote.py", &[]);
+}
+
 fn herdr_workers(part: &str) {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/cli-parity/herdr_workers.py");
+    run_fixture("herdr_workers.py", &[part]);
+}
+
+fn run_fixture(name: &str, args: &[&str]) {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/cli-parity")
+        .join(name);
     let output = Command::new("python3")
         .args(["-IB"])
         .arg(script)
         .arg(env!("CARGO_BIN_EXE_wg"))
-        .arg(part)
+        .args(args)
         .output()
         .unwrap();
     assert!(

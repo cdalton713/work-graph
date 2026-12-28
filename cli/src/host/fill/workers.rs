@@ -1,6 +1,6 @@
 use super::{
     mailbox::{self, FIRST_PROMPT, JobState, Kind, Mailbox, Unsettled, Worker, canonical},
-    nudge,
+    nudge, remote,
 };
 use crate::{
     host::{self, Context, FollowUp, Host, StartKind, StartRequest},
@@ -30,6 +30,16 @@ pub(in crate::host) fn start(
     {
         return Ok(0);
     }
+    if host.name() == "herdr"
+        && row["mail_start"].is_string()
+        && row["step"] == "agent"
+        && recover_start(ctx, key, command, row)?
+    {
+        return Ok(0);
+    }
+    if let Some(machine) = remote::of(ctx, row)? {
+        return start_remote(host, ctx, key, command, request, &machine);
+    }
     let dir = canonical(Path::new(field(row, "path")?))?;
     let effort = canonical(ctx.dir)?;
     let agent = field(row, "agent")?;
@@ -38,18 +48,7 @@ pub(in crate::host) fn start(
     let mut step = row["step"].as_str().unwrap_or_default();
 
     if saved.is_none() || !matches!(step, "trust" | "setup" | "agent") {
-        if saved.is_none() && row["fresh_worker"] == true && row["binding"]["pane"].is_string() {
-            host.stop_worker(&row["binding"])
-                .into_result()
-                .map_err(|e| e.to_string())?;
-        }
-        ctx.change(key, command, |row| {
-            row["mail_start"] = json!(dispatch);
-            row["dispatch"] = json!(dispatch);
-            row["mail_job"] = json!(dispatch);
-            row["step"] = json!("stage");
-            Ok(())
-        })?;
+        reserve_start(host, ctx, key, command, row, &dispatch, "stage")?;
         let worker = Worker {
             version: 1,
             host: host.name().into(),
@@ -68,13 +67,6 @@ pub(in crate::host) fn start(
         })?;
         step = "trust";
     }
-    if host.name() == "herdr"
-        && saved.is_some()
-        && step == "agent"
-        && recover_start(ctx, key, command, row)?
-    {
-        return Ok(0);
-    }
     if step == "trust" {
         host.trust_worker(agent, &dir)?;
         set_step(ctx, key, command, "setup")?;
@@ -91,6 +83,75 @@ pub(in crate::host) fn start(
     let km = ctx.km()?;
     let row = &km["run"]["nodes"][key];
     let binding = start_agent(host, row["binding"].clone(), row, &dir, request.title)?;
+    settle_start(ctx, key, command, &dispatch, Some(binding), None)?;
+    Ok(0)
+}
+
+/// Stop the worker that this start replaces, and save the ID of the new one before any effect.
+fn reserve_start(
+    host: &(impl Host + ?Sized),
+    ctx: &Context<'_>,
+    key: &str,
+    command: &str,
+    row: &Value,
+    dispatch: &str,
+    step: &str,
+) -> Result<()> {
+    if row["mail_start"].is_null()
+        && row["fresh_worker"] == true
+        && row["binding"]["pane"].is_string()
+    {
+        host.stop_worker(&row["binding"])
+            .into_result()
+            .map_err(|e| e.to_string())?;
+    }
+    ctx.change(key, command, |row| {
+        row["mail_start"] = json!(dispatch);
+        row["dispatch"] = json!(dispatch);
+        row["mail_job"] = json!(dispatch);
+        row["step"] = json!(step);
+        Ok(())
+    })
+}
+
+/// Start a worker on another machine. One command there does the checkout, setup, trust, and
+/// mail steps, and it can run again after a lost reply. Then herdr opens the agent there.
+fn start_remote(
+    host: &(impl Host + ?Sized),
+    ctx: &Context<'_>,
+    key: &str,
+    command: &str,
+    request: &StartRequest<'_>,
+    machine: &crate::state::HerdrMachine,
+) -> Result<u8> {
+    let saved = request.row["mail_start"].as_str();
+    let dispatch = saved.map_or_else(|| host.agent_name("worker", key), str::to_owned);
+    if saved.is_none() || request.row["step"] != "agent" {
+        reserve_start(host, ctx, key, command, request.row, &dispatch, "prepare")?;
+        let row = ctx.km()?["run"]["nodes"][key].clone();
+        let setup = matches!(request.kind, StartKind::Dispatch);
+        let receipt = remote::prepare(ctx, key, machine, &row, request.spec, host.name(), setup)?;
+        // The other machine resolved the links in its path.
+        ctx.change(key, command, |row| {
+            row["path"] = json!(receipt.path);
+            row["step"] = json!("workspace");
+            Ok(())
+        })?;
+        let row = ctx.km()?["run"]["nodes"][key].clone();
+        let binding = host.mail_binding(&row, &dispatch)?;
+        remote::record_nudge(&canonical(ctx.dir)?, &dispatch)?;
+        ctx.change(key, command, |row| {
+            row["binding"] = binding;
+            row["step"] = json!("agent");
+            Ok(())
+        })?;
+    }
+    let km = ctx.km()?;
+    let row = &km["run"]["nodes"][key];
+    let mut binding = row["binding"].clone();
+    binding["ssh_alias"] = json!(machine.ssh);
+    let path = Path::new(field(row, "path")?);
+    let binding = start_agent(host, binding, row, path, request.title)?;
     settle_start(ctx, key, command, &dispatch, Some(binding), None)?;
     Ok(0)
 }
@@ -253,7 +314,10 @@ pub(crate) fn finish_receipt(ctx: &Context<'_>, key: &str, command: &str) -> Res
     let row = &km["run"]["nodes"][key];
     let dispatch = field(row, "dispatch")?;
     let id = field(&km["nodes"][key], "id")?;
-    let path = field(row, "path")?;
+    let path = match remote::label(row) {
+        Some(machine) => format!("{machine}:{}", field(row, "path")?),
+        None => field(row, "path")?.to_owned(),
+    };
     let job = field(row, "job")?;
     let marker_id = row["mail_claim"]
         .as_str()
@@ -300,6 +364,10 @@ pub(crate) fn resume_herdr_worker(
     }
     // The first job of a worker has no earlier agent to replace: the start repeats itself.
     if pending && row["mail_pending"].is_null() {
+        // Before this step, no agent exists that can finish the job.
+        if row["step"] != "agent" {
+            return Ok(false);
+        }
         let Some(done) = unsettled(ctx, row)? else {
             return Ok(false);
         };
@@ -317,9 +385,19 @@ pub(crate) fn resume_herdr_worker(
     Ok(recovered)
 }
 
-/// The result of the current job that `wg done` has not settled.
+/// The result of the current job that `wg done` has not settled. It can wait in the outbox on
+/// another machine: without the answer of that machine, no decision is safe.
 fn unsettled(ctx: &Context<'_>, row: &Value) -> Result<Option<Unsettled>> {
-    mailbox::unsettled_completion(ctx.dir, row)
+    let found = mailbox::unsettled_completion(ctx.dir, row)?;
+    if found.is_none()
+        && let Some(machine) = remote::of(ctx, row)?
+        && let Some(route) = remote::Route::new(&canonical(ctx.dir)?, row)
+    {
+        remote::exchange(&machine, &[route])
+            .map_err(|failure| format!("machine {}: {failure}", machine.label))?;
+        return mailbox::unsettled_completion(ctx.dir, row);
+    }
+    Ok(found)
 }
 
 /// A finished job never starts again. Record what an interrupted command left open, so that
@@ -398,6 +476,8 @@ fn restart_if_dead(
             .ok_or("the run row names no job")
     };
     let dispatch = field(row, "dispatch")?;
+    let effort = canonical(ctx.dir)?;
+    let machine = remote::of(ctx, row)?;
     let lease = || match (command, spec) {
         ("dispatch", None) => ctx.lease(&ctx.km()?, key),
         _ => Ok(()),
@@ -415,10 +495,22 @@ fn restart_if_dead(
     } else {
         None
     };
-    let effort = canonical(ctx.dir)?;
-    let dir = canonical(Path::new(field(row, "path")?))?;
-    crate::workflow::settings::safe_target(&dir, ".wg/").map_err(|error| error.to_string())?;
+    let dir = Path::new(field(row, "path")?);
+    let dir = match &machine {
+        Some(_) => dir.to_path_buf(),
+        None => canonical(dir)?,
+    };
+    if machine.is_none() {
+        crate::workflow::settings::safe_target(&dir, ".wg/").map_err(|error| error.to_string())?;
+    }
     let inbox = Mailbox::at(&dir);
+    let was_read = |id: &str| {
+        let receipt = format!("r-{id}");
+        match &machine {
+            Some(_) => Mailbox::at(&effort).has_received(&receipt),
+            None => inbox.sent_or_queued(&receipt),
+        }
+    };
     let reserve = || -> Result<(String, PathBuf)> {
         // A starting row without a reservation still names the job before this one.
         let replay = mailbox::current_job(row)
@@ -427,7 +519,7 @@ fn restart_if_dead(
         // Keep unread mail idempotent. Reissue read mail under a new job ID so
         // the replacement can read it and a late result cannot settle it.
         let id = match replay {
-            Some(id) if !inbox.sent_or_queued(&format!("r-{id}"))? => id.to_owned(),
+            Some(id) if !was_read(id)? => id.to_owned(),
             _ => mailbox::random_id(),
         };
         let source = match spec {
@@ -435,13 +527,17 @@ fn restart_if_dead(
             None => {
                 let job = replay.ok_or("no saved job to restart")?;
                 let saved = dir.join(".wg/specs").join(format!("{job}.md"));
-                if saved.is_file() {
+                if machine.is_none() && saved.is_file() {
                     saved
                 } else {
-                    let kind = field(row, "job")?;
-                    crate::state::files(&effort)
-                        .join("specs")
-                        .join(format!("{key}-{kind}.md"))
+                    let specs = crate::state::files(&effort).join("specs");
+                    let follow_up = specs.join(format!("{key}-{}.md", field(row, "job")?));
+                    // The first job of a dispatch has the spec of the node.
+                    if machine.is_some() && !follow_up.is_file() {
+                        specs.join(format!("{key}.md"))
+                    } else {
+                        follow_up
+                    }
                 }
             }
         };
@@ -462,8 +558,9 @@ fn restart_if_dead(
     };
     lease()?;
     // The worker can finish between the first check and its exit. It writes its result under
-    // this lock, so none can arrive between the second check and the new job ID.
-    let lock = inbox.lock()?;
+    // this lock, so none can arrive between the second check and the new job ID. The mailbox of
+    // another machine has no lock here: a result that arrives after the check is superseded.
+    let lock = machine.is_none().then(|| inbox.lock()).transpose()?;
     if let Some(done) = unsettled(ctx, row)? {
         drop(lock);
         return if record_finished(ctx, key, command, row, &done)? {
@@ -480,10 +577,16 @@ fn restart_if_dead(
     } else {
         reserve()?
     };
-    bound_worker(host, &dir, &effort, key, dispatch)?;
-    let message = mailbox::write_job(&dir, &spec, &id, dispatch, Kind::Job)?;
-    inbox.receive(&message)?;
-    inbox.record_nudge(Utc::now().timestamp())?;
+    if let Some(machine) = &machine {
+        let message = remote::job(ctx, key, row, &spec, &id, Kind::Job)?;
+        remote::deliver(machine, field(row, "path")?, &message)?;
+        remote::record_nudge(&effort, dispatch)?;
+    } else {
+        bound_worker(host, &dir, &effort, key, dispatch)?;
+        let message = mailbox::write_job(&dir, &spec, &id, dispatch, Kind::Job)?;
+        inbox.receive(&message)?;
+        inbox.record_nudge(Utc::now().timestamp())?;
+    }
     drop(lock);
     if let Some(binding) = restarted {
         settle_start(ctx, key, command, dispatch, Some(binding), Some(&id))?;
@@ -497,6 +600,9 @@ fn restart_if_dead(
     );
     let mut binding = row["binding"].clone();
     binding["restart_job"] = json!(id);
+    if let Some(machine) = &machine {
+        binding["ssh_alias"] = json!(machine.ssh);
+    }
     let binding = start_agent(host, binding, row, &dir, &title)?;
     settle_start(ctx, key, command, dispatch, Some(binding), Some(&id))?;
     Ok(true)
@@ -530,7 +636,6 @@ fn queue_follow_up(
     let effort = canonical(ctx.dir)?;
     let km = ctx.km()?;
     let row = &km["run"]["nodes"][key];
-    let dir = canonical(Path::new(field(row, "path")?))?;
     let reserved = mailbox::current_job(row).filter(|job| job.state == JobState::Pending);
     let id = if let Some(job) = reserved {
         job.id.to_owned()
@@ -545,7 +650,13 @@ fn queue_follow_up(
         id
     };
     let coordinator = Mailbox::at(&effort);
-    {
+    if remote::label(row).is_some() {
+        // The sender imports it on the machine, with the files that the job needs there.
+        let message = remote::job(ctx, key, row, spec, &id, Kind::FollowUp)?;
+        let _lock = coordinator.lock()?;
+        coordinator.enqueue(&message)?;
+    } else {
+        let dir = canonical(Path::new(field(row, "path")?))?;
         let _lock = coordinator.lock()?;
         bound_worker(host, &dir, &effort, key, dispatch)?;
         let message = mailbox::write_job(&dir, spec, &id, dispatch, Kind::FollowUp)?;
@@ -618,6 +729,7 @@ pub(crate) fn watch_mail(host: &dyn Host, effort: &Path, km: &Value) -> Result<(
     let now = Utc::now().timestamp();
     for (store, _, row) in host::rows(km) {
         if store == host.name()
+            && remote::label(row).is_none()
             && let (Some(path), Some(dispatch)) = (row["path"].as_str(), row["dispatch"].as_str())
             && row["binding"].is_object()
         {

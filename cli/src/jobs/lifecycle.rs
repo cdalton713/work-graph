@@ -408,6 +408,9 @@ pub(super) fn done(
     {
         return Err(format!("{k}: job {}: {}", job.id, job.state.refusal()));
     }
+    if let Some(effect) = &effect {
+        crate::host::remote::save_receipt(ctx, k, &effect.message)?;
+    }
     let result = finish_job(
         ctx,
         k,
@@ -546,7 +549,8 @@ fn finish_job(
                 .split_once("::")
                 .map(|(_, p)| Path::new(p))
         })
-        .filter(|p| !p.as_os_str().is_empty());
+        .filter(|p| !p.as_os_str().is_empty())
+        .filter(|_| crate::host::remote::label(row).is_none());
     let gh_dir = cwd.unwrap_or(ctx.dir);
     let pr = if let Some(pr) = row["pr"].as_str() {
         pr.to_owned()

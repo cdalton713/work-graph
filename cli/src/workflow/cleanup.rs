@@ -180,6 +180,15 @@ fn cleanup(
         {
             continue;
         }
+        if let (Some(machine), Some(path)) = (crate::host::remote::label(row), row["path"].as_str())
+        {
+            eprintln!(
+                "warning: {k}: worktree {path} is on {machine}: remove it there, then run wg run set {} {k} worktree_removed=yes",
+                crate::jobs::launch::quote(&dir.to_string_lossy())
+            );
+            kept += 1;
+            continue;
+        }
         let id = row["worktree"].as_str();
         let path = row["path"].as_str().map(Path::new);
         if id.is_none() && path.is_none() {

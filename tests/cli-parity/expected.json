@@ -72,6 +72,7 @@
     "--agent",
     "--effort",
     "--help",
+    "--machine",
     "--model",
     "--run",
     "--worktree",

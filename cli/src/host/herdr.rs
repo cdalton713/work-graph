@@ -21,7 +21,7 @@ use std::{
 const NAME: &str = "herdr";
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 mod sender;
-pub(crate) use sender::{diagnostics, run_sender, sender_health};
+pub(crate) use sender::{RemoteWorker, diagnostics, remote_worker, run_sender, sender_health};
 pub(super) const ENTRY: HostEntry = HostEntry {
     name: NAME,
     detect: || env::var_os("HERDR_ENV").is_some_and(|flag| flag == "1"),
@@ -126,12 +126,18 @@ impl Target {
             return String::from_utf8(output.stdout).map_err(Error::unavailable);
         }
         let reply: Value = serde_json::from_slice(&output.stderr).map_err(|_| {
-            Error::unavailable(format!(
+            let detail = format!(
                 "herdr {} {}: {}",
                 args[0],
                 args[1],
                 machine::process_error(&output)
-            ))
+            );
+            // A connection can end after the other machine did the work.
+            if mutation && matches!(self, Self::Machine(_)) {
+                Error::Unconfirmed(detail, None)
+            } else {
+                Error::unavailable(detail)
+            }
         })?;
         let error = &reply["error"];
         let code = field(error, "code")?;
@@ -570,7 +576,20 @@ impl Host for Herdr {
 
     fn mail_binding(&self, row: &Value, name: &str) -> std::result::Result<Value, String> {
         let path = Path::new(row["path"].as_str().ok_or("no worktree path")?);
-        workspace_binding(path, name, &session())
+        let Some(label) = super::remote::label(row) else {
+            return workspace_binding(path, name, &session());
+        };
+        let machine = self
+            .resolve_machine(label)
+            .into_result()
+            .map_err(|e| e.to_string())?;
+        // The path belongs to that machine, so it is compared as text.
+        let mut binding = workspace_in(&Target::Machine(label.into()), path, name, |candidate| {
+            candidate == path
+        })?;
+        binding["herdr_session"] = json!(machine["session"].as_str().unwrap_or("default"));
+        binding["herdr_machine"] = json!(label);
+        Ok(binding)
     }
 
     fn install_schedule(
@@ -623,7 +642,7 @@ impl Host for Herdr {
         super::fill::trust::arguments(kind, path, None).map(|_| ())
     }
 
-    fn setup_worker(&self, path: &Path, name: &str) -> std::result::Result<(), String> {
+    fn setup_worker(&self, path: &Path, name: &str) -> std::result::Result<bool, String> {
         Error::outcome(startup::setup::run(path, name))
             .into_result()
             .map_err(|e| e.to_string())
@@ -799,19 +818,18 @@ impl Host for Herdr {
     }
 
     fn resolve_machine(&self, label: &str) -> Outcome<Value> {
-        Error::outcome((|| {
-            let list = Target::caller().read(&["machine", "list", "--json"])?;
-            let Some(machine) = list
-                .as_array()
-                .ok_or_else(|| Error::unavailable("invalid herdr machine list"))?
-                .iter()
-                .find(|machine| machine["label"] == label || machine["id"] == label)
-            else {
-                return Err(Error::Refused(format!("unknown herdr machine {label}")));
-            };
-            Ok(machine.clone())
-        })())
+        Error::outcome(find_machine(label))
     }
+}
+
+fn find_machine(label: &str) -> Result<Value> {
+    let list = Target::caller().read(&["machine", "list", "--json"])?;
+    list.as_array()
+        .ok_or_else(|| Error::unavailable("invalid herdr machine list"))?
+        .iter()
+        .find(|machine| machine["label"] == label || machine["id"] == label)
+        .cloned()
+        .ok_or_else(|| Error::Refused(format!("unknown herdr machine {label}")))
 }
 
 pub(super) fn workspace_binding(
@@ -820,18 +838,33 @@ pub(super) fn workspace_binding(
     session: &str,
 ) -> std::result::Result<Value, String> {
     let path = path.canonicalize().map_err(|e| e.to_string())?;
-    let target = Target::Session(session.to_owned());
-    let lookup = Error::outcome(workspaces(&target, &path))
+    let mut binding = workspace_in(
+        &Target::Session(session.to_owned()),
+        &path,
+        name,
+        |candidate| {
+            candidate
+                .canonicalize()
+                .is_ok_and(|candidate| candidate == path)
+        },
+    )?;
+    binding["herdr_session"] = json!(session);
+    Ok(binding)
+}
+
+/// Find the open workspace of a worktree, or create one.
+fn workspace_in(
+    target: &Target,
+    path: &Path,
+    name: &str,
+    same: impl Fn(&Path) -> bool,
+) -> std::result::Result<Value, String> {
+    let lookup = Error::outcome(workspaces(target, path))
         .into_result()
         .map_err(|e| e.to_string())?;
     let workspace = if let Some(workspace) = lookup.into_iter().find(|workspace| {
         !machine::text(&workspace.details["id"]).starts_with("path:")
-            && workspace
-                .local_path
-                .as_ref()
-                .and_then(|p| p.canonicalize().ok())
-                .as_ref()
-                == Some(&path)
+            && workspace.local_path.as_deref().is_some_and(&same)
     }) {
         workspace.details["id"].clone()
     } else {
@@ -852,5 +885,5 @@ pub(super) fn workspace_binding(
     if !workspace.is_string() {
         return Err("herdr did not confirm a workspace".into());
     }
-    Ok(json!({"host":NAME,"herdr_session":session,"agent_name":name,"workspace":workspace}))
+    Ok(json!({"host":NAME,"agent_name":name,"workspace":workspace}))
 }

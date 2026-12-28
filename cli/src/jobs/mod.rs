@@ -27,6 +27,9 @@ enum Job {
         key: String,
         #[command(flatten)]
         agent: launch::Agent,
+        /// The herdr machine that runs the worker (default: agents.worker.machine in plan.json).
+        #[arg(long, conflicts_with = "worktree")]
+        machine: Option<String>,
         #[arg(long, conflicts_with = "run")]
         worktree: Option<PathBuf>,
         #[arg(long)]
@@ -139,10 +142,18 @@ fn execute(job: Job) -> Result<u8, String> {
         Job::Dispatch {
             key,
             agent,
+            machine,
             worktree,
             run,
             ..
-        } => launch::dispatch(&ctx, key, agent, worktree.as_deref(), *run),
+        } => launch::dispatch(
+            &ctx,
+            key,
+            agent,
+            machine.as_deref(),
+            worktree.as_deref(),
+            *run,
+        ),
         Job::Claim {
             key,
             job,
@@ -228,7 +239,7 @@ fn output(cmd: &mut Command) -> Result<String, String> {
     }
     Ok(String::from_utf8_lossy(&r.stdout).trim().to_owned())
 }
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     output(Command::new("git").current_dir(dir).args(args))
 }
 fn list(v: &Value) -> Result<&Vec<Value>, String> {

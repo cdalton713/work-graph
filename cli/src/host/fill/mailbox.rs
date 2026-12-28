@@ -10,6 +10,8 @@ use std::{
 };
 
 pub(crate) const COORDINATOR: &str = "coordinator";
+/// `wg mail version` prints this number. Two machines exchange mail only when it is the same.
+pub(crate) const PROTOCOL_VERSION: u8 = 1;
 pub(super) const PROTOCOL: &str =
     include_str!("../../../../skills/work-graph/references/worker-protocol.md");
 pub(super) const FIRST_PROMPT: &str = "wg: new job (work-graph worker protocol). Run wg mail read.";
@@ -218,6 +220,51 @@ pub(crate) struct Job {
     pub spec: PathBuf,
 }
 
+/// The files that a job needs on a machine without the plan worktree. They travel in the body of
+/// the job message, and the import writes them before it saves the message.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct JobFiles {
+    pub spec: String,
+    pub plan: PlanCopy,
+}
+
+/// The plan and run row of one node, for the `wg` commands of its worker's push checks.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct PlanCopy {
+    pub key: String,
+    pub plan: Value,
+    pub keymap: Value,
+    pub dispatch_spec: Option<String>,
+}
+
+impl PlanCopy {
+    /// The plan directory of a worker worktree on another machine. It is inside `.wg`, so that
+    /// Git ignores it and `wg` does not change `.gitignore` for it.
+    pub(crate) fn dir(worktree: &Path) -> PathBuf {
+        worktree.join(".wg/plan")
+    }
+
+    pub(super) fn save(&self, worktree: &Path) -> Result<()> {
+        if Path::new(&self.key)
+            .file_name()
+            .and_then(|name| name.to_str())
+            != Some(&*self.key)
+        {
+            return Err(format!("invalid key {}", self.key));
+        }
+        let folder = Self::dir(worktree).join(".wg");
+        save(&folder.join("plan.json"), &self.plan)?;
+        save(&folder.join("keymap.json"), &self.keymap)?;
+        if let Some(spec) = &self.dispatch_spec {
+            crate::jobs::launch::write_spec(
+                &folder.join("specs").join(format!("{}.md", self.key)),
+                spec,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Effect {
@@ -292,6 +339,67 @@ impl Mailbox {
             return Err(format!("invalid mail id {id}"));
         }
         Ok(self.0.join(folder).join(format!("{id}.json")))
+    }
+
+    fn has(&self, folder: &str, id: &str) -> Result<bool> {
+        self.file(folder, id)?
+            .try_exists()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether the message is in the inbox. For a worker on another machine, its read
+    /// receipt in the coordinator inbox shows that it read a job.
+    pub(crate) fn has_received(&self, id: &str) -> Result<bool> {
+        self.has("in", id)
+    }
+
+    /// The outgoing messages from one sender to one recipient, oldest first.
+    pub(super) fn queued(&self, from: &str, to: &str) -> Result<Vec<Message>> {
+        let mut messages = self.messages("out")?;
+        messages.retain(|message| message.from == from && message.to == to);
+        Ok(messages)
+    }
+
+    /// Move a delivered message out of the outbox. A repeated call has no effect.
+    pub(super) fn mark_sent(&self, id: &str) -> Result<()> {
+        if !self.has("out", id)? {
+            return if self.has("sent", id)? {
+                Ok(())
+            } else {
+                Err(format!("mail {id} is not in the outbox"))
+            };
+        }
+        fs::create_dir_all(self.0.join("sent")).map_err(|e| e.to_string())?;
+        fs::rename(self.file("out", id)?, self.file("sent", id)?).map_err(|e| e.to_string())
+    }
+
+    /// Whether a worker on another machine has delivered mail with no read receipt.
+    /// The start saves the first job on that machine directly, so `job` names it.
+    pub(super) fn unread_by(&self, dispatch: &str, job: Option<&str>) -> Result<bool> {
+        if let Some(job) = job
+            && !self.has("out", job)?
+            && !self.has_received(&format!("r-{job}"))?
+        {
+            return Ok(true);
+        }
+        for message in self.messages("sent")? {
+            if message.to == dispatch
+                && message.kind.gets_read_receipt()
+                && !self.has_received(&format!("r-{}", message.id))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The time of the last nudge of a worker on another machine.
+    pub(super) fn remote_nudged_at(&self, dispatch: &str) -> Result<Option<i64>> {
+        read(&self.0.join(format!("nudged_at-{dispatch}.json")))
+    }
+
+    pub(super) fn record_remote_nudge(&self, dispatch: &str, at: i64) -> Result<()> {
+        save(&self.0.join(format!("nudged_at-{dispatch}.json")), &at)
     }
 
     fn messages(&self, folder: &str) -> Result<Vec<Message>> {
@@ -392,14 +500,7 @@ impl Mailbox {
     }
 
     pub(crate) fn sent_or_queued(&self, id: &str) -> Result<bool> {
-        Ok(self
-            .file("out", id)?
-            .try_exists()
-            .map_err(|e| e.to_string())?
-            || self
-                .file("sent", id)?
-                .try_exists()
-                .map_err(|e| e.to_string())?)
+        Ok(self.has("out", id)? || self.has("sent", id)?)
     }
 
     pub(crate) fn enqueue(&self, message: &Message) -> Result<bool> {
@@ -411,15 +512,11 @@ impl Mailbox {
     }
 
     pub(crate) fn receive(&self, message: &Message) -> Result<()> {
-        let path = self.file("in", &message.id)?;
-        if !path.try_exists().map_err(|e| e.to_string())?
-            && !self
-                .file("sent", &message.id)?
-                .try_exists()
-                .map_err(|e| e.to_string())?
+        if !self.has_received(&message.id)?
+            && !self.has("sent", &message.id)?
             && !self.handled()?.contains_key(&message.id)
         {
-            save(&path, message)?;
+            save(&self.file("in", &message.id)?, message)?;
         }
         Ok(())
     }
@@ -432,9 +529,7 @@ impl Mailbox {
             if !receive(&message)? {
                 continue;
             }
-            let sent = self.file("sent", &message.id)?;
-            fs::create_dir_all(self.0.join("sent")).map_err(|e| e.to_string())?;
-            fs::rename(self.file("out", &message.id)?, sent).map_err(|e| e.to_string())?;
+            self.mark_sent(&message.id)?;
         }
         Ok(())
     }
@@ -537,6 +632,7 @@ pub(crate) fn deliver_pending(effort: &Path, km: &Value, host: &str) -> Result<(
     let mut workers = BTreeMap::new();
     for (store, node, row) in super::super::rows(km) {
         if store == host
+            && row["machine"].is_null()
             && let (Some(dispatch), Some(path)) = (row["dispatch"].as_str(), row["path"].as_str())
             && Path::new(path).is_dir()
             && let Some(worker) = Worker::at(Path::new(path))?
@@ -574,6 +670,7 @@ pub(crate) fn deliver_pending(effort: &Path, km: &Value, host: &str) -> Result<(
     Ok(())
 }
 
+/// Save the spec of a job in the worktree and build the message that names it.
 pub(super) fn write_job(
     dir: &Path,
     source: &Path,
@@ -581,6 +678,15 @@ pub(super) fn write_job(
     dispatch: &str,
     kind: Kind,
 ) -> Result<Message> {
+    // A retry can run after its source file is gone.
+    if !dir.join(".wg/specs").join(format!("{id}.md")).is_file() {
+        let body = fs::read_to_string(source).map_err(|e| e.to_string())?;
+        write_job_text(dir, &body, id)?;
+    }
+    Ok(job_message(dir, id, dispatch, kind))
+}
+
+pub(super) fn write_job_text(dir: &Path, body: &str, id: &str) -> Result<()> {
     if !valid_id(id) {
         return Err(format!("invalid job id {id}"));
     }
@@ -588,28 +694,31 @@ pub(super) fn write_job(
     let spec = folder.join(format!("{id}.md"));
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     if !spec.try_exists().map_err(|e| e.to_string())? {
-        let body = fs::read_to_string(source).map_err(|e| e.to_string())?;
         let body = body
             .strip_prefix(PROTOCOL)
             .and_then(|body| body.strip_prefix("\n\n"))
-            .unwrap_or(&body);
+            .unwrap_or(body);
         let file = tempfile::NamedTempFile::new_in(&folder).map_err(|e| e.to_string())?;
         fs::write(file.path(), format!("{PROTOCOL}\n\n{body}")).map_err(|e| e.to_string())?;
         file.as_file().sync_all().map_err(|e| e.to_string())?;
         file.persist_noclobber(&spec).map_err(|e| e.to_string())?;
     }
-    Ok(Message::new(
+    Ok(())
+}
+
+pub(super) fn job_message(dir: &Path, id: &str, dispatch: &str, kind: Kind) -> Message {
+    Message::new(
         id.into(),
         kind,
         dispatch,
         true,
         json!(Job {
-            protocol: 1,
+            protocol: PROTOCOL_VERSION,
             job: id.into(),
             dispatch: dispatch.into(),
-            spec
+            spec: dir.join(".wg/specs").join(format!("{id}.md")),
         }),
-    ))
+    )
 }
 
 /// The `worker_done` for the row's pending or adopted job that the worker has
@@ -617,9 +726,12 @@ pub(super) fn write_job(
 pub(crate) fn unsettled_completion(effort: &Path, row: &Value) -> Result<Option<Unsettled>> {
     // Delivery copies the message to the coordinator inbox before it moves it
     // out of the worker outbox, so this order cannot miss a moving message.
+    // The outbox on another machine reaches the coordinator inbox by the mail exchange only.
     let queued = match row["path"].as_str() {
-        Some(path) => current_done(Mailbox::at(Path::new(path)).messages("out")?, row, |_| true),
-        None => None,
+        Some(path) if row["machine"].is_null() => {
+            current_done(Mailbox::at(Path::new(path)).messages("out")?, row, |_| true)
+        }
+        _ => None,
     };
     match queued {
         Some(done) => Ok(Some(done)),

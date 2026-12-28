@@ -4,13 +4,14 @@ use serde_json::Value;
 use std::path::Path;
 
 pub(super) const RETRY_SECONDS: i64 = 120;
+pub(super) const WORKER_LINE: &str = "wg: new mail. Run wg mail read.";
 
-pub(super) enum Target<'a> {
+pub(in crate::host) enum Target<'a> {
     Coordinator,
     Worker(&'a Path, &'a str),
 }
 
-pub(super) fn nudge(
+pub(in crate::host) fn nudge(
     host: &(impl Host + ?Sized),
     effort: &Path,
     target: Target<'_>,
@@ -53,7 +54,7 @@ pub(super) fn nudge(
         };
         if unread && host.ready_for_input(binding) {
             let line = if matches!(target, Target::Worker(..)) {
-                "wg: new mail. Run wg mail read.".into()
+                WORKER_LINE.into()
             } else {
                 format!(
                     "wg: new mail. Run wg next {}.",

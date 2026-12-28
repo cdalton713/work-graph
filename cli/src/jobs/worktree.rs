@@ -152,7 +152,7 @@ pub(super) fn names(
     .to_owned();
     let spike = node["kind"] == "spike";
     let sync = node["role"] == "sync";
-    let hotfix = node["role"] == "hotfix" && ctx.plan["effort"]["stacked_hotfix"] != true;
+    let hotfix = hotfix(ctx, node);
     let part = under_core(ctx.plan, node)?;
     let km = crate::host::view(km);
     let place = place(ctx.plan, &km["run"]["nodes"], &sibling(ctx.plan, node)?)?;
@@ -219,7 +219,7 @@ pub(super) fn names(
         parent,
         lower,
         target,
-        track: !spike && !hotfix && !sync,
+        track: stacked(ctx, node),
         display: if spike {
             title(&format!("{place} spike {key}"))
         } else if sync {
@@ -360,7 +360,30 @@ pub(super) fn check(ctx: &Context, path: &Path, n: &Names) -> Result<(), String>
 pub(super) fn tracked(path: &Path, n: &Names) -> bool {
     !n.track || metadata(path, &n.branch)["parentBranchName"] == n.parent
 }
-pub(super) fn fetch_shared_parent(dir: &Path, branch: &str) -> Result<(), String> {
+/// Track the branch of a worktree on its stax parent, when it is not tracked there yet.
+pub(crate) fn track(path: &Path, branch: &str, parent: &str) -> Result<(), String> {
+    let done = || metadata(path, branch)["parentBranchName"] == parent;
+    if done() {
+        return Ok(());
+    }
+    output(
+        Command::new("st")
+            .current_dir(path)
+            .args(["branch", "track", "--parent", parent]),
+    )?;
+    if !done() {
+        return Err("stax did not track the branch on its parent".into());
+    }
+    Ok(())
+}
+/// Whether stax tracks the branch of this node: not for a spike, a sync, or a hotfix.
+pub(crate) fn stacked(ctx: &Context, node: &Value) -> bool {
+    node["kind"] != "spike" && node["role"] != "sync" && !hotfix(ctx, node)
+}
+fn hotfix(ctx: &Context, node: &Value) -> bool {
+    node["role"] == "hotfix" && ctx.plan["effort"]["stacked_hotfix"] != true
+}
+pub(crate) fn fetch_shared_parent(dir: &Path, branch: &str) -> Result<(), String> {
     let reference = format!("refs/heads/{branch}");
     git(dir, &["check-ref-format", &reference])?;
     if git(dir, &["show-ref", "--verify", "--quiet", &reference]).is_ok() {
@@ -490,15 +513,8 @@ pub(super) fn prepare(ctx: &Context, k: &str, n: &Names) -> Result<(), String> {
             .into_result()
             .map_err(|err| err.to_string())?;
     }
-    if !tracked(&path, n) {
-        output(
-            Command::new("st")
-                .current_dir(&path)
-                .args(["branch", "track", "--parent", &n.parent]),
-        )?;
-    }
-    if !tracked(&path, n) {
-        return Err("stax did not track the branch on its parent".into());
+    if n.track {
+        track(&path, &n.branch, &n.parent)?;
     }
     Ok(())
 }
@@ -578,16 +594,8 @@ pub(super) fn prepare_hosted(ctx: &Context, key: &str, names: &Names) -> Result<
         .canonicalize()
         .map_err(|e| e.to_string())?;
     check(ctx, &path, names)?;
-    if !tracked(&path, names) {
-        output(Command::new("st").current_dir(&path).args([
-            "branch",
-            "track",
-            "--parent",
-            &names.parent,
-        ]))?;
-    }
-    if !tracked(&path, names) {
-        return Err("stax did not track the branch on its parent".into());
+    if names.track {
+        track(&path, &names.branch, &names.parent)?;
     }
     ctx.change(key, "dispatch", |row| {
         row["worktree"] = tree["id"].clone();

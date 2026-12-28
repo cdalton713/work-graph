@@ -91,10 +91,11 @@ pub(super) fn run(
         scope = "full";
         if !full {
             let km = crate::state::load_keymap(dir).map_err(|e| e.to_string())?;
-            let lower = km["run"]["nodes"][key]["lower"]
+            let lower = crate::host::view(&km)["run"]["nodes"][key]["lower"]
                 .as_str()
+                .map(str::to_owned)
                 .ok_or_else(|| format!("{key}: missing run field lower"))?;
-            let oid = git(cwd, &["merge-base", lower, "HEAD"])?;
+            let oid = git(cwd, &["merge-base", &lower, "HEAD"])?;
             if !git(cwd, &["diff", "--name-only", &oid, "HEAD"])?
                 .lines()
                 .any(|f| f.starts_with(".moon/") || (!f.contains('/') && !f.ends_with(".md")))

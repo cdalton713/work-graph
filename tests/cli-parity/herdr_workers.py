@@ -177,6 +177,16 @@ def check(root, binary, settings, part):
             return message["id"]
 
         def session_restart():
+            # Without a test command in the plan, the evidence reads the branch below from the row.
+            settings_before = read(config)
+            write(config, dict(settings_before, test_runner={"run": ["/bin/echo"], "suite": ["suite"]}))
+            (fixture.work / "file.txt").write_text("change\n")
+            fixture.git("add", "file.txt")
+            fixture.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "add a file")
+            run("evidence", fixture.core, "a", worker=True)
+            assert read(fixture.core / ".wg/evidence/a.json")["command"] == ["/bin/echo", "suite"]
+            write(config, settings_before)
 
             run("done", fixture.core, "a", "--failed", "Try another review.")
             work.write_text("Use the live agent.\n")

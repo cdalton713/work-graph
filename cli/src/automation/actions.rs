@@ -552,13 +552,25 @@ impl Actions {
                     ),
                 )
             } else if row["state"] == "running" {
-                let detail = format!(
+                use crate::host::RemoteWorker;
+                let mut detail = format!(
                     "job={} dispatch={}",
                     row["job"].as_str().unwrap_or("?"),
                     row["dispatch"].as_str().unwrap_or("?")
                 );
-                let exited =
-                    row["host"] == "herdr" && crate::host::herdr_worker_live(row) == Ok(false);
+                let remote = crate::host::remote_worker(row);
+                if let Some(machine) = crate::host::remote::label(row) {
+                    detail.push_str(&match &remote {
+                        Some(RemoteWorker::Unknown(reason)) => format!("; {reason}"),
+                        _ => format!(" machine={machine}"),
+                    });
+                }
+                let exited = match remote {
+                    Some(worker) => matches!(worker, RemoteWorker::Exited),
+                    None => {
+                        row["host"] == "herdr" && crate::host::herdr_worker_live(row) == Ok(false)
+                    }
+                };
                 // A restart before `wg done` would make the finished result stale.
                 let unsettled_done = if exited {
                     crate::host::mailbox::unsettled_completion(e.dir, row)

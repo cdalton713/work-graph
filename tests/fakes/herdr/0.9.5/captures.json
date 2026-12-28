@@ -353,6 +353,12 @@
       "output": [],
       "stream": "stdout"
     },
+    "machine-unreachable": {
+      "command": "--machine box-b agent list",
+      "exit": 1,
+      "output": "Error: Custom { kind: ConnectionAborted, error: \"machine 'box-b' (session main): remote SSH connection failed: ssh: connect to host boxb port 22: Connection refused\" }",
+      "stream": "stderr"
+    },
     "workspace-rename": {
       "command": "workspace rename w3 renamed",
       "exit": 0,

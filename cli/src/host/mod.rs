@@ -5,10 +5,13 @@ pub(crate) use fill::mailbox;
 pub(crate) use fill::workers::{
     finish_receipt, resume_herdr_worker, send_follow_up, wake_coordinator_for_mail, watch_mail,
 };
+pub(crate) use fill::{prepare, remote};
 mod commands;
 pub(crate) use commands::Commands;
 mod herdr;
-pub(crate) use herdr::{diagnostics as sender_diagnostics, run_sender, sender_health};
+pub(crate) use herdr::{
+    RemoteWorker, diagnostics as sender_diagnostics, remote_worker, run_sender, sender_health,
+};
 pub(crate) use herdr::{herdr_live_health_paths, herdr_recoverable_launch_ms};
 pub(crate) use herdr::{
     worker_live as herdr_worker_live, worker_restarted as herdr_worker_restarted,
@@ -297,8 +300,9 @@ pub trait Host {
     fn trust_worker(&self, _kind: &str, _path: &Path) -> Result<(), String> {
         Ok(())
     }
-    fn setup_worker(&self, _path: &Path, _name: &str) -> Result<(), String> {
-        Ok(())
+    /// Run the setup script of the repository. The result is false when it has none.
+    fn setup_worker(&self, _path: &Path, _name: &str) -> Result<bool, String> {
+        Ok(false)
     }
     fn open_asks(&self, _effort: &Effort<'_>) -> Outcome<Vec<Value>> {
         not_used(self)

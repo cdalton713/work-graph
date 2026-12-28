@@ -1,5 +1,6 @@
 use super::lifecycle::{Context, field};
 use super::*;
+use crate::host::remote;
 use sha2::{Digest, Sha256};
 
 pub(super) fn gh(dir: &Path, args: &[&str]) -> Result<Value, String> {
@@ -7,7 +8,24 @@ pub(super) fn gh(dir: &Path, args: &[&str]) -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 
-fn patch(dir: &Path, lower: &str) -> Result<String, String> {
+/// Fetch the pushed branch and return its remote-tracking name.
+pub(super) fn fetch(dir: &Path, branch: &str) -> Result<String, String> {
+    let head = format!("refs/heads/{branch}");
+    git(dir, &["check-ref-format", &head])?;
+    git(
+        dir,
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "origin",
+            &format!("+{head}:refs/remotes/origin/{branch}"),
+        ],
+    )?;
+    Ok(format!("origin/{branch}"))
+}
+
+fn patch(dir: &Path, lower: &str, tip: &str) -> Result<String, String> {
     let out = Command::new("git")
         .args([
             "diff",
@@ -15,7 +33,7 @@ fn patch(dir: &Path, lower: &str) -> Result<String, String> {
             "--no-color",
             "--no-ext-diff",
             "--no-renames",
-            &format!("{lower}...HEAD"),
+            &format!("{lower}...{tip}"),
         ])
         .current_dir(dir)
         .output()
@@ -47,12 +65,29 @@ pub(super) fn run(ctx: &Context, key: &str, cwd: &Path) -> Result<u8, String> {
     let pr = required("pr")?;
     let branch = required("branch")?;
     let parent = required("parent")?;
-    let lower = required("lower")?;
+    let mut lower = required("lower")?.to_owned();
     if !pr.starts_with(['1', '2', '3', '4', '5', '6', '7', '8', '9'])
         || !pr.bytes().all(|b| b.is_ascii_digit())
     {
         return Err(format!("{key}: invalid PR number '{pr}'"));
     }
+    // For a worker on another machine, compare the pushed branch in this clone. The receipt of its
+    // last job gives the state of the checkout there.
+    let machine = remote::label(row);
+    let cwd = if machine.is_some() { ctx.dir } else { cwd };
+    let mut tip = "HEAD".to_owned();
+    if machine.is_some() {
+        tip = fetch(cwd, branch)?;
+        let base = lower.strip_prefix("origin/").unwrap_or(&lower).to_owned();
+        lower = fetch(cwd, &base).or_else(|error| {
+            // GitHub can delete a merged parent branch. Its last commits are enough.
+            let known = format!("origin/{base}");
+            git(cwd, &["rev-parse", "--verify", "--quiet", &known])
+                .map(|_| known)
+                .map_err(|_| error)
+        })?;
+    }
+    let lower = lower.as_str();
     let mut failed = false;
     let mut check = |name: &str, res: Result<String, String>| match res {
         Ok(detail) => println!("ok {name}: {detail}"),
@@ -92,7 +127,7 @@ pub(super) fn run(ctx: &Context, key: &str, cwd: &Path) -> Result<u8, String> {
             "scope",
             (|| {
                 let n = list(&gh(cwd, &["pr", "view", pr, "--json", "commits"])?["commits"])?.len();
-                let own = git(cwd, &["rev-list", "--count", &format!("{lower}..HEAD")])?;
+                let own = git(cwd, &["rev-list", "--count", &format!("{lower}..{tip}")])?;
                 if n.to_string() != own {
                     return Err(format!(
                         "PR #{pr} carries {n} commits, the branch has {own} over {lower}"
@@ -126,10 +161,28 @@ pub(super) fn run(ctx: &Context, key: &str, cwd: &Path) -> Result<u8, String> {
         .and_then(|v| v["headRefOid"].as_str())
         .unwrap_or("");
     let head = (|| {
-        let h = git(cwd, &["rev-parse", "HEAD"])?;
-        let clean = git(cwd, &["status", "--porcelain"])?.is_empty();
+        let (h, clean, place) = if let Some(machine) = machine {
+            let receipt = &row["receipt"];
+            let h = receipt["head"].as_str().ok_or_else(|| {
+                format!("no receipt from {machine}: run wg done with --mail of the worker_done")
+            })?;
+            // Commits after the job are on origin only if the worker pushed them.
+            if git(cwd, &["rev-parse", &tip])? != h {
+                return Err(format!(
+                    "origin/{branch} is not at {h:.10}, the head on {machine}"
+                ));
+            }
+            (
+                h.to_owned(),
+                receipt["clean"] == true,
+                format!(" on {machine}"),
+            )
+        } else {
+            let clean = git(cwd, &["status", "--porcelain"])?.is_empty();
+            (git(cwd, &["rev-parse", "HEAD"])?, clean, String::new())
+        };
         let detail = format!(
-            "HEAD {:.10}, PR {:.10}, tree {}",
+            "HEAD {:.10}{place}, PR {:.10}, tree {}",
             h,
             if sha.is_empty() { "?" } else { sha },
             if clean { "clean" } else { "dirty" }
@@ -143,7 +196,7 @@ pub(super) fn run(ctx: &Context, key: &str, cwd: &Path) -> Result<u8, String> {
     let same = head.is_ok();
     check("head", head);
     if same {
-        let tracked = patch(cwd, lower).and_then(|patch| {
+        let tracked = patch(cwd, lower, &tip).and_then(|patch| {
             ctx.change(key, "verify", |row| {
                 if row["patch"].as_str().map_or_else(
                     || row["code_done_head"].as_str().is_some_and(|s| s != sha),
@@ -227,7 +280,7 @@ pub(super) fn run(ctx: &Context, key: &str, cwd: &Path) -> Result<u8, String> {
                 if node["owns"].as_array().is_none_or(Vec::is_empty) {
                     return Err("node has no owns".into());
                 }
-                if crate::local::ownership_diff(node, lower, cwd)? {
+                if crate::local::ownership_diff(node, lower, &tip, cwd)? {
                     Ok("diff stays in owns/shares".into())
                 } else {
                     Err("files outside owns/shares".into())

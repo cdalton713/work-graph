@@ -371,6 +371,7 @@ the text in `WG_CONFIG_JSON`). Without a file, there is one Linear workspace wit
 | `tick_label`, `tick_roots` | The launchd label of `wg tick --install`, and the folders where `wg tick` looks for `*-core/.wg/plan.json`. |
 | `agent_replies` | Let project owners reply to idle agents when `wg agents` runs in your Orca terminal. Default is `false`. |
 | `agent_args` | Extra launch arguments for workers, reviewers, coordinators, and health agents on a non-Orca host. Map `codex` or `claude` to an array of strings. Each string is one argument. Default is empty. |
+| `herdr_machines` | Machines where a herdr effort can run workers: `{"<herdr label>": {"ssh": "<SSH alias>", "repo": "<absolute path of the clone>"}}`. Default: none (`skills/work-graph/references/host-herdr.md` "Workers on another machine"). |
 | `notify` | The channels that tell `human` that a move is theirs (see "Notices" below). Default: none. |
 | `quiet_hours` | `{"from": "HH:MM", "to": "HH:MM", "zone": "<IANA zone>"}`: the hours when `wg` holds reminders and stall alarms (see "Notices"). Without `zone`, the machine's local time. `false` turns them off. Default: 21:00 to 07:00 local time. |
 | `health_interval`, `health_agent` | The status check (`wg health`, `skills/work-graph/references/health.md`): the hours from one check to the next (1 to 168, default 6), and the Orca agent that does the check (default `codex`). |

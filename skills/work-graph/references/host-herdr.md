@@ -18,6 +18,29 @@ commit. For example, `--dangerously-bypass-approvals-and-sandbox` disables
 approvals and sandboxing. This is the same as Orca's setting that bypasses
 approvals.
 
+## Workers on another machine
+
+A herdr worker can run on another machine. The coordinator stays here. The other machine opens no connection to this one: `wg` reads and writes its mail through SSH, and herdr opens the agent through `herdr --machine <label>`.
+
+Prepare the machine once:
+
+1. Install the same `wg` release, `st`, `git`, `gh`, and the agent CLI there. Sign in to `gh` and the agent CLI. `ssh <alias> 'wg mail version && st --version && gh auth status'` must succeed without a password, because `wg` uses the `PATH` of a non-interactive SSH shell.
+2. Clone the repository there. Its `origin` must be the same repository as here. The path can be different.
+3. Give that machine a `wg` config with the same workspace. Its own `worker_settings` apply to its workers. A plan without `effort.test` also needs `test_runner` there. `agent_args` come from the config of the coordinator.
+4. Add the machine to herdr, and start its herdr session. `herdr machine list` shows its label.
+5. Add the machine to the config here, with the herdr label: `"herdr_machines": {"<label>": {"ssh": "<alias>", "repo": "<absolute path of the clone>"}}`. Then run `wg doctor`. It checks that the alias and herdr reach the same machine and that both computers have the same mail protocol.
+
+Keep the sender running (`wg agents --install` in herdr). Only the sender and the commands below exchange mail with the other machine.
+
+Place a node with `wg dispatch <plan-dir> <key> --machine <label> --run`, with `agents.worker.machine` in the node, or with `effort.agents.worker.machine` in the plan. The flag wins over the node, and the node wins over the plan. The base branch of the node must be on `origin`: push it first.
+
+- `wg next` makes no SSH call. It shows what the sender last saw: the machine, the failed step, and the age of the last contact. Mail on a machine that is down stays there until the next contact.
+- After an interrupted dispatch or a lost connection, run the same `wg dispatch` command again. It finds the worktree that exists and does not repeat a completed setup.
+- The worker gets a copy of the plan in `<worktree>/.wg/plan/`. It cannot move issues or change run rows, so it sends an escalation.
+- `wg done --mail <id>` saves the receipt of the job: the commit, the state of the tree, and the test record. `wg verify` compares the pushed branch and the PR with that receipt. If the branch moves after the job, send a follow-up job that runs the tests again.
+- The page does not show agents on another machine.
+- `wg cleanup` does not remove a worktree on another machine. It prints the machine and the path. Remove the worktree there, then run `wg run set <plan-dir> <key> worktree_removed=yes`.
+
 ## Dispatch and follow-up jobs
 
 `wg dispatch <plan-dir> <key> --run` creates the lane and child worktrees when needed. It saves the job and opens the worker in its own tab. Before you change branches use the same stax steps as in [ordering.md](ordering.md).

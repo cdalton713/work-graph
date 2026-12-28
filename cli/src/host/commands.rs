@@ -17,6 +17,8 @@ pub(crate) enum Commands {
         #[arg(long)]
         path: PathBuf,
     },
+    /// Prepare a worker worktree for a coordinator on another machine: one JSON object on stdin.
+    PrepareWorker,
     /// Start a reviewer in a new tab of the plan workspace.
     StartReviewer {
         dir: PathBuf,
@@ -57,6 +59,7 @@ impl Commands {
                 }
                 Ok(())
             }
+            Self::PrepareWorker => super::prepare::command(),
             Self::StartReviewer {
                 dir,
                 spec_file,

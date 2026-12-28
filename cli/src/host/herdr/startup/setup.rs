@@ -1,9 +1,10 @@
 use super::*;
 
-pub(in crate::host::herdr) fn run(path: &Path, name: &str) -> Result<()> {
+/// The result is false when the repository has no setup script.
+pub(in crate::host::herdr) fn run(path: &Path, name: &str) -> Result<bool> {
     let config = match fs::read_to_string(path.join("orca.yaml")) {
         Ok(config) => config,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => {
             return Err(Error::Refused(format!(
                 "setup step: cannot read orca.yaml: {error}"
@@ -16,7 +17,7 @@ pub(in crate::host::herdr) fn run(path: &Path, name: &str) -> Result<()> {
         ))
     })?
     else {
-        return Ok(());
+        return Ok(false);
     };
     let logs = machine::home()
         .map_err(Error::unavailable)?
@@ -46,7 +47,7 @@ pub(in crate::host::herdr) fn run(path: &Path, name: &str) -> Result<()> {
             .map_err(|error| refused(&error.to_string()))?
         {
             return if status.success() {
-                Ok(())
+                Ok(true)
             } else {
                 Err(refused(&status.to_string()))
             };

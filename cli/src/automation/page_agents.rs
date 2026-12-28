@@ -43,7 +43,7 @@ pub(super) fn apply(dir: &Path, agents: &Value) -> (String, String) {
     if let Err(error) = validate_agents(agents) {
         return not_changed(error.to_string());
     }
-    let result = (|| -> std::io::Result<(Value, bool)> {
+    let result = (|| -> std::io::Result<(Value, Value, bool)> {
         let lock = PlanLock::acquire(dir, Some(Duration::from_secs(5)))?;
         let text = std::fs::read_to_string(crate::state::files(dir).join("plan.json"))?;
         let mut plan: Value = serde_json::from_str(&text).map_err(std::io::Error::other)?;
@@ -58,23 +58,28 @@ pub(super) fn apply(dir: &Path, agents: &Value) -> (String, String) {
         } else {
             json!({})
         };
+        let mut agents = agents.clone();
+        // The page does not show the machine of the workers, so a change there keeps it.
+        if let Some(machine) = old["worker"].get("machine") {
+            agents["worker"]["machine"] = machine.clone();
+        }
         let effort = plan["effort"].as_object_mut().expect("effort is an object");
-        if has_settings(agents) {
+        if has_settings(&agents) {
             effort.insert("agents".into(), agents.clone());
         } else {
             effort.shift_remove("agents");
         }
-        if old != *agents {
+        if old != agents {
             lock.save_plan(&plan)?;
         }
-        Ok((old, !load_keymap(dir)?["collab"].is_null()))
+        Ok((old, agents, !load_keymap(dir)?["collab"].is_null()))
     })();
-    let (old, shared) = match result {
+    let (old, agents, shared) = match result {
         Ok(v) => v,
         Err(error) => return not_changed(error.to_string()),
     };
-    let text = format!("agents @effort -: set on the page: {}", describe(agents));
-    if old == *agents {
+    let text = format!("agents @effort -: set on the page: {}", describe(&agents));
+    if old == agents {
         return ("note".into(), format!("{text} (no change)"));
     }
     let shown = dir.display();
@@ -142,6 +147,24 @@ mod tests {
         )));
         assert_eq!(apply(d.path(), &json!({})).0, "do");
         assert!(plan(d.path())["effort"].get("agents").is_none());
+    }
+
+    #[test]
+    fn a_page_edit_keeps_the_machine_of_the_workers() {
+        let d = effort(false);
+        let path = d.path().join(crate::state::FOLDER).join("plan.json");
+        std::fs::write(
+            path,
+            r#"{"effort":{"agents":{"worker":{"agent":"claude","machine":"box-b"}}},"nodes":[]}"#,
+        )
+        .unwrap();
+        let same = json!({"worker":{"agent":"claude"}});
+        assert!(apply(d.path(), &same).1.ends_with("(no change)"));
+        apply(d.path(), &json!({}));
+        assert_eq!(
+            plan(d.path())["effort"]["agents"],
+            json!({"worker":{"machine":"box-b"}})
+        );
     }
 
     #[test]

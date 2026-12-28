@@ -1,9 +1,8 @@
 //! Local effort files shared with the Python CLI.
 mod config;
 mod json;
-pub(crate) use config::minute;
 pub use config::{Config, Workspace, validate_agents};
-pub(crate) use config::{check_agent, merge_agent};
+pub(crate) use config::{HerdrMachine, check_agent, merge_agent, minute};
 pub use json::write_pretty_json;
 
 use serde_json::{Value, json};

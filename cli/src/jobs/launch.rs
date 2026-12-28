@@ -2,6 +2,7 @@ use super::lifecycle::{Context, field, held, receipt, record};
 use super::*;
 use crate::host::{
     DispatchCommands, FollowUp, LaneCommands, StartKind, StartRequest, WorkerCommand, for_caller,
+    remote,
 };
 use crate::state::{check_agent, merge_agent};
 use serde_json::json;
@@ -52,6 +53,11 @@ impl Agent {
         }
         Ok(settings)
     }
+}
+/// The machine of a new worker: the flag, then the node, then the plan.
+fn placement<'a>(ctx: &'a Context, node: &'a Value, flag: Option<&'a str>) -> Option<&'a str> {
+    flag.or_else(|| node["agents"]["worker"]["machine"].as_str())
+        .or_else(|| ctx.plan["effort"]["agents"]["worker"]["machine"].as_str())
 }
 fn caller(flag: &str, cmd: &str) -> Result<(), String> {
     if ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"]
@@ -137,6 +143,10 @@ fn pending(k: &str, row: &Value, step: &str) -> Result<(), String> {
     Ok(())
 }
 fn apply_worker_settings(ctx: &Context, row: &Value) {
+    // The other machine applies its own settings when it prepares the worktree.
+    if remote::label(row).is_some() {
+        return;
+    }
     let Some(agent) = row["agent"].as_str() else {
         return;
     };
@@ -415,6 +425,7 @@ pub(super) fn dispatch(
     ctx: &Context,
     k: &str,
     agent: &Agent,
+    machine: Option<&str>,
     path: Option<&Path>,
     run: bool,
 ) -> Result<u8, String> {
@@ -475,6 +486,18 @@ pub(super) fn dispatch(
     if path.is_some() && !mine {
         return Err(format!("{k}: run wg dispatch first"));
     }
+    let machine = if mine {
+        let placed = remote::label(row);
+        if machine.is_some() && machine != placed {
+            return Err(format!(
+                "{k}: this dispatch started on {}",
+                placed.unwrap_or("this computer")
+            ));
+        }
+        placed
+    } else {
+        placement(ctx, node, machine)
+    };
     if !mine {
         let status = snap.statuses.get(k).map(String::as_str);
         if row["state"].is_string()
@@ -539,6 +562,9 @@ pub(super) fn dispatch(
     if path.is_some() {
         ctx.lease(&km, k)?;
     }
+    if !mine && let Some(machine) = machine {
+        remote::admit(ctx, for_caller(), machine)?;
+    }
     // Before the claim: a refused worker setting must not change who holds the node.
     let settings = if mine {
         Value::Null
@@ -560,6 +586,9 @@ pub(super) fn dispatch(
                 let map = r.as_object_mut().ok_or("invalid run row")?;
                 map.extend(fields.as_object().unwrap().clone());
                 map.extend(settings.as_object().unwrap().clone());
+                if let Some(machine) = machine {
+                    map.insert("machine".into(), json!(machine));
+                }
                 Ok(())
             })?;
         }
@@ -639,12 +668,21 @@ pub(super) fn dispatch(
                     r["path"] = json!(path);
                     Ok(())
                 })?;
+            } else if let Some(machine) = machine {
+                let path = remote::worktree(ctx, machine, &n.child)?;
+                ctx.change(k, "dispatch", |r| {
+                    r["path"] = json!(path);
+                    Ok(())
+                })?;
             } else {
-                if km["collab"].is_object()
-                    && let Some(below) = worktree::below(ctx.plan, node)
+                // The branch below can be on another computer: a colleague's, or a herdr machine.
+                if let Some(below) = worktree::below(ctx.plan, node)
                     && let Some(b) = below["key"].as_str()
-                    && km["nodes"][b]["branch"] == n.lower
-                    && !km["run"]["nodes"][b]["branch"].is_string()
+                    && (km["collab"].is_object()
+                        && km["nodes"][b]["branch"] == n.lower
+                        && !km["run"]["nodes"][b]["branch"].is_string()
+                        || remote::label(&km["run"]["nodes"][b]).is_some()
+                            && km["run"]["nodes"][b]["branch"] == n.lower)
                 {
                     worktree::fetch_shared_parent(ctx.dir, &n.lower)?;
                 }
@@ -745,7 +783,16 @@ fn spec(
         .filter(|s| !s.is_empty())
         .map(|s| format!("run `{s}`, then "))
         .unwrap_or_default();
-    let values = json!({"identifier":ident,"url":issue["url"].as_str().unwrap_or("no URL"),"key":k,"path":row["path"].as_str().unwrap_or("-"),"branch":row["branch"],"parent":row["parent"],"lower":lower,"pr":row["pr"].as_str().unwrap_or("-"),"wg":"wg","plan_dir":quote(&dir.to_string_lossy()),"project":ctx.plan["effort"]["name"],"skill":"work-graph","lint":lint,"dispatch_spec":quote(&first_path.to_string_lossy()),"job":follow.map(|f|f.0),"restack":follow.map(|f|f.2).unwrap_or("")});
+    // On another machine the plan directory is a copy that comes with each job.
+    let (plan_dir, worker_spec) = match (remote::label(row), row["path"].as_str()) {
+        (Some(_), Some(path)) => {
+            let copy = crate::host::mailbox::PlanCopy::dir(Path::new(path));
+            let spec = copy.join(".wg/specs").join(format!("{k}.md"));
+            (copy, spec)
+        }
+        _ => (dir.clone(), first_path.clone()),
+    };
+    let values = json!({"identifier":ident,"url":issue["url"].as_str().unwrap_or("no URL"),"key":k,"path":row["path"].as_str().unwrap_or("-"),"branch":row["branch"],"parent":row["parent"],"lower":lower,"pr":row["pr"].as_str().unwrap_or("-"),"wg":"wg","plan_dir":quote(&plan_dir.to_string_lossy()),"project":ctx.plan["effort"]["name"],"skill":"work-graph","lint":lint,"dispatch_spec":quote(&worker_spec.to_string_lossy()),"job":follow.map(|f|f.0),"restack":follow.map(|f|f.2).unwrap_or("")});
     let placeholders = regex::Regex::new(r"\{([a-z_]+)\}").unwrap();
     let render = |s: &str| {
         placeholders
@@ -779,6 +826,13 @@ fn spec(
         })?
         .replace("{submit}", section(kind)?),
     ));
+    if remote::label(row).is_some() {
+        // This worker cannot change the run rows of the coordinator.
+        task = task.replace(
+            &render("comment what you need, run `{wg} move {plan_dir} {key} \"Needs <human>\"`, and send an `escalation`"),
+            "comment what you need, and send an `escalation`; the coordinator moves the issue",
+        );
+    }
     if hosted {
         task = format!("Ask and finish with the commands of your worker protocol.\n\n{task}");
     }
@@ -862,8 +916,14 @@ fn old_parent_tip(
     target: &str,
     below_row: &Value,
 ) -> Result<String, String> {
-    let branch = field(row, "branch")?;
+    let mut branch = field(row, "branch")?;
     let parent = field(row, "parent")?;
+    let pushed;
+    if remote::label(row).is_some() {
+        // The branch is in a clone on another machine, so use its pushed commits.
+        pushed = verify::fetch(dir, branch)?;
+        branch = &pushed;
+    }
     let metadata = worktree::metadata(dir, branch);
     if let Some(revision) = metadata["parentBranchRevision"]
         .as_str()

@@ -543,8 +543,10 @@ In Review, Ready to Merge, Merged, Verifying, Done, Canceled, and Duplicate
 `wg usage <plan-dir>` prints how many tokens the sessions of one effort used. It reads the session transcripts
 of Claude Code (`~/.claude/projects`, or `CLAUDE_CONFIG_DIR`) and Codex (`~/.codex/sessions`, or `CODEX_HOME`) of
 the plan directory and of each worktree that a run row or the journal records, also a worktree that was removed.
-A session that starts with the worker preamble is a `worker`. A session in the plan directory that ran `wg next`
-or loaded the work-graph skill is the `coordinator`. Each other session (a session of the human, or a short
+When another agent dispatched a session of the plan directory, the session is the `coordinator` if the run row of the
+effort names it (`wg next` records it there), or, in an effort without that record, if it ran `wg next`.
+Each other session that starts with the worker preamble is a `worker`. Without that preamble, a session in the plan
+directory that ran `wg next` or loaded the work-graph skill is also the `coordinator`. A plan review is a `reviewer`. Each other session (a session of the human, or a short
 utility session for a chat name, a branch name, or a commit message) is `other`. A session that records the cwd
 of another folder does not count. Each line shows the role,
 the node key, the agent, the model, the calls, the input tokens (fresh, cache write, cache read), the output

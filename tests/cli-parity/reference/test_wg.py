@@ -8554,6 +8554,66 @@ class UsageTests(DirTests):
         self.assertEqual(roles, {"human": "other", "coord": "coordinator", "skill": "coordinator",
                                  "rollout-cx": "coordinator", "rollout-cy": "other"})
 
+    def test_a_dispatched_session_of_the_core_is_the_coordinator_only_when_it_ran_wg_next(self):
+        calls, totals = [("c1", "2026-01-01T10:00:00Z", 1, 0, 0, 1)], [("2026-01-01T10:00:00Z", 10, 0, 1, 10)]
+        self.claude(self.d, "coord", wg.USAGE_WORKER, calls, ran="wg next .")
+        self.codex(self.d, "coord", wg.USAGE_WORKER, totals, ran="wg next . --wait")
+        self.claude(self.d, "reader", wg.USAGE_WORKER, [("c2", *calls[0][1:])], ran="cat work-graph/SKILL.md")
+        self.codex(self.d, "reader", wg.USAGE_WORKER, totals, ran="cat work-graph/SKILL.md")
+        self.codex(self.d, "protocol", "Follow the work-graph worker protocol.", totals, ran="wg next .")
+        self.codex(self.worker, "node", wg.USAGE_WORKER, totals, ran="wg next .")
+        got = self.usage()
+        self.assertEqual({s["session"]: s["role"] for s in got["sessions"]},
+                         {"coord": "coordinator", "rollout-coord": "coordinator", "reader": "worker",
+                          "rollout-reader": "worker", "rollout-protocol": "worker", "rollout-node": "worker"})
+        self.assertEqual((got["roles"]["coordinator"]["sessions"], got["roles"]["worker"]["sessions"]), (2, 4))
+
+    def test_only_a_wg_next_that_ran_makes_a_dispatched_session_the_coordinator(self):
+        ran = {"plain": "wg next .", "chain": "cd /tmp && wg next . --wait 2>&1 | head", "quoted": '"/opt/my tools/wg" next .',
+               "wrapped": "WG_LINK=off timeout 600 wg next .", "shell": "bash -lc 'wg next .'", "loop": "if ! wg next .; then exit; fi",
+               "python": "python3 -I scripts/wg.py next .", "inner": "lines=$(wg next .)"}
+        named = {"search": 'rg "wg next" README.md', "echo": "echo 'wg next .'", "bare": "echo wg next .",
+                 "document": "cat > note.md <<'END'\nrun\nwg next .\nEND\nls", "comment": "ls # wg next\n", "other": "wg nextish; wg run next"}
+        stamp = "2026-01-01T10:00:00Z"
+        for name, command in (ran | named).items():
+            self.claude(self.d, name, wg.USAGE_WORKER, [(name, stamp, 1, 0, 0, 1)], ran=command)
+            self.codex(self.d, name, wg.USAGE_WORKER, [(stamp, 10, 0, 1, 10)], ran=command)
+
+        def call(name, /, **payload):
+            self.codex(self.d, name, wg.USAGE_WORKER, [(stamp, 10, 0, 1, 10)])
+            with (self.home / f"codex/sessions/2026/01/01/rollout-{name}.jsonl").open("a") as f:
+                f.write(json.dumps({"type": "response_item", "payload": payload}) + "\n")
+        call("argv", type="local_shell_call", action={"command": ["/opt/wg", "next", "."]})
+        call("argv-shell", type="function_call", name="shell", arguments=json.dumps({"command": ["bash", "-lc", "wg next ."]}))
+        call("script", type="custom_tool_call", name="exec", input='await tools.exec_command({cmd:"cd \\"x\\" && wg next ."})')
+        call("argv-search", type="local_shell_call", action={"command": ["rg", "wg next", "README.md"]})
+        call("script-text", type="custom_tool_call", name="exec", input="const report = `run wg next .`")
+        call("patch", type="custom_tool_call", name="apply_patch", input="*** Update File: a\n+wg next .")
+        call("edit", type="function_call", name="write_file", arguments=json.dumps({"command": "wg next ."}))
+        self.claude(self.d, "claude-edit", wg.USAGE_WORKER, [("edit", stamp, 1, 0, 0, 1)], extra=[json.dumps({
+            "type": "assistant", "cwd": str(self.d), "message": {"content": [
+                {"type": "tool_use", "name": "Write", "input": {"content": "wg next .", "command": "wg next ."}}]}})])
+        got = {s["session"]: s["role"] for s in self.usage()["sessions"]}
+        want = {n: "coordinator" for n in ran} | {n: "worker" for n in named}
+        want |= {f"rollout-{n}": role for n, role in want.items()} | {"claude-edit": "worker"}
+        want |= {f"rollout-{n}": "coordinator" for n in ("argv", "argv-shell", "script")}
+        want |= {f"rollout-{n}": "worker" for n in ("argv-search", "script-text", "patch", "edit")}
+        self.assertEqual(got, want)
+
+    def test_the_recorded_coordinator_session_comes_before_the_transcript(self):
+        km = wg.load_keymap(self.d)
+        wg.run_rows(km)["effort"]["coordinator_session"] = "coord-1"
+        wg.save_keymap(self.d, km)
+        stamp = "2026-01-01T10:00:00Z"
+
+        def first(own):
+            return f"{wg.USAGE_WORKER}\nCoordinator: orca_session_id:coord-1\n  orca send --from orca_session_id:{own} --type x"
+        self.claude(self.d, "coord", first("coord-1"), [("c1", stamp, 1, 0, 0, 1)])
+        self.codex(self.d, "review", first("other-2"), [(stamp, 10, 0, 1, 10)], ran="wg next .")
+        self.codex(self.d, "old", wg.USAGE_WORKER, [(stamp, 10, 0, 1, 10)], ran="wg next .")
+        self.assertEqual({s["session"]: s["role"] for s in self.usage()["sessions"]},
+                         {"coord": "coordinator", "rollout-review": "worker", "rollout-old": "coordinator"})
+
     def test_a_plan_review_marker_takes_precedence_over_the_worker_preamble(self):
         self.claude(self.d, "review", f"{wg.USAGE_WORKER}\n\nWG-PLAN-REVIEW graph 1",
                     [("r1", "2026-01-01T10:00:00Z", 1, 2, 3, 4)], ran="wg next .")

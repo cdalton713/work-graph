@@ -61,6 +61,7 @@ import hashlib
 import http.client
 import io
 import ipaddress
+import itertools
 import json
 import math
 import os
@@ -1066,22 +1067,117 @@ def usage_paths(plan_dir):
     return paths
 
 
-# A call of a coordinator: a `wg next` command, or a read of the work-graph skill.
-USAGE_COORDINATING = re.compile(r"\bwg(?:\.py)?\s+next\b|work-graph/SKILL\.md")
+# A command in the script that Codex gives its `exec` tool: `exec_command({cmd: "…"})`.
+USAGE_SCRIPTED = re.compile(r"""\b(?:cmd|command)["']?\s*:\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`((?:[^`\\]|\\.)*)`)""",
+                            re.S | re.A)
+# A word before the command itself: an assignment, or an option or a time of one of USAGE_BEFORE.
+USAGE_SKIPPED = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*=|-|[0-9]+[smhd]?\Z)")
+USAGE_BEFORE = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "time", "command", "exec", "nohup", "env",
+                "timeout", "python", "python3"}
+# The own session of a dispatched agent: Orca writes it into the commands of the worker preamble.
+USAGE_OWN = re.compile(r"--from orca_session_id:([A-Za-z0-9-]+)")
 
 
-def usage_role(first, coordinating):
-    """Reviewer, coordinator, worker, or other. A worker starts with the worker preamble. A session in the plan directory is
-    the coordinator only when it ran `wg next` or loaded the work-graph skill: a session of the human there, with an
-    ordinary request, is other."""
+def shell_commands(script):
+    """The commands of a shell script, each as its words. Quotes stay together, and a here-document is no command."""
+    out, word, document, documents, i = [[]], None, False, [], 0
+    text = script + "\n"  # the end of the script ends the last word too
+    while i < len(text):
+        c = text[i]
+        i += 1
+        if c == "\\":
+            if text[i:i + 1] not in ("", "\n"):
+                word = (word or "") + text[i]
+            i += 1
+        elif c in "'\"":
+            word = word or ""
+            while i < len(text) and text[i] != c:
+                i += c == '"' and text[i] == "\\" and i + 1 < len(text)
+                word += text[i]
+                i += 1
+            i += 1
+        elif c == "#" and word is None:
+            i = text.index("\n", i)
+        elif c.isspace() or c in ";&|()<>":
+            if word is not None:
+                (documents if document else out[-1]).append(word)
+                word, document = None, False
+            if c == "<" and text[i] == "<":
+                i += 1
+                if text[i] == "<":
+                    i += 1
+                else:
+                    document = True
+                    i += text[i] == "-"
+            elif c in "\n;&|()":
+                out.append([])
+            if c == "\n":
+                for end in documents:
+                    while i < len(text):
+                        line = text[i:].partition("\n")[0]
+                        i += len(line) + 1
+                        if line.lstrip("\t") == end:
+                            break
+                documents = []
+        else:
+            word = (word or "") + c
+    return out
+
+
+def runs_next(command):
+    """Does this command run `wg next`? A string is a shell script, and a list is the arguments of one command."""
+    if isinstance(command, str):
+        return any(map(runs_next, shell_commands(command)))
+    if not isinstance(command, list):
+        return False
+    words = itertools.dropwhile(lambda w: USAGE_SKIPPED.match(w) or w.rpartition("/")[2] in USAGE_BEFORE,
+                                [w for w in command if isinstance(w, str)])
+    program = next(words, "").rpartition("/")[2]
+    if program in ("sh", "bash", "zsh"):  # bash -lc '<script>'
+        option = next((w for w in words if not w.startswith("-") or "c" in w), "")
+        return option.startswith("-") and runs_next(next(words, ""))
+    return program in ("wg", "wg.py") and next(words, "") == "next"
+
+
+def claude_runs_next(tool):
+    return tool.get("name") == "Bash" and isinstance(tool.get("input"), dict) and runs_next(tool["input"].get("command"))
+
+
+def codex_runs_next(call):
+    kind, name = call.get("type"), call.get("name")
+    if kind == "local_shell_call":
+        return runs_next((call.get("action") or {}).get("command"))
+    if kind == "function_call" and name in ("shell", "shell_command", "exec_command", "container.exec"):
+        try:
+            args = json.loads(call.get("arguments") or "")
+        except (TypeError, ValueError):
+            return False
+        return isinstance(args, dict) and (runs_next(args.get("cmd")) or runs_next(args.get("command")))
+    if kind == "custom_tool_call" and name == "exec":
+        return any(runs_next(re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t"}.get(m[1], m[1]),
+                                    next(text for text in found.groups() if text is not None), flags=re.S))
+                   for found in USAGE_SCRIPTED.finditer(call.get("input") or ""))
+    return False
+
+
+def usage_role(first, core, ran_next, read_skill, recorded=None):
+    """Reviewer, coordinator, worker, or other. A session in the plan directory (`core`) is the coordinator only when it
+    ran `wg next` or loaded the work-graph skill: a session of the human there, with an ordinary request, is other. A
+    worker starts with the worker preamble. Another agent can dispatch the coordinator too: `recorded` is the session
+    that the run row of the effort names. An effort without that record shows it only by a `wg next` that ran: workers
+    read the skill too."""
     text = (first or "").lstrip()
     if any(line.split()[:1] == ["WG-PLAN-REVIEW"] for line in text.splitlines()):
         return "reviewer"
-    if text.startswith(USAGE_WORKER):
+    if core and text.startswith(USAGE_WORKER):
+        own = USAGE_OWN.search(text)
+        if own[1] == recorded if recorded and own else ran_next:
+            return "coordinator"
+    if text.startswith(USAGE_WORKER) or "work-graph worker protocol" in text:
         return "worker"
     if USAGE_UTILITY.search(text[:300]):
         return "other"
-    return "coordinator" if coordinating else "other"
+    return "coordinator" if core and (ran_next or read_skill) else "other"
 
 
 def usage_numbers(record, fields):
@@ -1093,22 +1189,24 @@ def usage_numbers(record, fields):
     return values
 
 
-def claude_coordinating(message):
-    """Does one assistant message of Claude Code run `wg next` or load the work-graph skill?"""
+USAGE_SKILL = "work-graph/SKILL.md"  # the text of a tool call that reads the work-graph skill
+
+
+def claude_tool_calls(session, message):
+    """Record the tool calls of one assistant message of Claude Code."""
     for block in message.get("content") or []:
         if not isinstance(block, dict) or block.get("type") != "tool_use":
             continue
         tool = block.get("input") if isinstance(block.get("input"), dict) else {}
         if block.get("name") == "Skill" and str(tool.get("skill", "")).rpartition(":")[2] == "work-graph":
-            return True
-        if USAGE_COORDINATING.search(json.dumps(tool)):
-            return True
-    return False
+            session["read_skill"] = True
+        session["ran_next"] |= claude_runs_next(block)
+        session["read_skill"] |= USAGE_SKILL in json.dumps(tool)
 
 
 def usage_session(agent, file, key, coordinator):
     return {"agent": agent, "session": file.stem, "file": str(file), "key": key, "coordinator": coordinator,
-            "coordinating": False, "cwd": None,
+            "ran_next": False, "read_skill": False, "cwd": None,
             "role": None, "model": None, "models": Counter(), "calls": 0, "fresh": 0, "cache_write": 0,
             "cache_read": 0, "output": 0, "max_context": 0, "start_context": None, "first": None, "last": None,
             "first_message": None, "subagents": 0}
@@ -1146,7 +1244,7 @@ def claude_usage(session, file, since, seen, main=True):
         want_user = main and session["first_message"] is None and b'"user"' in line
         want_cwd = main and session["cwd"] is None and b'"cwd"' in line
         # Each user record can hold the /work-graph command, not only the first one.
-        want_command = main and not session["coordinating"] and b"/work-graph</command-name>" in line
+        want_command = main and not session["read_skill"] and b"/work-graph</command-name>" in line
         if b'"usage"' not in line and not want_user and not want_cwd and not want_command:
             continue
         try:
@@ -1163,13 +1261,13 @@ def claude_usage(session, file, since, seen, main=True):
                 session["first_message"] = claude_text(message.get("content"))
             if main and isinstance(message, dict) and "<command-name>/work-graph</command-name>" in (
                     claude_text(message.get("content")) or ""):
-                session["coordinating"] = True
+                session["read_skill"] = True
             continue
         if entry.get("type") != "assistant" or not isinstance(message, dict):
             continue
         # Each line of a call holds one content block, so each line can hold the command.
-        if main and not session["coordinating"] and claude_coordinating(message):
-            session["coordinating"] = True
+        if main and not session["ran_next"]:
+            claude_tool_calls(session, message)
         usage, ident, model = message.get("usage"), message.get("id"), message.get("model")
         if not isinstance(usage, dict) or model == "<synthetic>" or (ident and ident in seen):
             continue
@@ -1216,7 +1314,7 @@ def codex_usage(session, file, since):
     last, base, final = None, None, None
     for line in usage_lines(file):
         want_user = session["first_message"] is None and b'"user' in line
-        want_call = not session["coordinating"] and b"_call" in line and (b"next" in line or b"SKILL" in line)
+        want_call = not session["ran_next"] and b"_call" in line and (b"next" in line or b"SKILL" in line)
         if b'"token_count"' not in line and b'"turn_context"' not in line and not want_user and not want_call:
             continue
         try:
@@ -1231,8 +1329,8 @@ def codex_usage(session, file, since):
             session["model_now"] = payload["model"]
             continue
         if want_call and kind in CODEX_CALLS:
-            if USAGE_COORDINATING.search(json.dumps([payload.get(f) for f in ("arguments", "input", "action")])):
-                session["coordinating"] = True
+            session["ran_next"] |= codex_runs_next(payload)
+            session["read_skill"] |= USAGE_SKILL in json.dumps([payload.get(f) for f in ("arguments", "input", "action")])
             continue
         if want_user and kind == "user_message" and isinstance(payload.get("message"), str):
             session["first_message"] = payload["message"]
@@ -1303,6 +1401,7 @@ def effort_usage(plan_dir, since=None):
     """The sessions of an effort with their token use, largest input first. Reads transcripts only."""
     paths = usage_paths(plan_dir)
     core = {p for p, key in paths.items() if key is None}
+    recorded = run_rows(load_keymap(plan_dir))["effort"].get("coordinator_session")
     sessions, seen, done = [], set(), set()
     for path, key in paths.items():
         for folder in claude_dirs(path):
@@ -1339,8 +1438,8 @@ def effort_usage(plan_dir, since=None):
         if not s["calls"]:
             continue
         core_session = s.pop("coordinator")
-        s["role"] = usage_role(s.pop("first_message"), core_session and s.pop("coordinating"))
-        s.pop("coordinating", None)
+        ran_next, read_skill = s.pop("ran_next"), s.pop("read_skill")
+        s["role"] = usage_role(s.pop("first_message"), core_session, ran_next, read_skill, recorded)
         s.pop("cwd", None)
         s["model"] = s.pop("models").most_common(1)[0][0] if s["models"] else None
         s.pop("model_now", None)

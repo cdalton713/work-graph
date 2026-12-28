@@ -38,7 +38,7 @@ fn resolve(p: &Path) -> PathBuf {
     result
 }
 
-fn owners(dir: &Path) -> io::Result<Owners> {
+fn owners(dir: &Path, km: &Value) -> io::Result<Owners> {
     let mut paths = Vec::new();
     let mut add = |value: &str, key: Option<&str>| {
         if value.is_empty() {
@@ -52,7 +52,6 @@ fn owners(dir: &Path) -> io::Result<Owners> {
         }
     };
     add(&dir.to_string_lossy(), None);
-    let km = state::load_keymap(dir)?;
     if let Some(nodes) = km["run"]["nodes"].as_object() {
         for (key, row) in nodes {
             for field in ["path", "worktree"] {
@@ -124,7 +123,9 @@ fn codex_cwd(file: &Path) -> Option<String> {
 }
 
 pub(super) fn sessions(dir: &Path, since: Option<i64>) -> io::Result<Vec<Value>> {
-    let paths = owners(dir)?;
+    let km = state::load_keymap(dir)?;
+    let recorded = km["run"]["effort"]["coordinator_session"].as_str();
+    let paths = owners(dir, &km)?;
     let projects = root("CLAUDE_CONFIG_DIR", "~/.claude").join("projects");
     let mut seen = HashSet::new();
     let mut done = HashSet::new();
@@ -167,7 +168,7 @@ pub(super) fn sessions(dir: &Path, since: Option<i64>) -> io::Result<Vec<Value>>
                     transcript::claude(&mut s, &sub, since, &mut seen, false);
                 }
                 if s.calls > 0 {
-                    rows.push(s.row("claude", &file, key));
+                    rows.push(s.row("claude", &file, key, recorded));
                 }
             }
         }
@@ -182,7 +183,7 @@ pub(super) fn sessions(dir: &Path, since: Option<i64>) -> io::Result<Vec<Value>>
         let mut s = Session::default();
         transcript::codex(&mut s, &file, since);
         if s.calls > 0 {
-            rows.push(s.row("codex", &file, key));
+            rows.push(s.row("codex", &file, key, recorded));
         }
     }
     rows.sort_by(|a, b| {

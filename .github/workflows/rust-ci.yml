@@ -13,20 +13,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Independent parts, each in its own job: one after the other they reach the macOS time limit.
+        part: [tests, upgrade, trace]
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+          - x86_64-apple-darwin
+          - aarch64-apple-darwin
         include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            timeout: 30
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            timeout: 30
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-            # main uses about 35 minutes here: the tests and the Orca trace with its 125 s probes.
-            timeout: 55
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            timeout: 30
+          - {target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04, timeout: 30}
+          - {target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm, timeout: 30}
+          - {target: x86_64-apple-darwin, runner: macos-15-intel, timeout: 55}
+          - {target: aarch64-apple-darwin, runner: macos-15, timeout: 30}
+    name: preview (${{ matrix.part }}, ${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout }}
     defaults:
@@ -36,14 +35,21 @@ jobs:
       CARGO_BUILD_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-        env:
-          WG_NATIVE_UPGRADE_TRIAL: "1"
-      - run: cargo test --locked --features testhost --test host_contract
-      - run: cargo build --release --locked
-      - name: Verify and archive preview
+      - if: matrix.part == 'tests'
+        run: cargo fmt --check
+      - if: matrix.part == 'tests'
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - if: matrix.part == 'tests'
+        run: cargo test --locked -- --skip managed_two_version_trial
+      - if: matrix.part == 'upgrade'
+        name: Exercise managed upgrades with disposable signing keys
+        run: ../tests/cli-upgrade/run.sh "$CARGO_BUILD_TARGET"
+      - if: matrix.part == 'tests'
+        run: cargo test --locked --features testhost --test host_contract
+      - if: matrix.part == 'trace'
+        run: cargo build --release --locked
+      - if: matrix.part == 'trace'
+        name: Verify and archive preview
         id: archive
         run: |
           version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')
@@ -52,12 +58,14 @@ jobs:
           artifact="wg-$version-$CARGO_BUILD_TARGET"
           tar -czf "$artifact.tar.gz" -C "$bin_dir" wg
           echo "name=$artifact" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: matrix.part == 'trace'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.archive.outputs.name }}
           path: cli/${{ steps.archive.outputs.name }}.tar.gz
           if-no-files-found: error
-      - name: Compare Orca calls with the pinned baseline
+      - if: matrix.part == 'trace'
+        name: Compare Orca calls with the pinned baseline
         run: |
           binary="target/$CARGO_BUILD_TARGET/release/wg"
           cp "$binary" "$RUNNER_TEMP/wg-golden"

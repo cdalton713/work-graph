@@ -158,6 +158,80 @@ def check(root, binary, settings):
         assert "wg done for it" in run(*dispatch, code=2)
         assert calls("agent", "start") == starts
 
+        def finish(result):
+            """Read and complete the pending job, then return its worker_done ID."""
+            before = {path.name for path in (fixture.core / ".wg/mail/in").glob("*.json")}
+            run(*next_cmd)
+            assert f".wg/specs/{current()['mail_pending']}.md" in run("mail", "read", worker=True)
+            run("mail", "done", result, worker=True)
+            message, = (read(path) for path in (fixture.core / ".wg/mail/in").glob("*.json")
+                        if path.name not in before and read(path)["type"] == "worker_done")
+            assert message["body"]["job"] == current()["mail_pending"]
+            # The start of the job has no record yet, so its result cannot settle.
+            assert "is not recorded" in run(*settle, "--mail", message["id"], code=2)
+            return message["id"]
+
+        def exit_agent():
+            state = read(state_file)
+            del state["agent"]
+            write(state_file, state)
+
+        def interrupt(**fields):
+            saved = read(keymap)
+            saved["run"]["hosted"]["herdr"]["nodes"]["a"].update(state="starting", **fields)
+            write(keymap, saved)
+
+        settle = ("done", fixture.core, "a", "--failed", "Try again.")
+        run(*settle)
+
+        # A claim stops after it sends the follow-up and before it saves the job as current.
+        # The worker completes that job and exits. Each resume takes the job over.
+        for resume in (claim, dispatch):
+            write(state_file, {"tabs": {TAB: {"label": NAME, "pane": PANE}}})
+            run(*claim)
+            run(*next_cmd)
+            show_job("Use the live agent.")
+            run(*settle)
+            old_job = current()["mail_job"]
+            work.write_text("Finish before the claim is saved.\n")
+            run(*claim)
+            interrupt(step="claim", mail_job=old_job)
+            done = finish("Complete.")
+            exit_agent()
+            starts = calls("agent", "start")
+            pending = current()["mail_pending"]
+            run(*resume)
+            assert calls("agent", "start") == starts
+            assert current()["mail_job"] == pending
+            assert (current()["state"], current()["step"]) == ("running", "receipt-done")
+            assert f"wg done {fixture.core} a --mail {done}" in run(*next_cmd)
+            run(*settle, "--mail", done)
+            assert current()["mail_settled"] == pending
+            work.write_text("Use the live agent.\n")
+
+        # A restart stops after the replacement starts and before its pane is saved. The
+        # replacement completes the job, and then it exits or stays in its new pane.
+        for exits in (True, False):
+            write(state_file, {"tabs": {TAB: {"label": NAME, "pane": PANE}}})
+            run(*claim)
+            old = current()
+            show_job("Use the live agent.")
+            write(state_file, {"tabs": {}})
+            run(*dispatch)
+            replaced = current()
+            interrupt(step="restart-agent", mail_job=old["mail_job"], binding=old["binding"],
+                      restart_spec=str(work))
+            done = finish("Complete.")
+            if exits:
+                exit_agent()
+            starts = calls("agent", "start")
+            run(*dispatch)
+            assert calls("agent", "start") == starts
+            assert current()["mail_job"] == replaced["mail_job"]
+            assert current()["binding"] == (old if exits else replaced)["binding"]
+            assert "restart_spec" not in current()
+            run(*settle, "--mail", done)
+
     assert not service.errors, service.errors
 
 

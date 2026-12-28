@@ -364,7 +364,9 @@ pub(crate) fn begin(
             }
             Completion::Current => (),
             Completion::Pending => {
-                return Err(format!("{key}: mail {id}: job start is still pending"));
+                return Err(format!(
+                    "{key}: mail {id}: the start of this job is not recorded; run the same wg claim --send again or wg dispatch --run, then wg done"
+                ));
             }
             Completion::Settled(_)
                 if saved

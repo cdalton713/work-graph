@@ -255,10 +255,23 @@ impl Binding {
 }
 
 pub(crate) fn worker_live(row: &Value) -> std::result::Result<bool, String> {
+    worker_listed(row, Binding::matches)
+}
+
+/// Whether the worker's agent runs in any pane. An interrupted restart can leave
+/// a replacement in a pane that the saved binding does not name.
+pub(crate) fn worker_named(row: &Value) -> std::result::Result<bool, String> {
+    worker_listed(row, |binding, agent| agent["name"] == binding.name)
+}
+
+fn worker_listed(
+    row: &Value,
+    expected: impl Fn(&Binding, &Value) -> bool,
+) -> std::result::Result<bool, String> {
     let result = (|| {
         let binding = Binding::read(&row["binding"])?;
         let agents = binding.target().agent_list()?;
-        Ok(agents.iter().any(|agent| binding.matches(agent)))
+        Ok(agents.iter().any(|agent| expected(&binding, agent)))
     })();
     Error::outcome(result)
         .into_result()

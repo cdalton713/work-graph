@@ -310,6 +310,21 @@ fn restart_if_dead(
         return Ok(false);
     }
     let retry = row["step"] == "restart-agent";
+    let lease = || match (command, spec) {
+        ("dispatch", None) => ctx.lease(&ctx.km()?, key),
+        _ => Ok(()),
+    };
+    // The worker can finish a job before its start is recorded. Record the start
+    // now so that `wg done` can settle that result. A replacement that still runs
+    // goes through the restart below, which saves its new pane in the binding.
+    if mailbox::pending_completion(ctx.dir, row)?.is_some()
+        && !(retry && host::herdr_worker_named(row)?)
+    {
+        lease()?;
+        let job = field(row, "mail_pending")?;
+        settle_start(ctx, key, command, field(row, "dispatch")?, None, Some(job))?;
+        return Ok(true);
+    }
     if !retry && host::herdr_worker_live(row)? {
         return Ok(false);
     }
@@ -318,9 +333,7 @@ fn restart_if_dead(
             "the worker of {key} sent worker_done --mail {id} before it exited: run wg next, then wg done for it"
         ));
     }
-    if command == "dispatch" && spec.is_none() {
-        ctx.lease(&ctx.km()?, key)?;
-    }
+    lease()?;
     let effort = canonical(ctx.dir)?;
     let dir = canonical(Path::new(field(row, "path")?))?;
     let dispatch = field(row, "dispatch")?;

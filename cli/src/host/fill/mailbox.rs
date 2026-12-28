@@ -556,6 +556,17 @@ pub(crate) fn unsettled_completion(effort: &Path, row: &Value) -> Result<Option<
     }
 }
 
+/// The ID of a `worker_done` for a job whose start is not recorded yet. A resume
+/// takes over that job, because a restart would reissue it under a new ID.
+pub(super) fn pending_completion(effort: &Path, row: &Value) -> Result<Option<String>> {
+    if row["state"] != "starting" || !row["mail_pending"].is_string() {
+        return Ok(None);
+    }
+    let mut row = row.clone();
+    row["mail_job"] = row["mail_pending"].clone();
+    unsettled_completion(effort, &row)
+}
+
 fn current_done(
     messages: Vec<Message>,
     row: &Value,

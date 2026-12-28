@@ -7013,9 +7013,13 @@ def open_page_request(request, timeout):
     return retry_page_request(lambda: urllib.request.urlopen(request, timeout=timeout), response_error)
 
 
-def login_page_url(url, workspace):
+def named_page_url(url, workspace):
     default = workspace_page(workspace) or CONFIG.get("page_url")
-    url = (url if url is not None else default or "").rstrip("/")
+    return (url if url is not None else default or "").rstrip("/")
+
+
+def login_page_url(url, workspace):
+    url = named_page_url(url, workspace)
     scheme, host, _ = page_origin(url)
     if scheme != "https" and (scheme != "http" or url not in configured_pages() or not private_page_host(host)):
         raise LinkTokenError("use HTTPS unless the page has a configured HTTP loopback or tailnet URL")
@@ -7124,13 +7128,34 @@ def page_login(ns):
 
 
 def page_logout(url):
-    url = login_page_url(url, DEFAULT_WORKSPACE_ID)
+    # This only removes a file, so it also accepts an HTTP page that the config no longer names.
+    url = named_page_url(url, DEFAULT_WORKSPACE_ID)
+    if is_join_link(url):
+        raise LinkTokenError("The page URL in the config is a collab link. Put the page URL there.")
+    scheme, host, port = page_origin(url)
+    if scheme != "https" and (scheme != "http" or not private_page_host(host)):
+        raise LinkTokenError("use a page URL with HTTPS, or HTTP on loopback or a tailnet")
     path = page_token_path(url)
+
+    # The file name holds the host and the port only, so two pages can have one file. A page URL of the config can hold
+    # a secret, so the message does not show it.
+    for page in configured_pages():
+        try:
+            other = urllib.parse.urlsplit(page)
+            same_file = (other.hostname, other.port) == (host, port)
+        except ValueError:
+            continue
+        if same_file and ("@" in other.netloc or other._replace(netloc="") != urllib.parse.urlsplit(url)._replace(netloc="")):
+            raise LinkTokenError("another page URL in the config uses the same token file: give that URL, "
+                                 "or remove it from the config first")
+    if path.parent.is_symlink():
+        raise LinkTokenError(f"{path.parent} must be a directory, not a link")
+    shown = urllib.parse.urlsplit(url)._replace(path="").geturl()
     try:
         path.unlink()
-        print(f"Removed the saved token for {url}.")
+        print(f"Removed the saved token for {shown}.")
     except FileNotFoundError:
-        print(f"There was no saved token for {url}.")
+        print(f"There was no saved token for {shown}.")
     print("Use the page settings to revoke the token on the page.")
     return 0
 
@@ -12080,8 +12105,9 @@ def main(argv):
 
 def main_command(argv):
     args = argv[1:]
-    if args and args[0] in {"join", "leave"} and any(is_join_link(arg) for arg in args[1:]):
-        die("Open the collab link in a browser. Give wg join the page URL.")
+    if args and args[0] in {"join", "leave", "logout"} and any(is_join_link(arg) for arg in args[1:]):
+        die("This is a collab link. Give wg logout the page URL." if args[0] == "logout"
+            else "Open the collab link in a browser. Give wg join the page URL.")
     given = []  # the old call form names the test command after "--"; it must be the effort's command
     if args and args[0] == "evidence" and "--" in args:
         split = args.index("--")

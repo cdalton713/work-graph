@@ -8,7 +8,8 @@ use std::{
     path::Path,
 };
 
-pub(super) fn validated_url(raw: &str, settings: &Settings) -> Result<Url> {
+/// A well-formed page URL, and whether its host is on loopback or a tailnet.
+fn parsed_url(raw: &str) -> Result<(Url, bool)> {
     let error = "use a page URL with HTTPS, or configured HTTP on loopback or a tailnet";
     if raw.contains(['?', '#', '\\']) || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(error.into());
@@ -39,12 +40,12 @@ pub(super) fn validated_url(raw: &str, settings: &Settings) -> Result<Url> {
                     IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
                 }
         });
-    let configured = settings
-        .workspaces
-        .iter()
-        .filter_map(|w| w.2.as_deref())
-        .chain(settings.page.as_deref())
-        .any(|p| p.trim_end_matches('/') == raw);
+    Ok((url, private))
+}
+
+pub(super) fn validated_url(raw: &str, settings: &Settings) -> Result<Url> {
+    let (url, private) = parsed_url(raw)?;
+    let configured = settings.pages().any(|page| page == raw);
     if url.scheme() != "https" && !(url.scheme() == "http" && private && configured) {
         return Err(
             "use HTTPS unless the page has a configured HTTP loopback or tailnet URL".into(),
@@ -165,7 +166,10 @@ fn save(path: &Path, token: &str) -> Result<()> {
         .symlink_metadata()
         .map_err(|_| "cannot inspect token directory")?;
     if !meta.is_dir() || meta.permissions().mode() & 0o7777 != 0o700 {
-        return Err("the token directory must have mode 700".into());
+        return Err(format!(
+            "{} must be a directory with mode 700",
+            dir.display()
+        ));
     }
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| "cannot create token file")?;
     writeln!(tmp, "{token}").map_err(|_| "cannot write token")?;
@@ -257,13 +261,43 @@ pub(super) fn logout(settings: &Settings, explicit: Option<&str>) -> Result<Stri
         .or(settings.page.as_deref())
         .ok_or("give the page URL")?
         .trim_end_matches('/');
-    validated_url(url, settings)?;
-    let message = match fs::remove_file(token_path(settings, url)?) {
+    if is_join_link(url) {
+        return Err("The page URL in the config is a collab link. Put the page URL there.".into());
+    }
+    // This only removes a file, so it also accepts an HTTP page that the config no longer names.
+    let (page, private) = parsed_url(url)?;
+    if page.scheme() != "https" && !(page.scheme() == "http" && private) {
+        return Err("use a page URL with HTTPS, or HTTP on loopback or a tailnet".into());
+    }
+    let path = token_path(settings, url)?;
+    // The file name holds the host and the port only, so two pages can have one file. A page URL of the config can hold
+    // a secret, so the message does not show it.
+    if settings.pages().any(|other| {
+        Url::parse(other).is_ok_and(|other| other != page)
+            && token_path(settings, other).is_ok_and(|other| other == path)
+    }) {
+        return Err("another page URL in the config uses the same token file: give that URL, or remove it from the config first".into());
+    }
+    let directory = path.parent().ok_or("invalid token path")?;
+    let removed = match directory.symlink_metadata() {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!(
+                "{} must be a directory, not a link",
+                directory.display()
+            ));
+        }
+        Ok(_) => fs::remove_file(&path),
+        Err(e) => Err(e),
+    };
+    let message = match removed {
         Ok(()) => "Removed the saved token",
         Err(e) if e.kind() == io::ErrorKind::NotFound => "There was no saved token",
         Err(_) => return Err("cannot remove saved token".into()),
     };
+    let uri: http::Uri = url.parse().map_err(|_| "invalid page URL")?;
+    let host = uri.authority().ok_or("invalid page URL")?;
     Ok(format!(
-        "{message} for {url}.\nUse the page settings to revoke the token on the page."
+        "{message} for {}://{host}.\nUse the page settings to revoke the token on the page.",
+        page.scheme()
     ))
 }

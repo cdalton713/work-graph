@@ -88,7 +88,7 @@ impl Server {
                 } else {
                     payload.to_string()
                 };
-                write!(socket,"HTTP/1.1 {status} fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                write!(socket,"HTTP/1.1 {status} fixture\r\nLocation: /elsewhere\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             }
         });
         Self { url, requests }
@@ -104,30 +104,10 @@ fn login_checks_token_before_replacing_private_file() {
         (401, json!({})),
     ]);
     let home = tempfile::tempdir().unwrap();
-    let config = home.path().join("config.json");
-    fs::write(&config, json!({"page_url":server.url}).to_string()).unwrap();
     let invoke = |verb: &str, token: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wg"));
-        cmd.env_clear()
-            .env("HOME", home.path())
-            .env("WG_CONFIG", &config)
-            .arg(verb);
-        if verb == "login" {
-            cmd.arg("--token-stdin");
-        }
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(token.as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
+        let args = [verb, "--token-stdin"];
+        let args = &args[..1 + usize::from(verb == "login")];
+        page_command(home.path(), Some(&server.url), args, token)
     };
     let result = invoke("login", "secret-one\n");
     assert!(result.status.success(), "{:?}", result.stderr);
@@ -154,6 +134,154 @@ fn login_checks_token_before_replacing_private_file() {
     assert!(!requests[2].headers.contains("authorization"));
     assert!(invoke("logout", "").status.success());
     assert!(!path.exists());
+}
+
+/// Run `wg` with a config that names `page`, and give it `stdin`.
+fn page_command(
+    home: &Path,
+    page: Option<&str>,
+    args: &[&str],
+    stdin: &str,
+) -> std::process::Output {
+    let config = home.join("config.json");
+    fs::write(&config, json!({"page_url":page}).to_string()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wg"))
+        .env_clear()
+        .env("HOME", home)
+        .env("WG_CONFIG", &config)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // `wg` can stop before it reads its input.
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn logout_removes_the_token_of_an_http_page_that_the_config_no_longer_names() {
+    let home = tempfile::tempdir().unwrap();
+    let pages = home.path().join(".config/work-graph/pages");
+    fs::create_dir_all(&pages).unwrap();
+    let token = pages.join("127.0.0.1_4747-token");
+    fs::write(&token, "fixture-token\n").unwrap();
+    let result = page_command(home.path(), None, &["logout", "http://127.0.0.1:4747"], "");
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert!(!token.exists());
+    assert!(
+        !page_command(home.path(), None, &["logout", "not a url"], "")
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn logout_removes_only_the_token_of_the_page_that_it_names() {
+    let home = tempfile::tempdir().unwrap();
+    let pages = home.path().join(".config/work-graph/pages");
+    fs::create_dir_all(&pages).unwrap();
+    let token = pages.join("page.invalid_443-token");
+    fs::write(&token, "fixture-token\n").unwrap();
+    let local = pages.join("127.0.0.1_443-token");
+    fs::write(&local, "fixture-token\n").unwrap();
+    let refused = |page: Option<&str>, url: &str, message: &str| {
+        let args = ["logout", url];
+        let args = if url.is_empty() { &args[..1] } else { &args };
+        let result = page_command(home.path(), page, args, "");
+        let text = String::from_utf8([result.stdout, result.stderr].concat()).unwrap();
+        assert!(!result.status.success(), "{url}: {text}");
+        assert!(text.contains(message), "{url}: {text}");
+        assert!(!text.contains("invite-fixture"), "{url}: {text}");
+    };
+    for scheme in ["http", "ws", "wss", "ftp"] {
+        let url = format!("{scheme}://page.invalid:443");
+        refused(None, &url, "page URL with HTTPS");
+    }
+    for path in ["join/invite-fixture", "%6Aoin/invite-fixture"] {
+        let url = format!("https://page.invalid:443/{path}");
+        refused(None, &url, "This is a collab link");
+    }
+    for (page, url) in [
+        (
+            "https://page.invalid:443/invite-fixture",
+            "https://page.invalid:443/two",
+        ),
+        ("https://127.0.0.1:443", "http://127.0.0.1:443"),
+        (
+            "https://page.invalid:443/join/invite-fixture",
+            "https://page.invalid:443",
+        ),
+        (
+            "https://page.invalid:443?token=invite-fixture",
+            "https://page.invalid:443",
+        ),
+        (
+            "https://page.invalid:443/#invite-fixture",
+            "https://page.invalid:443",
+        ),
+    ] {
+        let message = "another page URL in the config uses the same token file";
+        refused(Some(page), url, message);
+    }
+    // With no URL, the command uses the page of the config.
+    let link = "The page URL in the config is a collab link";
+    for (rest, message) in [
+        ("/join/invite-fixture", link),
+        ("/%6Aoin/invite-fixture", link),
+        ("?token=invite-fixture", "use a page URL with HTTPS"),
+    ] {
+        let page = format!("https://page.invalid:443{rest}");
+        refused(Some(&page), "", message);
+    }
+    assert!(token.exists() && local.exists());
+    let args = ["logout", "https://page.invalid:443"];
+    let result = page_command(home.path(), Some("https://PAGE.invalid:443/"), &args, "");
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let text = String::from_utf8_lossy(&result.stdout);
+    assert!(text.contains("Removed the saved token for https://page.invalid:443."));
+    assert!(!token.exists());
+
+    // A linked token directory can hold files of another program.
+    fs::remove_dir_all(&pages).unwrap();
+    let other = home.path().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("page.invalid-token"), "another file\n").unwrap();
+    std::os::unix::fs::symlink(&other, &pages).unwrap();
+    refused(
+        None,
+        "https://page.invalid",
+        "must be a directory, not a link",
+    );
+    assert!(other.join("page.invalid-token").exists());
+}
+
+#[test]
+fn login_refuses_a_redirect_and_a_token_directory_that_others_can_read() {
+    let home = tempfile::tempdir().unwrap();
+    let pages = home.path().join(".config/work-graph/pages");
+    let login = ["login", "--token-stdin"];
+    // The target of the redirect answers, so a client that follows it would save the token.
+    let redirect = Server::new(vec![
+        (200, json!({"auth":true})),
+        (302, json!({})),
+        (200, json!({"workspaces":[]})),
+    ]);
+    let result = page_command(home.path(), Some(&redirect.url), &login, "fixture-token\n");
+    assert!(!result.status.success() && !pages.exists());
+    assert_eq!(redirect.requests.lock().unwrap().len(), 2);
+
+    fs::create_dir_all(&pages).unwrap();
+    fs::set_permissions(&pages, fs::Permissions::from_mode(0o755)).unwrap();
+    let server = Server::new(vec![
+        (200, json!({"auth":true})),
+        (200, json!({"workspaces":[]})),
+    ]);
+    let result = page_command(home.path(), Some(&server.url), &login, "fixture-token\n");
+    let message = format!("{} must be a directory with mode 700", pages.display());
+    assert!(String::from_utf8_lossy(&result.stderr).contains(&message));
+    assert_eq!(fs::read_dir(&pages).unwrap().count(), 0);
 }
 
 fn plan() -> Value {
@@ -718,31 +846,20 @@ fn node_page_commands_and_authorized_reconnect() {
     let owner = account("Ada", "WG_TEST_OWNER");
     let member = account("Grace", "WG_TEST_MEMBER");
     let viewer = account("Pat", "WG_TEST_VIEWER");
-    let config = owner.dir().join("config.json");
-    fs::write(&config, json!({"page_url":url}).to_string()).unwrap();
-    let preview = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wg"));
-        cmd.env_clear()
-            .env("HOME", owner.dir())
-            .env("WG_CONFIG", &config);
-        cmd
-    };
     for (token, success) in [
         (String::from("refused"), false),
         (std::env::var("WG_TEST_OWNER").unwrap(), true),
     ] {
-        let mut login = preview()
-            .args(["login", "--token-stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        writeln!(login.stdin.take().unwrap(), "{token}").unwrap();
-        let result = login.wait_with_output().unwrap();
-        assert_eq!(result.status.success(), success);
+        let login = page_command(
+            owner.dir(),
+            Some(&url),
+            &["login", "--token-stdin"],
+            &format!("{token}\n"),
+        );
+        assert_eq!(login.status.success(), success);
     }
-    assert!(preview().arg("logout").output().unwrap().status.success());
+    let logout = page_command(owner.dir(), Some(&url), &["logout"], "");
+    assert!(logout.status.success());
     let mut seed = plan();
     seed["effort"]["name"] = json!("Example");
     seed["effort"]["workspace"] = json!("work");

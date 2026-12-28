@@ -10327,6 +10327,8 @@ class PageLoginTests(unittest.TestCase):
                         {"id": "work", "name": "Work"}, {"id": "home", "name": "Home"},
                     ]}
                 self.send_response(status)
+                if status == 302:
+                    self.send_header("Location", "/elsewhere")
                 if status == 503:
                     self.send_header("Retry-After", "9" if sum(path == self.path for path, _ in test.requests) == 1 else "invalid")
                 self.end_headers()
@@ -10368,6 +10370,92 @@ class PageLoginTests(unittest.TestCase):
         self.assertIn("revoke", self.output.getvalue())
         self.assertEqual(self.command("logout", self.url), 0)
         self.assertIn("no saved token", self.output.getvalue())
+
+    def test_logout_removes_the_token_of_an_http_page_that_the_config_no_longer_names(self):
+        self.assertEqual(self.command("login", "--token-stdin"), 0)
+        wg.WORKSPACES["work"]["page_url"] = None
+        self.assertEqual(self.command("logout", self.url), 0)
+        self.assertFalse(self.path.exists())
+        self.assertIn("Removed the saved token", self.output.getvalue())
+        with self.assertRaises(SystemExit):
+            self.command("logout", "not a url")
+
+    def test_logout_removes_only_the_token_of_the_page_that_it_names(self):
+        def token(name="page.invalid_443-token"):
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            file = self.path.with_name(name)
+            file.write_text("fixture-token\n")
+            return file
+
+        def refused(url, message):
+            self.errors.seek(0)
+            self.errors.truncate()
+            with self.assertRaises(SystemExit):
+                self.command("logout", *([url] if url else []))
+            self.assertIn(message, self.errors.getvalue())
+            self.assertNotIn("invite-fixture", self.errors.getvalue() + self.output.getvalue())
+
+        file = token()
+        for url in ("http://page.invalid:443", "ws://page.invalid:443", "wss://page.invalid:443", "ftp://page.invalid:443"):
+            with self.subTest(url):
+                refused(url, "page URL with HTTPS")
+        for url in ("https://page.invalid:443/join/invite-fixture", "https://page.invalid:443/%6Aoin/invite-fixture"):
+            with self.subTest(url):
+                refused(url, "This is a collab link")
+        local = token("127.0.0.1_443-token")
+        page = "https://page.invalid:443"
+        for configured, url in ((f"{page}/invite-fixture", f"{page}/two"), ("https://127.0.0.1:443", "http://127.0.0.1:443"),
+                                *((f"{page}{rest}", page) for rest in ("/join/invite-fixture", "?token=invite-fixture",
+                                                                       "/#invite-fixture"))):
+            with self.subTest(configured):
+                wg.WORKSPACES["work"]["page_url"] = configured
+                refused(url, "another page URL in the config uses the same token file")
+        # With no URL, the command uses the page of the config.
+        wg.WORKSPACES["work"]["page_url"] = None
+        for configured, message in ((f"{page}/join/invite-fixture", "The page URL in the config is a collab link"),
+                                    (f"{page}/%6Aoin/invite-fixture", "The page URL in the config is a collab link"),
+                                    (f"{page}?token=invite-fixture", "use a page URL with HTTPS")):
+            with self.subTest(configured), patch.dict(wg.CONFIG, {"page_url": configured}):
+                refused(None, message)
+        self.assertTrue(local.exists())
+        self.assertTrue(file.exists())
+        wg.WORKSPACES["work"]["page_url"] = "https://PAGE.invalid:443/"
+        self.assertEqual(self.command("logout", "https://page.invalid:443"), 0)
+        self.assertIn("Removed the saved token for https://page.invalid:443.", self.output.getvalue())
+        self.assertFalse(file.exists())
+
+    def test_logout_does_not_follow_a_linked_token_directory(self):
+        self.path.parent.parent.mkdir(parents=True, exist_ok=True)
+        other = self.path.parent.with_name("other")
+        other.mkdir()
+        (other / "page.invalid-token").write_text("another file\n")
+        self.path.parent.symlink_to(other, target_is_directory=True)
+        with self.assertRaises(SystemExit):
+            self.command("logout", "https://page.invalid")
+        self.assertIn("must be a directory, not a link", self.errors.getvalue())
+        self.assertTrue((other / "page.invalid-token").exists())
+
+    def test_login_refuses_a_redirect_and_a_token_directory_that_others_can_read(self):
+        self.answers[:] = [302, 200]
+        with patch.object(sys, "stdin", io.StringIO(self.secret)), self.assertRaises(SystemExit):
+            self.command("login", "--token-stdin")
+        self.assertIn(("/api/status", "Bearer " + self.secret), self.requests)
+        self.assertNotIn(("/elsewhere", "Bearer " + self.secret), self.requests)
+        self.assertFalse(self.path.exists())
+        self.path.parent.mkdir(mode=0o755)
+        self.answers[:] = [200]
+        with self.assertRaises(SystemExit):
+            self.command("login", "--token-stdin")
+        self.assertIn(f"{self.path.parent} must be a directory with mode 700", self.errors.getvalue())
+        self.assertEqual(list(self.path.parent.iterdir()), [])
+
+    def test_the_shared_token_file_alone_reaches_the_default_page(self):
+        self.legacy.write_text("shared-file\n")
+        self.legacy.chmod(0o600)
+        wg.WORKSPACES["work"]["page_url"] = None
+        with patch.object(wg, "PAGE_URL", self.url), patch.dict(wg.CONFIG, {"page_url": self.url}):
+            wg.page_get("/api/status")
+        self.assertEqual(self.requests, [("/api/status", "Bearer shared-file")])
 
     def test_interactive_login_reads_the_token_with_getpass(self):
         with patch("getpass.getpass", return_value=self.secret) as prompt:

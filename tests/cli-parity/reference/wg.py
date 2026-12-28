@@ -2281,6 +2281,8 @@ def setup_workflow(team, apply, report):
                                               "color": "#5E6AD2"}, lambda: find(setup_states(team_id), name))
         if "name" in state:
             report_state(name, state, expected)
+        else:
+            print(f"created status {name}")
 
 
 def setup_label_scope(kind, team_id, groups, plain, apply, report, *, team_scoped):
@@ -2329,8 +2331,17 @@ def setup_label_scope(kind, team_id, groups, plain, apply, report, *, team_scope
                 item.update(isGroup=True, groupType="singleSelect")
             if parent:
                 item["parentId"] = parent
-            created = setup_create(kind, item, lambda: match(read_labels()))
-            return (use(created) if "team_scoped" in created else created["id"]), True
+            try:
+                created = setup_create(kind, item, lambda: match(read_labels()))
+            except ReadError as e:
+                if kind != "projectLabel" or not team_scoped:
+                    raise
+                raise ReadError(f"{e}\nIf the Linear plan has no team project labels, set "
+                                "team_labels to false for this workspace in the config.") from e
+            if "team_scoped" in created:
+                return use(created), True
+            print(f"created {description}")
+            return created["id"], True
         return None, True
 
     for name in plain:
@@ -2350,7 +2361,7 @@ def setup_config_hint(workspace, team_key, scoped):
     except FileNotFoundError:
         raw = {}
     entry = {"id": workspace, "team": team_key, "team_labels": scoped}
-    if not any(entry.items() <= row.items() for row in raw.get("workspaces", [])):
+    if not any(entry.items() <= (DEFAULT_WORKSPACE | row).items() for row in raw.get("workspaces", [])):
         print(f"Set this entry in workspaces in {CONFIG_PATH}:")
         print(json.dumps(entry, indent=2))
     print("Next commands\n  wg preflight <plan-dir>\n  wg doctor")
@@ -2404,6 +2415,7 @@ def setup_command(ns):
                 if actual != parent_key:
                     raise ReadError(f"Linear created team {team_key} with parent {actual or 'none'}; "
                                     f"expected parent {parent_key}. Check the team in Linear.")
+            print(f"created team {team_key}")
         if ns.private and (not team or team["visibility"] != "private"):
             report(f"private visibility for team {team_key}", "missing")
             if ns.apply:

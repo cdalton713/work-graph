@@ -47,13 +47,13 @@ When moving an existing setup, copy all of them, check that `wg status <new-dir>
 
 1. Set up the workspace and key as described in [Linear workspace](#linear-workspace). Set `team_labels: false` for workspace project labels if your plan does not support team project labels.
 2. Run `wg setup --team WG --name "Work Graph"` to see the existing and missing items. Use `--apply` to create missing items or configure them by hand as described below. The first configured workspace and its team key are the defaults. Use `--workspace <id>` to select a different configured workspace. Give `--name` if the team does not exist.
-3. Add the workspace entry that `wg setup` prints to the config if necessary. Run `wg doctor` and `wg preflight <plan-dir>`.
+3. Add the workspace entry that `wg setup` prints to the config if necessary. Run `wg doctor` and `wg preflight <plan-dir>`. `wg preflight` checks the tools (`git`, `gh`, `st`), the Linear key, the statuses and claim labels below, and the target of each phase.
 
-Use `--parent KEY` to create a sub-team under the team with that key. Setup stops before creation if the parent does not exist or you cannot see it. For an existing team, setup checks its parent. It prints `exists parent KEY` for a match or `warn parent KEY` with the current parent if they differ. Setup keeps the existing parent in both cases.
+Use `--parent KEY` to create a sub-team under the team with that key. Setup stops before creation if the parent does not exist or you cannot see it. For an existing team, setup checks its parent. It prints `exists parent KEY` for a match or `warn parent KEY` with the current parent if they differ. Setup keeps the existing parent in both cases. Setup adds the statuses to the team that you name. If that team inherits its statuses from its parent (Linear `inheritWorkflowStatuses`), turn the inheritance off in Linear before you run setup.
 
 Setup creates a public team by default. Use `--private` for a private team on a paid Linear plan. Setup first creates an empty team, then sets and checks its privacy before it adds workflow items. If Linear refuses the privacy change, make the team private in Linear and run setup again, or run again with `--no-private`. For a team with issues or projects, change its privacy in Linear.
 
-- **Statuses** use the names in the table below. `Needs <human>` uses the configured `human`, for example `Needs Ada`. Linear supplies Duplicate and adds Triage when triage is enabled.
+- **Statuses** use the names in the table below. `Needs <human>` uses the configured `human`, for example `Needs Ada`. `wg` finds each status by its name, so do not rename them. Linear supplies Duplicate and adds Triage when triage is enabled.
 - **Team issue labels** are `merge-point`, `ship-point`, `ops`, `decision`, `spike`, and `reviewed`.
 - The **workspace issue label** `answered` marks an issue when the human answers on the page.
 - **Claim labels** belong to the workspace group `agent`. The single-select group holds `agent:codex`, `agent:claude`, and `agent:coordinator`. An issue holds at most one claim. The claim comment names the Orca dispatch.

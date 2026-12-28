@@ -155,7 +155,7 @@ class SetupTests(unittest.TestCase):
         target.append(row)
         if item["name"] == self.duplicate:
             raise wg.ReadError("duplicate label name" if obj != "workflowState" else "duplicate workflow state name")
-        return {name: {"success": True, obj: row}}
+        return {name: {"success": True, obj: {"id": row["id"]}}}
 
     @staticmethod
     def page(rows):
@@ -222,8 +222,34 @@ class SetupTests(unittest.TestCase):
                                                        "--parent", "MISSING", "--apply", code=2))
         self.assertEqual(self.writes, [])
 
+    def test_a_config_row_without_an_id_is_the_default_workspace(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "config.json"
+            for rows, hint in (([{"team": "WG"}], False), ([{"id": "other", "team": "WG"}], True), ([{"team": "EX"}], True)):
+                path.write_text(json.dumps({"workspaces": rows}))
+                out = io.StringIO()
+                with self.subTest(rows=rows), patch.object(wg, "CONFIG_PATH", path), contextlib.redirect_stdout(out):
+                    wg.setup_config_hint("default", "WG", True)
+                self.assertEqual("Set this entry in workspaces" in out.getvalue(), hint)
+
+    def test_a_refused_team_project_label_names_the_config_setting(self):
+        linear = self.linear
+
+        def refuse(query, variables):
+            if "projectLabelCreate" in query:
+                raise wg.ReadError("refused by the plan")
+            return linear(query, variables)
+
+        for workspace, hint in (("work", True), ("home", False)):
+            with self.subTest(workspace=workspace), patch.object(self, "linear", refuse):
+                out = self.run_setup("--workspace", workspace, "--team", "WG", "--name", "Work Graph", "--apply", code=2)
+                self.assertIn("refused by the plan", out)
+                self.assertEqual("set team_labels to false" in out, hint)
+
     def test_apply_creates_dependencies_first_and_then_makes_no_writes(self):
-        self.run_setup("--team", "WG", "--name", "Work Graph", "--apply")
+        out = self.run_setup("--team", "WG", "--name", "Work Graph", "--apply")
+        for item in ("team WG", "status Triage", "status Ready", "issue label ops", "project label group review"):
+            self.assertRegex(out, rf"(?m)^missing {item}\b(.*\n)+?created {item}$")
         self.assertEqual(self.writes[:2], [("teamCreate", {"key": "WG", "name": "Work Graph"}),
                                           ("teamUpdate", {"triageEnabled": True})])
         self.assertEqual({s["name"]: s["type"] for s in self.states}, {

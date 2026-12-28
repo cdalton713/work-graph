@@ -38,6 +38,7 @@ test("phone back keeps the list scroll and graph viewport", async ({ page }, inf
   test.skip(!info.project.name.startsWith("phone-"));
   await page.route("**/api/projects/fixture/graph*", async (route) => {
     const response = await route.fetch();
+    if (response.status() !== 200) return route.fulfill({ response });
     const data = await response.json();
     const [first, second] = data.issues;
     first.blocks = [{ ...second, inProject: true }];

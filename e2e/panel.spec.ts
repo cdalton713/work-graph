@@ -113,7 +113,7 @@ test("panel fields, station details, links and Markdown fit the screen", async (
     json: { human: "Ada", defaultWorkspace: "default", signIn: "linear", user: "ada" },
   }));
   await page.route("**/api/account", (route) => route.fulfill({
-    json: { human: "Ada", connections: [], tokens: [], onboarding: { skipped: true } },
+    json: { human: "Ada", connections: [], tokens: [], onboarding: { teams: true, skipped: true } },
   }));
   await page.route("**/api/projects/panel/graph*", async (route) => {
     const response = await route.fetch();

@@ -10,6 +10,8 @@ export const test = playwright.extend({
       return fixtureOrigins.includes(origin) ? route.continue() : route.abort();
     });
     await use(context);
+    // A request that is still open when the test ends must not fail it.
+    await context.unrouteAll({ behavior: "ignoreErrors" });
   },
 });
 

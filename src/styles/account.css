@@ -86,7 +86,7 @@
    A large phone, such as one unfolded, is wider than 720px, so this goes by the pointer and not the width. */
 /* Keep this shared field rule at the end of the stylesheet. */
 @media (pointer: coarse) {
-  input, textarea, select, .account-form :is(input, select, textarea) { font-size: 16px; }
+  input, textarea, select, .account-form :is(input, select, textarea), .share-link input { font-size: 16px; }
   :is(.account-content, .account-dialog, .signin, .member-access, .account-bar) :is(button, input:not([type="checkbox"]), select, a),
   .account-check {
     min-width: 44px;

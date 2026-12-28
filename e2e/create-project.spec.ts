@@ -130,6 +130,8 @@ test("hosted setup follows the owner across tabs and clears on sign-out", async 
   });
   await context.route("**/api/account", async route => {
     const response = await route.fetch();
+    // A page that polls while the test signs out or changes the account gets a refusal, not an account.
+    if (!response.ok()) return route.fulfill({ response });
     const account = await response.json();
     const base = account.connections[0];
     await route.fulfill({ json: { ...account, connections: [

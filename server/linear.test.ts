@@ -407,6 +407,18 @@ describe("gql retry and limit", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["HTTP 200 with RATELIMITED and a blank Retry-After", () => json({ errors: [{ message: "Slow down", extensions: { code: "RATELIMITED" } }] }, 200, { "retry-after": " " }), 429, "30"],
+    ["HTTP 502 whose errors are not a list", () => json({ errors: "Bad gateway" }, 502, { "retry-after": "soon" }), 503, "30"],
+    ["HTTP 502 whose errors hold no object", () => json({ errors: [null] }, 502, { "retry-after": "7" }), 503, "7"],
+    ["a connection that drops after the headers", () => new Response(new ReadableStream({ start(c) { c.error(new TypeError("terminated")); } })), 503, "30"],
+    ["HTTP 401 whose body stops", () => new Response(new ReadableStream({ start(c) { c.error(new TypeError("terminated")); } }), { status: 401 }), 401, undefined],
+  ])("tells a refused workspace key from a check without a verdict: %s", async (_name, answer, status, retryAfter) => {
+    answers(answer());
+    const error = await readLinearTeams("test-key", "api_key").catch((error: LinearError) => error) as LinearError;
+    expect([error.status, error.retryAfter]).toEqual([status, retryAfter]);
+  });
+
   it("does not let a tenant with slow requests delay another tenant", async () => {
     const release: (() => void)[] = [];
     let quick = false;
@@ -503,6 +515,11 @@ describe("gql retry and limit", () => {
     expect(await gql("mutation{ a }")).toEqual({ viewer: { id: "me" } });
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(sleeps).toEqual([3000]);
+  });
+
+  it("tries a query again after HTTP 502 whose errors are not a list", async () => {
+    answers(json({ errors: "Bad gateway" }, 502), ok());
+    expect(await gql("query{ viewer{id} }")).toEqual({ viewer: { id: "me" } });
   });
 
   it("does not try again after an answer that is not JSON", async () => {

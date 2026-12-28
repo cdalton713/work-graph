@@ -253,6 +253,51 @@ databaseSuites((open) => {
     } finally { await t.close(); }
   });
 
+  it("limits the skip and completion events of one account, and still saves its setup state", async () => {
+    const t = await setup({
+      DD_API_KEY: "test-key", WG_SESSION_SECRET: auth.secret, WG_TELEMETRY_WORKSPACES: "work",
+    });
+    try {
+      const post = async (cookie: string, body: object) =>
+        expect((await t.request(root + "/onboarding", cookie, "POST", body)).status).toBe(200);
+      const events = () => t.intake.flatMap((entry) => Array.isArray(entry) ? entry as { message: string; tenant: string }[] : []);
+      const skips = await t.owner("skips");
+      for (let i = 0; i < 59; i++) await post(skips.cookie, { step: "workspaces" });
+      for (let i = 0; i < 3; i++) {
+        await post(skips.cookie, { skipped: true });
+        expect((await (await t.request(root, skips.cookie)).json()).onboarding.skipped).toBe(true);
+        await post(skips.cookie, { skipped: false });
+      }
+      await post(skips.cookie, { name: true });
+      expect((await (await t.request(root, skips.cookie)).json()).onboarding.name).toBe(true);
+      await Promise.all(t.jobs);
+      expect(events().filter(({ message }) => message === "onboarding_skipped")).toHaveLength(1);
+      expect(events()).toHaveLength(60);
+
+      // One place is left, and a completion needs two: neither of its events goes out, and it is not claimed.
+      const done = await t.owner("done");
+      expect((await t.request(root + "/tokens", done.cookie, "POST", { name: "Coordinator" })).status).toBe(201);
+      await t.sql.query("UPDATE tenants SET name_confirmed = true WHERE id = $1", [done.accountId]);
+      await t.sql.query("UPDATE linear_connections SET team = 'WG' WHERE tenant_id = $1", [done.accountId]);
+      vi.spyOn(t.tenants.accounts, "tokenSummary").mockResolvedValue({ tokens: [{}], connected: true } as never);
+      const claim = vi.spyOn(t.tenants.accounts, "claimOnboardingComplete");
+      for (let i = 0; i < 59; i++) await post(done.cookie, { step: "workspaces" });
+      await post(done.cookie, { complete: true });
+      await Promise.all(t.jobs);
+      expect(claim).not.toHaveBeenCalled();
+      expect(events().filter(({ message }) => message === "onboarding_complete")).toHaveLength(0);
+
+      // With room for both, they go out together, and repeats stop at the limit.
+      const full = await t.owner("full");
+      await t.sql.query("UPDATE tenants SET name_confirmed = true WHERE id = $1", [full.accountId]);
+      await t.sql.query("UPDATE linear_connections SET team = 'WG' WHERE tenant_id = $1", [full.accountId]);
+      for (let i = 0; i < 61; i++) await post(full.cookie, { complete: true });
+      await Promise.all(t.jobs);
+      expect(claim).toHaveBeenCalledTimes(30);
+      expect(events().filter(({ message }) => message === "onboarding_complete")).toHaveLength(1);
+    } finally { await t.close(); }
+  });
+
   it("says that Linear is away, and keeps the stored key, when a key check gets no answer", async () => {
     const t = await setup();
     try {

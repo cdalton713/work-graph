@@ -31,7 +31,12 @@ export class LinkRoomBusy extends RedisUnavailable {
 }
 
 export class RedisCommandFailed extends Error {
-  constructor() { super("Redis command failed"); }
+  /** The error code of Redis, for example `WRONGTYPE`. */
+  readonly code: string;
+  constructor(code = "ReplyError") {
+    super("Redis command failed");
+    this.code = code;
+  }
 }
 
 /** The most time that the reads of one request wait for Redis in all. Then the request uses what this instance knows. */
@@ -164,11 +169,12 @@ export function connectRedis(url: string, prefix = LINK_PREFIX, changed: (ready:
   const failure = async (client: Redis, error: unknown, sentAt: number, write = false) => {
     if (error instanceof Error && error.name === "ReplyError") {
       const code = /^(?:OOM|READONLY|MOVED|ASK|CROSSSLOT|NOAUTH|NOPERM|WRONGTYPE|LOADING|BUSY)\b/.exec(error.message)?.[0] ?? "ReplyError";
-      if (write) {
+      // A key of the wrong type breaks only its own room. Redis still accepts the other writes.
+      if (write && code !== "WRONGTYPE") {
         refusesWrites = true;
         update("refuses writes", code);
       } else if (!refusesWrites) console.warn("Redis command failed", code);
-      return new RedisCommandFailed();
+      return new RedisCommandFailed(code);
     }
     observePause(performance.now());
     if (sentAt < resumedAt && client.status === "ready" && !stopped) {

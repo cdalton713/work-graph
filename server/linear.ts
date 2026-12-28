@@ -365,10 +365,27 @@ export class LinearKeyRequired extends LinearError {
   constructor() { super("Linear refused the workspace key. Replace it in your account.", 401); }
 }
 
-/** Linear did not answer, so the credential can be good. */
-function linearUnavailable(retryAfter: string | null): LinearError {
-  const error = new LinearError("Linear is not available now. Try again soon.", 503);
-  error.retryAfter = retryAfter ?? "30";
+interface GraphQLAnswer { data?: Data; errors?: GraphQLError[] }
+
+/** The GraphQL answer. Null: the text is not one, for example the error page of a proxy. It throws when the body stops. */
+async function answerOf(response: Response): Promise<GraphQLAnswer | null> {
+  let body: GraphQLAnswer | null;
+  try { body = await response.json(); } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+  const errors: unknown = body?.errors;
+  return errors == null || (Array.isArray(errors) && errors.every((e) => e && typeof e === "object")) ? body : null;
+}
+
+const isRateLimit = (status: number, body: GraphQLAnswer | null) =>
+  status === 429 || !!body?.errors?.some((e) => e.extensions?.code === "RATELIMITED");
+
+/** Linear gave no verdict on the credential, so it can be good. */
+function withoutVerdict(headers?: Headers, message = "Linear is not available now. Try again soon.", status = 503): LinearError {
+  const error = new LinearError(message, status);
+  const now = transport.now();
+  error.retryAfter = String(Math.ceil((retryDeadline(headers?.get("retry-after") ?? null, now) - now) / 1000));
   return error;
 }
 
@@ -395,25 +412,28 @@ export async function readLinearTeams(key: string, kind: "api_key" | "oauth", id
     }`;
     try {
       // The slot stays until the body is read.
-      const { data, errors } = await inSlot(async () => {
+      const { status, headers, body } = await inSlot(async () => {
         const response = await transport.fetch(ENDPOINT, {
           method: "POST", redirect: "error", signal,
           headers: { Authorization: kind === "oauth" ? `Bearer ${key}` : key, "Content-Type": "application/json" },
           body: JSON.stringify({ query, variables: { after } }),
-        }).catch(() => { throw linearUnavailable(null); });
-        if (response.ok) return response.json();
-        const body: { errors?: GraphQLError[] } | null = await response.json().catch(() => null);
-        const retryAfter = response.headers.get("retry-after");
-        if (response.status === 429 || body?.errors?.some((e) => e.extensions?.code === "RATELIMITED")) {
-          await holdCredential(key, kind, connectionId, query, response.headers);
-          const error = new LinearError("Linear limits the requests of this account. Try again later.", 429);
-          error.retryAfter = retryAfter ?? "30";
-          throw error;
-        }
-        if (response.status >= 500) throw linearUnavailable(retryAfter);
-        throw new LinearError("Linear refused the workspace credential", response.status === 401 ? 401 : 400);
+        }).catch(() => { throw withoutVerdict(); });
+        const { status, headers } = response;
+        // HTTP 401 and 429 say all in the status. For each other answer, a body that stops leaves no verdict on the key.
+        const body = await answerOf(response).catch(() => {
+          if (status === 401 || status === 429) return null;
+          throw withoutVerdict(headers);
+        });
+        return { status, headers, body };
       });
-      if (!data || errors?.length || !Array.isArray(data.teams?.nodes)) throw new Error();
+      if (isRateLimit(status, body)) {
+        await holdCredential(key, kind, connectionId, query, headers);
+        throw withoutVerdict(headers, "Linear limits the requests of this account. Try again later.", 429);
+      }
+      if (status >= 500) throw withoutVerdict(headers);
+      if (status < 200 || status > 299) throw new LinearError("Linear refused the workspace credential", status === 401 ? 401 : 400);
+      const data = body?.data;
+      if (!data || body.errors?.length || !Array.isArray(data.teams?.nodes)) throw new Error();
       if (fields) {
         const { organization: org, viewer } = data;
         if (!text(org?.id) || !text(org?.urlKey) || !text(org?.name) || !text(viewer?.name)) throw new Error();
@@ -430,7 +450,6 @@ export async function readLinearTeams(key: string, kind: "api_key" | "oauth", id
       after = cursor;
     } catch (error) {
       if (error instanceof LinearError && [401, 429, 503].includes(error.status)) throw error;
-      if (["TimeoutError", "AbortError"].includes((error as Error).name)) throw linearUnavailable(null);
       throw new LinearError("Linear did not verify the workspace credential", 400);
     }
   }
@@ -514,14 +533,14 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
         throw new LinearKeyRequired();
       }
       if (!memberWrite) keepBudget(response.headers);
-      let body: { data?: Data; errors?: GraphQLError[] } | null;
+      let body: GraphQLAnswer | null;
       try {
-        body = await response.json();
+        body = await answerOf(response);
       } catch (error) {
         // Text that is not JSON is Linear's answer. A timeout or a dropped connection while the body
         // arrives is a failed transport, the same as one before the headers. HTTP 429 is known from the
         // headers already: it stays a rate limit, so a mutation tries again after its Retry-After.
-        if (!(error instanceof SyntaxError) && response.status !== 429) return failed(error);
+        if (response.status !== 429) return failed(error);
         body = null;
       }
       if (response.ok && body && !body.errors) return { data: body.data };
@@ -531,7 +550,7 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
       // On a hosted connection, "HTTP 200" says nothing. The requests of two people can share this answer, so the error
       // keeps Linear's text apart from its message, and each response decides if its reader is the owner.
       const safe = hosted && response.ok && messages ? safeDetail(messages, [key, credential, sentCredential]) : undefined;
-      const rated = response.status === 429 || !!body?.errors?.some((e) => e.extensions?.code === "RATELIMITED");
+      const rated = isRateLimit(response.status, body);
       if (options?.teamSetup) {
         const redact = (value: string) => {
           for (const secret of [...new Set([key, credential, sentCredential])].sort((a, b) => b.length - a.length)) {

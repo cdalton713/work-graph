@@ -6,7 +6,7 @@ import { LinkHub } from "./link.ts";
 import { roomAccount } from "./linkstate.ts";
 import { redisLinkState } from "./linkstate-redis.ts";
 import { linkStateContract } from "./testing/linkstate-contract.ts";
-import { connectRedis, RedisUnavailable, type RedisLink } from "./redis.ts";
+import { connectRedis, RedisUnavailable, type RedisLink, RedisCommandFailed } from "./redis.ts";
 import { startTestRedis, testRedis } from "./testing/redis.ts";
 
 describe.skipIf(!testRedis)("Redis link state", () => {
@@ -132,6 +132,32 @@ describe.skipIf(!testRedis)("Redis link state", () => {
       expect(await first.run((client) => client.pttl(archives[0]))).toBeGreaterThan(0);
       expect((await state.read({ workspace: "work", id: "broken" }))?.queue).toEqual([]);
       expect(warn).toHaveBeenCalledOnce();
+    } finally { warn.mockRestore(); }
+  });
+
+  it("keeps the other rooms when the keys of one room have the wrong type", async () => {
+    const prefix = `test:${randomUUID()}:`;
+    const state = redisLinkState(first, prefix);
+    const good = { workspace: "work", id: "good" }, pages = { workspace: "work", id: "pages" };
+    await first.run((client) => client.lpush(prefix + 'room:["work","broken"]', "private value"));
+    await state.edit(good, () => {});
+    await state.edit(pages, () => {});
+    await state.openPage!(good, "page");
+    await first.run((client) => client.set(prefix + 'pages:["work","pages"]', "private value"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect((await state.rooms()).map(({ ref }) => ref.id).sort()).toEqual(["good", "pages"]);
+      await expect(state.prune(0)).resolves.toEqual([]);
+      // One renewal holds the pages of many tenants.
+      expect(await state.renew!([{ ref: pages, socket: "lost", page: true }, { ref: good, socket: "page", page: true }],
+        new Date().toISOString())).toEqual(new Set(["page"]));
+      await expect(state.openPage!(pages, "other")).rejects.toThrow("Redis command failed");
+      expect(first.refusesWrites).toBe(false);
+      expect(first.ready).toBe(true);
+      expect(warn.mock.calls.flat().join(" ")).not.toContain("private value");
+      // A failure of the whole service still ends the read.
+      const failing = redisLinkState({ ...first, run: async () => { throw new RedisCommandFailed("NOPERM"); } } as unknown as typeof first, prefix);
+      await expect(failing.rooms()).rejects.toThrow("Redis command failed");
     } finally { warn.mockRestore(); }
   });
 

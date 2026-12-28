@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import type { Envelope } from "../src/lib/link.ts";
 import { emptyRoom, expireRoomAgentReplies, expireReconnectGrace, pruneRoom, roomAccounts, QUEUE_MAX, roomKey as refKey, type RoomRef, type Coordinator, type MemberAccount, type LinkRoom, type LinkRoomState, type PrunedRoom } from "./linkstate.ts";
-import { keepLater, LINK_PREFIX, LinkRoomBusy, RedisUnavailable, type RedisLink } from "./redis.ts";
+import { keepLater, LINK_PREFIX, LinkRoomBusy, RedisCommandFailed, RedisUnavailable, type RedisLink } from "./redis.ts";
 import { ASKS_MAX } from "./store.ts";
 
 // Compare the snapshot before changing it so concurrent acknowledgments preserve other messages.
@@ -30,8 +30,9 @@ local renewed = {}
 for i = 1, #KEYS do
   local page = ARGV[3 + i]
   if page ~= "" then
-    local expiry = redis.call("ZSCORE", KEYS[i], page)
-    if expiry and tonumber(expiry) > now then
+    -- A key of the wrong type gives an error table. The other rooms of this renewal continue.
+    local expiry = redis.pcall("ZSCORE", KEYS[i], page)
+    if type(expiry) == "string" and tonumber(expiry) > now then
       redis.call("ZADD", KEYS[i], now + tonumber(ARGV[2]), page)
       redis.call("PEXPIRE", KEYS[i], ARGV[2])
       renewed[#renewed + 1] = i
@@ -71,6 +72,18 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
   const pageKey = (ref: RoomRef) => pagePrefix + refKey(ref);
   const leaseKey = (roomKey: string, socket: string) => prefix + "socket:" + JSON.stringify([roomKey, socket]);
   const malformed = new Set<string>();
+  const skipMalformed = (item: string) => {
+    if (!malformed.has(item)) console.warn("Redis skipped malformed room", item);
+    malformed.add(item);
+  };
+  /** Null for a key of the wrong type, so that one broken room does not stop a read of all rooms. Each other failure throws. */
+  const unlessWrongType = async <T>(item: string, read: () => Promise<T>): Promise<T | null> => {
+    try { return await read(); } catch (error) {
+      if (!(error instanceof RedisCommandFailed) || error.code !== "WRONGTYPE") throw error;
+      skipMalformed(item);
+      return null;
+    }
+  };
   const load = async (roomKey: string) => {
     const raw = await redis.run((client) => client.get(roomKey));
     if (raw === null) return { raw: "", json: "", room: null, expired: false };
@@ -94,8 +107,7 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
       notifyPresence = notify;
       malformed.delete(roomKey);
     } catch {
-      if (!malformed.has(roomKey)) console.warn("Redis skipped malformed room", roomKey);
-      malformed.add(roomKey);
+      skipMalformed(roomKey);
       return { raw, json, room: null, expired: false, corrupt: true };
     }
     const ids = [...socketIds(room)];
@@ -244,13 +256,13 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
         (await roomKeys(keyPrefix)).filter((item) => wanted(item.slice(keyPrefix.length)))));
       const rooms = new Map<string, LinkRoom>();
       await Promise.all(keys.map(async (roomKey) => {
-        const { room } = await load(roomKey);
+        const room = (await unlessWrongType(roomKey, () => load(roomKey)))?.room;
         if (room) rooms.set(refKey(room.ref), room);
       }));
       const ids = new Set([...rooms.keys(), ...pageKeys.map((page) => page.slice(pagePrefix.length))]);
       const cutoff = ids.size ? await pageCutoff() : undefined;
       const snapshots = await Promise.all([...ids].map(async (id) => {
-        const room = rooms.get(id);
+        const room = rooms.get(id) ?? null;
         let ref: RoomRef;
         try {
           const [workspace, project, tenant] = JSON.parse(id);
@@ -258,7 +270,7 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
           if (tenant !== undefined && typeof tenant !== "string") return null;
           ref = { workspace, id: project, ...(tenant !== undefined && { tenant }) };
         } catch { return null; }
-        return withPages(ref, room ?? null, cutoff);
+        return await unlessWrongType(pagePrefix + id, () => withPages(ref, room, cutoff)) ?? room;
       }));
       return snapshots.filter((room) => room !== null);
     },
@@ -301,14 +313,15 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
       const min = keys.length ? await pageCutoff() : "+inf";
       for (const roomKey of keys) {
         const pageKey = pagePrefix + roomKey.slice(roomPrefix.length);
-        const pages = await redis.run((client) => client.zcount(pageKey, min, "+inf"));
-        const result = await update(roomKey, null, (room, expired) => {
+        // Unknown pages keep the room.
+        const pages = await unlessWrongType(pageKey, () => redis.run((client) => client.zcount(pageKey, min, "+inf")));
+        const result = await unlessWrongType(roomKey, () => update(roomKey, null, (room, expired) => {
           if (!pruneRoom(room, cutoff) && pages === 0) return false;
           const graceExpired = now !== undefined && expireReconnectGrace(room, now);
           const agentReplyExpirations = now === undefined ? [] : expireRoomAgentReplies(room, now);
           if (expired || graceExpired || agentReplyExpirations.length) return { room, agentReplyExpirations };
           return true;
-        }, { prune: true });
+        }, { prune: true }));
         if (result && result !== true) changed.push({ ...result.room, agentReplyExpirations: result.agentReplyExpirations });
       }
       return changed;

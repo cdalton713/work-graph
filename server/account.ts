@@ -39,7 +39,7 @@ type Options = {
   telemetry?: Telemetry | null;
   endSession: (c: Context, session: Session) => Promise<void>;
   /** The limit of the usage events of one caller: 0, or the ms until the next one. */
-  usageLimit: (caller: string) => Promise<number>;
+  usageLimit: (caller: string, events?: number) => Promise<number>;
   /** Record an error that the answer does not explain. */
   report: (error: Error, c: Context) => void;
   /** Linear OAuth can attach more workspaces (`WG_LINEAR_ATTACH_OAUTH`). Off: the page offers only personal API keys. */
@@ -55,23 +55,26 @@ const redisAttempt = `
   local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
   local window = tonumber(ARGV[1])
   redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - window)
-  if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[2]) then
-    local first = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
-    return tonumber(first[2]) + window - now
+  local count = tonumber(ARGV[4])
+  local over = redis.call('ZCARD', KEYS[1]) + count - tonumber(ARGV[2])
+  if over > 0 then
+    local last = redis.call('ZRANGE', KEYS[1], over - 1, over - 1, 'WITHSCORES')
+    return tonumber(last[2]) + window - now
   end
-  redis.call('ZADD', KEYS[1], now, ARGV[3])
+  for i = 1, count do redis.call('ZADD', KEYS[1], now, ARGV[3] .. i) end
   redis.call('PEXPIRE', KEYS[1], window)
   return 0
 `;
 
+/** The ms until the attempts fit in the window, or 0 when it counted them. `count` attempts count together or not at all. */
 export function attemptLimit({ redis, prefix, now }: Pick<Options, "redis" | "prefix" | "now">,
   namespace = "account-key-attempts:", window = windowMs, limit = maxAttempts) {
   const attempts = new Map<string, number[]>();
   let nextPrune = 0;
-  return async (account: string) => {
+  return async (account: string, count = 1) => {
     if (redis) {
       return Number(await redis.write((client) =>
-        client.eval(redisAttempt, 1, prefix + namespace + account, window, limit, randomUUID()), false));
+        client.eval(redisAttempt, 1, prefix + namespace + account, window, limit, randomUUID(), count), false));
     }
     const time = now(), cutoff = time - window;
     if (time >= nextPrune) {
@@ -79,8 +82,9 @@ export function attemptLimit({ redis, prefix, now }: Pick<Options, "redis" | "pr
       nextPrune = time + window;
     }
     const recent = attempts.get(account)?.filter((at) => at > cutoff) ?? [];
-    if (recent.length >= limit) return recent[0] + window - time;
-    attempts.set(account, [...recent, time]);
+    const over = recent.length + count - limit;
+    if (over > 0) return recent[over - 1] + window - time;
+    attempts.set(account, [...recent, ...Array<number>(count).fill(time)]);
     return 0;
   };
 }
@@ -268,25 +272,29 @@ export function accountRoutes(options: Options) {
     }
     const { account, accounts } = c.var;
     const resolve = () => accountUsage(account);
+    // Usage data has one queue for all accounts. One account must not fill it, and it must not fail the request.
+    const emit = async (events: number, send: (usage: Telemetry) => void) => {
+      if (telemetry && await options.usageLimit(account.id, events).catch(() => 1) === 0) send(telemetry);
+    };
     if (name !== undefined || skipped !== undefined) {
       await accounts.setOnboarding(account.id, name, skipped);
-      if (name && !account.nameConfirmed) telemetry?.emit("onboarding_step", { step: "name" }, resolve, account.id);
-      if (skipped && !account.onboardingSkipped) telemetry?.emit("onboarding_skipped", {}, resolve, account.id);
+      if (name && !account.nameConfirmed) await emit(1, (usage) => usage.emit("onboarding_step", { step: "name" }, resolve, account.id));
+      if (skipped && !account.onboardingSkipped) await emit(1, (usage) => usage.emit("onboarding_skipped", {}, resolve, account.id));
     }
     if (telemetry && (step === "workspaces" ||
         (step === "teams" && account.connections.every(({ team }) => !!team)) ||
-        (step === "setup" && (await accounts.tokenSummary(account.id)).tokens.length > 0))
-        // Usage data has one queue for all accounts. One account must not fill it, and it must not fail the request.
-        && await options.usageLimit(account.id).catch(() => 1) === 0) {
-      telemetry.emit("onboarding_step", { step }, resolve, account.id);
+        (step === "setup" && (await accounts.tokenSummary(account.id)).tokens.length > 0))) {
+      await emit(1, (usage) => usage.emit("onboarding_step", { step }, resolve, account.id));
     }
     if (complete && telemetry && account.nameConfirmed && account.connections.every(({ team }) => !!team)) {
       const { tokens, connected } = await accounts.tokenSummary(account.id);
       if (connected && tokens.length) {
         let claimed: Promise<boolean> | undefined;
         const once = () => claimed ??= accounts.claimOnboardingComplete(account.id);
-        telemetry.emit("onboarding_step", { step: "connect" }, resolve, account.id, once);
-        telemetry.emit("onboarding_complete", {}, resolve, account.id, once);
+        await emit(2, (usage) => {
+          usage.emit("onboarding_step", { step: "connect" }, resolve, account.id, once);
+          usage.emit("onboarding_complete", {}, resolve, account.id, once);
+        });
       }
     }
     return c.json({ ok: true });

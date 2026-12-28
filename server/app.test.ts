@@ -2107,7 +2107,9 @@ it.skipIf(!localRedis).each([
 it("checks the other tenants while one tenant waits for Linear or fails", async () => {
   graphLinear();
   const directory = testTenants(TEAM);
-  const page = createApp(hostedRoles, { team: TEAM, dist, auth: rolesAuth, tenants: directory.tenants, watchMs: 0 });
+  // Only the timer of the check is fake: the rest of the work runs in real time.
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const page = createApp(hostedRoles, { team: TEAM, dist, auth: rolesAuth, tenants: directory.tenants, watchMs: 30_000 });
   const answer = vi.mocked(fetch).getMockImplementation()!;
   const asked = { ada: 0, grace: 0 };
   let release = () => {}, broken = false;
@@ -2124,31 +2126,38 @@ it("checks the other tenants while one tenant waits for Linear or fails", async 
       if (tenant === "ada") await held;
       return answer(url, init);
     });
-    const first = page.link.check();
-    await vi.waitFor(() => expect(asked).toEqual({ ada: expect.toSatisfy((count: number) => count > 0), grace: expect.toSatisfy((count: number) => count > 0) }));
-    const { ada } = asked;
-    // The next round of the timer: the slow tenant keeps its one check.
-    const second = page.link.check();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(asked.ada).toBe(ada);
-    release();
-    await Promise.all([first, second]);
-    // A tenant that fails does not end the round of the others.
+    const lookups = { ada: 0, grace: 0 };
     const byId = directory.tenants.byId;
-    const checked: string[] = [];
     directory.tenants.byId = async (id) => {
+      lookups[id as keyof typeof lookups]++;
       if (broken && id === "ada") throw new Error("tenant lookup failed");
-      checked.push(id);
       return byId(id);
     };
-    broken = true;
+    vi.advanceTimersByTime(30_000);
+    await vi.waitFor(() => expect(Math.min(asked.ada, asked.grace)).toBeGreaterThan(0));
+    await vi.waitFor(() => expect(lookups).toEqual({ ada: 1, grace: 1 }));
+    const { ada } = asked;
+    // The next round of the timer: the slow tenant keeps its one check, and the other tenant gets a new one.
+    // The first check of the other tenant can still be at its end, so more rounds can be necessary.
+    await vi.waitFor(() => {
+      vi.advanceTimersByTime(30_000);
+      expect(lookups.grace).toBeGreaterThan(1);
+    });
+    expect(lookups.ada).toBe(1);
+    expect(asked.ada).toBe(ada);
+    release();
     await page.link.check();
-    expect(checked).toContain("grace");
+    // A tenant that fails does not end the round of the others.
+    broken = true;
+    const { grace } = lookups;
+    await page.link.check();
+    expect(lookups.grace).toBeGreaterThan(grace);
     expect(error).toHaveBeenCalledWith("link:", expect.objectContaining({ message: "tenant lookup failed" }));
   } finally {
     release();
     error.mockRestore();
     page.link.stop();
+    vi.useRealTimers();
   }
 });
 
@@ -3109,8 +3118,9 @@ describe("sign-in of the viewer", () => {
     const options = { team: "WG", dist, workspaces: [workWorkspace()], readOnly: false, auth: rolesAuth,
       linkToken: rolesToken, watchMs: 0, redisUrl: redis.url,
       // Each step below waits for `readyWaitMs`, and the reconnect delay grows to `retryMaxMs` meanwhile. The default of
-      // 3 s for each one made the last wait a race with the reconnect of both servers.
-      redisTiming: { retryMaxMs: 100, readyWaitMs: 200 } };
+      // 3 s for each one made the last wait a race with the reconnect of both servers. The wait stays longer than the
+      // 500 ms that a request has for Redis, so that the end of that time is what a signed-in read meets here.
+      redisTiming: { retryMaxMs: 100, readyWaitMs: 1_000 } };
     const first = createApp(hostedRoles, options), second = createApp(hostedRoles, options);
     const live = await rolesHeaders("ada@example.com", "live");
     const ended = await rolesHeaders("ada@example.com", "ended");

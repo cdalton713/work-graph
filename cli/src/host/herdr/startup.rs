@@ -304,6 +304,8 @@ fn restart_label(binding: &Binding, job: &str) -> String {
     format!("{}-{job}", binding.name)
 }
 
+/// The binding of the agent that an interrupted start of this job left running. No agent
+/// starts here, so a tab that a person has split is no problem.
 pub(super) fn restarted(row: &Value, job: &str, finished: bool) -> Result<Option<Value>> {
     let mut binding = Binding::read(&row["binding"])?;
     let target = binding.target();
@@ -314,13 +316,26 @@ pub(super) fn restarted(row: &Value, job: &str, finished: bool) -> Result<Option
         .workspace
         .as_deref()
         .ok_or_else(|| Error::Refused("herdr binding has no workspace".into()))?;
-    let label = restart_label(&binding, job);
-    let location = recovery_location(&target, &binding, workspace, field(row, "path")?, &label)?;
-    let Some((tab, pane)) = location.filter(|(_, pane)| agent["pane_id"] == *pane) else {
+    let pane = field(&agent, "pane_id")?;
+    let panes = target.read(&["pane", "list", "--workspace", workspace])?;
+    let Some(tab) = array(&panes["result"], "panes")?
+        .iter()
+        .find(|row| row["pane_id"] == pane)
+        .and_then(|row| row["tab_id"].as_str())
+    else {
         return Ok(None);
     };
-    binding.tab = Some(tab);
-    binding.pane = Some(pane);
+    if !(binding.matches(&agent) && binding.tab.as_deref() == Some(tab)) {
+        let label = restart_label(&binding, job);
+        let tabs = target.read(&["tab", "list", "--workspace", workspace])?;
+        if !array(&tabs["result"], "tabs")?.iter().any(|row| {
+            row["tab_id"] == tab && (row["label"] == label || row["label"] == binding.name)
+        }) {
+            return Ok(None);
+        }
+    }
+    binding.tab = Some(tab.into());
+    binding.pane = Some(pane.into());
     if finished {
         return Ok(Some(binding.value()));
     }

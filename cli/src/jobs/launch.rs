@@ -937,6 +937,14 @@ pub(super) struct ClaimInput<'a> {
     pub mail: Option<&'a str>,
 }
 
+/// Finish the start and the receipt of the job of a hosted claim.
+fn recover_claim(ctx: &Context, k: &str, row: &Value) -> Result<(), String> {
+    if !crate::host::resume_herdr_worker(ctx, k, "claim", row)? && row["step"] == "receipt" {
+        crate::host::finish_receipt(ctx, k, "claim")?;
+    }
+    Ok(())
+}
+
 pub(super) fn claim(
     ctx: &Context,
     k: &str,
@@ -979,6 +987,16 @@ pub(super) fn claim(
         })
         .transpose()?;
     if effect.as_ref().is_some_and(|effect| effect.done) {
+        // The claim is complete. A later restart or receipt of its job can still be open.
+        let km = crate::host::view(&stored);
+        let row = &km["run"]["nodes"][k];
+        if row["mail_claim"].as_str() == input.mail
+            && matches!(row["step"].as_str(), Some("restart-agent" | "receipt"))
+            && matches!(row["state"].as_str(), Some("starting" | "running"))
+        {
+            ctx.lease(&km, k)?;
+            recover_claim(ctx, k, row)?;
+        }
         return Ok(0);
     }
     let mut claim_mail = ClaimMail {
@@ -1026,15 +1044,7 @@ pub(super) fn claim(
     {
         reservation.release = false;
         claim_mail.effect = None;
-        if crate::host::resume_herdr_worker(ctx, k, "claim", &km["run"]["nodes"][k])? {
-            if let Some(effect) = &effect {
-                effect.finish()?;
-            }
-            return Ok(0);
-        }
-        if row["step"] == "receipt" {
-            crate::host::finish_receipt(ctx, k, "claim")?;
-        }
+        recover_claim(ctx, k, &km["run"]["nodes"][k])?;
         if let Some(effect) = &effect {
             effect.finish()?;
         }

@@ -96,36 +96,80 @@ impl Message {
             .map(|(_, key, row)| (key, row))
     }
 
-    /// The state of the job that this result is from. Every command that accepts, offers,
-    /// or replaces a result uses this decision.
-    pub(crate) fn completion(&self, row: &Value) -> Completion {
-        let job = &self.body["job"];
-        if job.is_string() && *job == row["mail_job"] && *job == row["mail_settled"] {
-            return Completion::Settled("job already settled");
-        }
-        // From the reservation of a job until its start is recorded, only that job counts.
-        let reserved = row["state"] == "starting" && row["mail_pending"].is_string();
-        let current = &row[if reserved { "mail_pending" } else { "mail_job" }];
-        if !job.is_string() || job != current {
-            Completion::Superseded("from an earlier job")
-        } else if reserved {
-            Completion::Pending
-        } else {
-            Completion::Adopted
-        }
+    /// The state of the job that this result is from.
+    pub(crate) fn completion(&self, row: &Value) -> JobState {
+        self.body["job"]
+            .as_str()
+            .map_or(JobState::Superseded, |job| job_state(row, job))
     }
 }
 
-pub(crate) enum Completion {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobState {
     /// The start of the job is not recorded. A resume adopts the job, and then `wg done`
     /// can settle it.
     Pending,
     /// The run row names the job as current.
     Adopted,
     /// A later job replaced this one.
-    Superseded(&'static str),
+    Superseded,
     /// `wg done` settled the job.
-    Settled(&'static str),
+    Settled,
+}
+
+impl JobState {
+    /// Why `wg done` cannot settle a job in this state.
+    pub(crate) fn refusal(self) -> &'static str {
+        match self {
+            Self::Pending => {
+                "the start of this job is not recorded; run the same wg claim --send again or wg dispatch --run, then wg done"
+            }
+            Self::Adopted => "the job is current",
+            Self::Superseded => "from an earlier job",
+            Self::Settled => "job already settled",
+        }
+    }
+}
+
+pub(crate) struct CurrentJob<'a> {
+    pub id: &'a str,
+    pub state: JobState,
+}
+
+/// The one job of a run row whose result counts. Only this function chooses between the job
+/// fields of the row. From the reservation of a job until its start is recorded, only that
+/// job counts. The first job of a worker is reserved in `mail_job` with the worker's name.
+pub(crate) fn current_job(row: &Value) -> Option<CurrentJob<'_>> {
+    let starting = row["state"] == "starting";
+    if starting && let Some(id) = row["mail_pending"].as_str() {
+        return Some(CurrentJob {
+            id,
+            state: JobState::Pending,
+        });
+    }
+    let id = row["mail_job"].as_str()?;
+    let state = if row["mail_settled"] == id {
+        JobState::Settled
+    } else if starting && row["mail_start"] == id {
+        JobState::Pending
+    } else {
+        JobState::Adopted
+    };
+    Some(CurrentJob { id, state })
+}
+
+pub(crate) fn job_state(row: &Value, job: &str) -> JobState {
+    match current_job(row) {
+        Some(current) if current.id == job => current.state,
+        _ if row["mail_job"] == job && row["mail_settled"] == job => JobState::Settled,
+        _ => JobState::Superseded,
+    }
+}
+
+/// Record that the given job of the row is settled.
+pub(crate) fn settle(row: &mut Value, job: &str) {
+    row["mail_job"] = json!(job);
+    row["mail_settled"] = json!(job);
 }
 
 /// A `worker_done` that `wg done` has not settled.
@@ -313,8 +357,8 @@ impl Mailbox {
                 .worker_row(km, host)
                 .map_or(&Value::Null, |(_, row)| row);
             let state = match message.completion(row) {
-                Completion::Settled(_) if entry.is_some() => EffectState::Done,
-                Completion::Settled(_) | Completion::Superseded(_) => EffectState::Stale,
+                JobState::Settled if entry.is_some() => EffectState::Done,
+                JobState::Settled | JobState::Superseded => EffectState::Stale,
                 _ => continue,
             };
             handled.insert(
@@ -596,9 +640,9 @@ fn current_done(
             return None;
         }
         let pending = match message.completion(row) {
-            Completion::Pending => true,
-            Completion::Adopted => false,
-            Completion::Superseded(_) | Completion::Settled(_) => return None,
+            JobState::Pending => true,
+            JobState::Adopted => false,
+            JobState::Superseded | JobState::Settled => return None,
         };
         Some(Unsettled {
             job: message.body["job"].as_str()?.into(),

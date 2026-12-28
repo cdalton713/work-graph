@@ -70,6 +70,31 @@ fn herdr_finishes_the_receipt_of_a_finished_job() {
 }
 
 #[test]
+fn herdr_settles_only_the_current_job_without_mail() {
+    herdr_workers("done_without_mail");
+}
+
+#[test]
+fn herdr_keeps_a_result_from_a_claim() {
+    herdr_workers("result_as_claim");
+}
+
+#[test]
+fn herdr_adopts_a_finished_job_from_a_changed_tab() {
+    herdr_workers("split_tab");
+}
+
+#[test]
+fn herdr_repeats_the_open_steps_of_a_prompted_claim() {
+    herdr_workers("repeated_claim");
+}
+
+#[test]
+fn herdr_does_not_start_a_finished_first_job_again() {
+    herdr_workers("first_start");
+}
+
+#[test]
 fn herdr_can_store_an_agent_binding_before_the_tab_exists() {
     let host = for_row(&json!({"host": "herdr"})).expect("registered herdr host");
     let worker = Regex::new(r"^wg-[a-f0-9]{12}$").unwrap();

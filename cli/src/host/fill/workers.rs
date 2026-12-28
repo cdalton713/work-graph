@@ -1,5 +1,5 @@
 use super::{
-    mailbox::{self, FIRST_PROMPT, Kind, Mailbox, Unsettled, Worker, canonical},
+    mailbox::{self, FIRST_PROMPT, JobState, Kind, Mailbox, Unsettled, Worker, canonical},
     nudge,
 };
 use crate::{
@@ -67,6 +67,13 @@ pub(in crate::host) fn start(
             Ok(())
         })?;
         step = "trust";
+    }
+    if host.name() == "herdr"
+        && saved.is_some()
+        && step == "agent"
+        && recover_start(ctx, key, command, row)?
+    {
+        return Ok(0);
     }
     if step == "trust" {
         host.trust_worker(agent, &dir)?;
@@ -250,7 +257,8 @@ pub(crate) fn finish_receipt(ctx: &Context<'_>, key: &str, command: &str) -> Res
     let job = field(row, "job")?;
     let marker_id = row["mail_claim"]
         .as_str()
-        .unwrap_or(field(row, "mail_job")?);
+        .or(mailbox::current_job(row).map(|job| job.id))
+        .ok_or("the run row names no job")?;
     ctx.mail_comment(
         id,
         &format!("Claimed: dispatch {dispatch}, worktree {path}, job {job}"),
@@ -286,12 +294,19 @@ pub(crate) fn resume_herdr_worker(
     command: &str,
     row: &Value,
 ) -> Result<bool> {
-    if row["host"] != "herdr"
-        || !(row["state"] == "running"
-            || row["state"] == "starting"
-                && (row["step"] == "restart-agent" || row["mail_pending"].is_string()))
-    {
+    let pending = mailbox::current_job(row).is_some_and(|job| job.state == JobState::Pending);
+    if row["host"] != "herdr" || !(row["state"] == "running" || pending) {
         return Ok(false);
+    }
+    // The first job of a worker has no earlier agent to replace: the start repeats itself.
+    if pending && row["mail_pending"].is_null() {
+        let Some(done) = unsettled(ctx, row)? else {
+            return Ok(false);
+        };
+        if command == "dispatch" {
+            ctx.lease(&ctx.km()?, key)?;
+        }
+        return record_finished(ctx, key, command, row, &done);
     }
     let recovered = restart_if_dead(host::for_caller(), ctx, key, command, row, None)?;
     if !recovered && command == "dispatch" && row["step"] == "receipt" {
@@ -300,6 +315,69 @@ pub(crate) fn resume_herdr_worker(
         return Ok(true);
     }
     Ok(recovered)
+}
+
+/// The result of the current job that `wg done` has not settled.
+fn unsettled(ctx: &Context<'_>, row: &Value) -> Result<Option<Unsettled>> {
+    mailbox::unsettled_completion(ctx.dir, row)
+}
+
+/// A finished job never starts again. Record what an interrupted command left open, so that
+/// `wg done` can settle the result. False: nothing is open.
+fn record_finished(
+    ctx: &Context<'_>,
+    key: &str,
+    command: &str,
+    row: &Value,
+    done: &Unsettled,
+) -> Result<bool> {
+    if done.pending {
+        let binding = if matches!(row["step"].as_str(), Some("agent" | "restart-agent")) {
+            host::herdr_worker_restarted(row, &done.job, true).unwrap_or_else(|error| {
+                eprintln!("warn {key}: the pane of the finished job is not verified: {error}");
+                None
+            })
+        } else {
+            None
+        };
+        let dispatch = field(row, "dispatch")?;
+        settle_start(ctx, key, command, dispatch, binding, Some(&done.job))?;
+    } else if row["step"] == "receipt" {
+        finish_receipt(ctx, key, command)?;
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Adopt the first job of a worker when an interrupted start left its agent running, or when
+/// that agent finished the job.
+fn recover_start(ctx: &Context<'_>, key: &str, command: &str, row: &Value) -> Result<bool> {
+    let finished = || -> Result<bool> {
+        unsettled(ctx, row)?.map_or(Ok(false), |done| {
+            record_finished(ctx, key, command, row, &done)
+        })
+    };
+    if finished()? {
+        return Ok(true);
+    }
+    let live = host::herdr_worker_restarted(row, field(row, "dispatch")?, false)?;
+    // The worker can finish between the first check and its exit.
+    if finished()? {
+        return Ok(true);
+    }
+    let Some(binding) = live else {
+        return Ok(false);
+    };
+    settle_start(
+        ctx,
+        key,
+        command,
+        field(row, "dispatch")?,
+        Some(binding),
+        None,
+    )?;
+    Ok(true)
 }
 
 fn restart_if_dead(
@@ -314,38 +392,24 @@ fn restart_if_dead(
         return Ok(false);
     }
     let retry = row["step"] == "restart-agent";
+    let current = || {
+        mailbox::current_job(row)
+            .map(|job| job.id)
+            .ok_or("the run row names no job")
+    };
     let dispatch = field(row, "dispatch")?;
     let lease = || match (command, spec) {
         ("dispatch", None) => ctx.lease(&ctx.km()?, key),
         _ => Ok(()),
     };
-    let unsettled = || mailbox::unsettled_completion(ctx.dir, row);
-    // A finished job never starts again. Record what an interrupted command left open, so
-    // that `wg done` can settle the result.
-    let recorded = |done: &Unsettled| -> Result<bool> {
-        if done.pending {
-            lease()?;
-            let binding = if retry {
-                host::herdr_worker_restarted(row, &done.job, true)?
-            } else {
-                None
-            };
-            settle_start(ctx, key, command, dispatch, binding, Some(&done.job))?;
-        } else if row["step"] == "receipt" {
-            lease()?;
-            finish_receipt(ctx, key, command)?;
-        } else {
-            return Ok(false);
+    if let Some(done) = unsettled(ctx, row)? {
+        lease()?;
+        if record_finished(ctx, key, command, row, &done)? {
+            return Ok(true);
         }
-        Ok(true)
-    };
-    if let Some(done) = unsettled()?
-        && recorded(&done)?
-    {
-        return Ok(true);
     }
     let restarted = if retry {
-        host::herdr_worker_restarted(row, field(row, "mail_pending")?, false)?
+        host::herdr_worker_restarted(row, current()?, false)?
     } else if host::herdr_worker_live(row)? {
         return Ok(false);
     } else {
@@ -356,12 +420,10 @@ fn restart_if_dead(
     crate::workflow::settings::safe_target(&dir, ".wg/").map_err(|error| error.to_string())?;
     let inbox = Mailbox::at(&dir);
     let reserve = || -> Result<(String, PathBuf)> {
-        let pending = row["mail_pending"].as_str();
-        let replay = if row["state"] == "running" {
-            row["mail_job"].as_str()
-        } else {
-            pending
-        };
+        // A starting row without a reservation still names the job before this one.
+        let replay = mailbox::current_job(row)
+            .filter(|job| job.state == JobState::Pending || row["state"] == "running")
+            .map(|job| job.id);
         // Keep unread mail idempotent. Reissue read mail under a new job ID so
         // the replacement can read it and a late result cannot settle it.
         let id = match replay {
@@ -402,9 +464,9 @@ fn restart_if_dead(
     // The worker can finish between the first check and its exit. It writes its result under
     // this lock, so none can arrive between the second check and the new job ID.
     let lock = inbox.lock()?;
-    if let Some(done) = unsettled()? {
+    if let Some(done) = unsettled(ctx, row)? {
         drop(lock);
-        return if recorded(&done)? {
+        return if record_finished(ctx, key, command, row, &done)? {
             Ok(true)
         } else {
             Err(format!(
@@ -414,10 +476,7 @@ fn restart_if_dead(
         };
     }
     let (id, spec) = if retry {
-        (
-            field(row, "mail_pending")?.to_owned(),
-            field(row, "restart_spec")?.into(),
-        )
+        (current()?.to_owned(), field(row, "restart_spec")?.into())
     } else {
         reserve()?
     };
@@ -472,8 +531,9 @@ fn queue_follow_up(
     let km = ctx.km()?;
     let row = &km["run"]["nodes"][key];
     let dir = canonical(Path::new(field(row, "path")?))?;
-    let id = if let Some(id) = row["mail_pending"].as_str() {
-        id.to_owned()
+    let reserved = mailbox::current_job(row).filter(|job| job.state == JobState::Pending);
+    let id = if let Some(job) = reserved {
+        job.id.to_owned()
     } else {
         let id = mailbox::random_id();
         // Reserve the ID before the outbox write. A retry uses it even when the
@@ -536,7 +596,9 @@ pub(crate) fn send_follow_up(dir: &Path, key: &str, subject: &str, body: &Path) 
         ctx.change(key, "claim", |r| {
             r["step"] = json!("mail-send");
             r["state"] = json!("starting");
-            r.as_object_mut().unwrap().remove("mail_pending");
+            for field in ["mail_start", "mail_pending"] {
+                r.as_object_mut().unwrap().remove(field);
+            }
             Ok(())
         })?;
     }

@@ -108,6 +108,9 @@ def check(root, binary, settings, part):
 
         handled = fixture.core / ".wg/mail/handled.json"
 
+        def effects():
+            return read(handled) if handled.exists() else {}
+
         def during_lookup(action):
             """Make the worker act while the next command looks up its agent."""
             write(state_file, dict(read(state_file), during_lookup=action))
@@ -382,6 +385,122 @@ def check(root, binary, settings, part):
                 assert current()["step"] == "receipt-done"
                 assert sum(marker in item["body"] for item in service.comments) == 1
 
+        def done_without_mail():
+            """wg done --dispatch settles the current job only, and never a replaced one."""
+            _, replaced = interrupted_restart()
+            done = finish("Complete.")
+            exit_agent()
+            before = current()
+            for reason in ((), ("--failed", "Try again.")):
+                output = run("done", fixture.core, "a", "--dispatch", NAME, *reason, code=2)
+                assert "is not recorded" in output
+                assert current() == before
+            run(*dispatch)
+            run(*settle, "--mail", done)
+            assert current()["mail_settled"] == replaced["mail_job"]
+            # Without a result, --failed gives up the reserved job and not the job before it.
+            _, replaced = interrupted_restart()
+            run(*settle)
+            assert current()["mail_settled"] == replaced["mail_job"]
+            exit_agent()
+
+        def result_as_claim():
+            """A claim cannot use up the result of the current job and start that work again."""
+            interrupted_claim()
+            pending = current()["mail_pending"]
+            done = finish("Complete.")
+            exit_agent()
+            starts = calls("agent", "start")
+            before = effects()
+            assert "is the result of the current job" in run(*claim, "--mail", done, code=2)
+            assert effects() == before
+            assert current()["mail_pending"] == pending
+            run(*claim)
+            adopted(pending, starts)
+            before = effects()
+            assert "a job is live" in run(*claim, "--mail", done, code=1)
+            assert effects() == before
+            run(*settle, "--mail", done)
+            assert calls("agent", "start") == starts
+
+        def split_tab():
+            """A changed tab cannot block the result of a finished job."""
+            for change in ({"split": True}, {"label": "renamed"}):
+                old, replaced = interrupted_restart()
+                done = finish("Complete.")
+                state = read(state_file)
+                state["tabs"][replaced["binding"]["tab"]].update(change)
+                write(state_file, state)
+                starts = calls("agent", "start")
+                run(*(dispatch if "split" in change else claim))
+                adopted(replaced["mail_job"], starts)
+                # The binding changes only when the lookup can verify the pane.
+                assert current()["binding"] == (replaced if "split" in change else old)["binding"]
+                run(*settle, "--mail", done)
+
+        def repeated_claim():
+            """The original claim returns success only when nothing of its job is open."""
+            work.write_text("Use the live agent.\n")
+            run("mail", "escalate", "Please fix.", worker=True)
+            question, = (item["id"] for item in map(read, (fixture.core / ".wg/mail/in").glob("*.json"))
+                         if item["type"] == "escalation")
+            write(state_file, {"tabs": {TAB: {"label": NAME, "pane": PANE}}})
+            prompted = (*claim, "--mail", question)
+            run(*prompted)
+            old = current()
+            run(*next_cmd)
+            show_job("Use the live agent.")
+            write(state_file, {"tabs": {}})
+            run(*dispatch)
+            replaced = current()
+            assert read(handled)[question] == {"effect": "claim", "state": "done"}
+            interrupt(step="restart-agent", mail_job=old["mail_job"], binding=old["binding"],
+                      restart_spec=str(work))
+            done = finish("Fixed.")
+            exit_agent()
+            starts = calls("agent", "start")
+            run(*prompted)
+            adopted(replaced["mail_job"], starts)
+            # The last write of the receipt is lost after the message is marked as done.
+            saved = read(keymap)
+            saved["run"]["hosted"]["herdr"]["nodes"]["a"]["step"] = "receipt"
+            write(keymap, saved)
+            run(*prompted)
+            adopted(replaced["mail_job"], starts)
+            run(*settle, "--mail", done)
+            settled = current()
+            run(*prompted)
+            assert current() == settled and calls("agent", "start") == starts
+
+        def first_start():
+            """The first job of a worker follows the same rule before its start is recorded."""
+            run(*claim)
+            exit_agent()
+            for action in ("live", "finish", "exited"):
+                # Each pass stands for a new worker whose job ID is its own name.
+                first = dict(read(fixture.work / ".wg/worker.json"), job=NAME)
+                write(fixture.work / ".wg/worker.json", first)
+                for folder in (fixture.work / ".wg/mail/sent", fixture.core / ".wg/mail/in"):
+                    for path in folder.glob("*.json"):
+                        if read(path)["type"] == "worker_done":
+                            path.unlink()
+                handled.unlink(missing_ok=True)
+                write(state_file, {"tabs": {TAB: {"label": NAME, "pane": PANE}}})
+                run(*settle)
+                run(*claim)
+                interrupt(step="agent", fresh_worker=True, mail_start=NAME, mail_job=NAME,
+                          mail_pending=None, mail_settled=None)
+                assert "agent" in read(state_file)
+                starts = calls("agent", "start")
+                if action == "finish":
+                    during_lookup("finish")
+                elif action == "exited":
+                    run("mail", "done", "Complete.", worker=True)
+                    exit_agent()
+                    assert "is not recorded" in run(*settle, "--mail", worker_done(), code=2)
+                run(*(dispatch if action == "exited" else claim))
+                adopted(NAME, starts)
+
         if part == "session_restart":
             session_restart()
         else:
@@ -389,7 +508,8 @@ def check(root, binary, settings, part):
             work.write_text("Use the live agent.\n")
             {scenario.__name__: scenario for scenario in (
                 adopted_jobs, finish_during_claim, interrupted_restart_lives, finished_restart,
-                replaced_result, prompted_claim, claim_receipt)}[part]()
+                replaced_result, prompted_claim, claim_receipt, done_without_mail, result_as_claim,
+                split_tab, repeated_claim, first_start)}[part]()
 
     assert not service.errors, service.errors
 

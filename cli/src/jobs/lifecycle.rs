@@ -1,4 +1,5 @@
 use super::*;
+use crate::host::mailbox::{self, JobState};
 use crate::{
     linear::{Client, LinearHttp, SystemTiming},
     state::{PlanLock, load_keymap},
@@ -388,13 +389,24 @@ pub(super) fn done(
     let effect = mail
         .map(|id| {
             let stored = ctx.admitted_keymap()?;
-            crate::local::mail::begin(ctx.dir, &stored, k, id, crate::host::mailbox::Effect::Done)
+            crate::local::mail::begin(ctx.dir, &stored, k, id, mailbox::Effect::Done)
         })
         .transpose()?;
     let km = ctx.km()?;
     let row = &km["run"]["nodes"][k];
     if effect.as_ref().is_some_and(|effect| effect.done) {
         return Ok(0);
+    }
+    let job = row["host"]
+        .is_string()
+        .then(|| mailbox::current_job(row))
+        .flatten();
+    if effect.is_none()
+        && let Some(job) = &job
+        && job.state == JobState::Pending
+        && (failed.is_none() || mailbox::unsettled_completion(ctx.dir, row)?.is_some())
+    {
+        return Err(format!("{k}: job {}: {}", job.id, job.state.refusal()));
     }
     let result = finish_job(
         ctx,
@@ -406,12 +418,11 @@ pub(super) fn done(
         effect.as_ref(),
     )?;
     if result == 0 {
-        if row["host"].is_string()
-            && row["mail_job"].is_string()
+        if let Some(job) = &job
             && (failed.is_none() || effect.is_some())
         {
             ctx.change(k, "done", |current| {
-                current["mail_settled"] = row["mail_job"].clone();
+                mailbox::settle(current, job.id);
                 Ok(())
             })?;
         }
@@ -472,7 +483,7 @@ fn finish_job(
         ));
     }
     // The result can arrive before an interrupted start wrote its claim comment.
-    if effect.is_some() && row["state"] == "running" && row["step"] == "receipt" {
+    if row["host"].is_string() && row["state"] == "running" && row["step"] == "receipt" {
         crate::host::finish_receipt(ctx, k, "done")?;
     }
     if !labels.is_empty() {
@@ -489,8 +500,11 @@ fn finish_job(
         }
         if failed.is_some() {
             r["state"] = "failed".into();
-            if effect.is_none() && row["host"].is_string() && row["mail_job"].is_string() {
-                r["mail_settled"] = row["mail_job"].clone();
+            if effect.is_none()
+                && row["host"].is_string()
+                && let Some(job) = mailbox::current_job(row)
+            {
+                mailbox::settle(r, job.id);
             }
         } else {
             r.as_object_mut().unwrap().remove("state");

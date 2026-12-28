@@ -2,7 +2,7 @@
 use crate::host::{
     self,
     mailbox::{
-        self, Completion, Effect, EffectState, Job, Kind, Mailbox, Message, Worker, canonical,
+        self, Effect, EffectState, Job, JobState, Kind, Mailbox, Message, Worker, canonical,
     },
 };
 use clap::{Parser, Subcommand};
@@ -350,25 +350,38 @@ pub(crate) fn begin(
     if saved.as_ref().is_some_and(|entry| entry.effect != effect) {
         return Err(format!("mail {id} is already bound to another effect"));
     }
+    // A claim must not use up the result of the current job: only wg done can settle it.
+    if effect == Effect::Claim
+        && message.kind == Kind::WorkerDone
+        && saved.is_none()
+        && match message.completion(row) {
+            JobState::Pending => true,
+            // The claim itself refuses a running job, and then it releases the mail.
+            JobState::Adopted => row["state"] != "running",
+            JobState::Superseded | JobState::Settled => false,
+        }
+    {
+        return Err(format!(
+            "mail {id} is the result of the current job of {key}: repeat the claim without this --mail if its start is not recorded, then run wg done for it"
+        ));
+    }
     let mut done = saved
         .as_ref()
         .is_some_and(|entry| entry.state == EffectState::Done);
     if effect == Effect::Done && !done {
         match message.completion(row) {
-            Completion::Adopted
+            JobState::Adopted
                 if saved
                     .as_ref()
                     .is_some_and(|entry| entry.state == EffectState::Stale) =>
             {
-                return Err(format!("{key}: mail {id}: job already settled"));
+                return Err(format!("{key}: mail {id}: {}", JobState::Settled.refusal()));
             }
-            Completion::Adopted => (),
-            Completion::Pending => {
-                return Err(format!(
-                    "{key}: mail {id}: the start of this job is not recorded; run the same wg claim --send again or wg dispatch --run, then wg done"
-                ));
+            JobState::Adopted => (),
+            state @ JobState::Pending => {
+                return Err(format!("{key}: mail {id}: {}", state.refusal()));
             }
-            Completion::Settled(_)
+            JobState::Settled
                 if saved
                     .as_ref()
                     .is_some_and(|entry| entry.state == EffectState::Acting) =>
@@ -376,14 +389,14 @@ pub(crate) fn begin(
                 mailbox.mark(id, effect, EffectState::Done)?;
                 done = true;
             }
-            Completion::Settled(reason) | Completion::Superseded(reason) => {
+            state @ (JobState::Settled | JobState::Superseded) => {
                 if saved
                     .as_ref()
                     .is_none_or(|entry| entry.state != EffectState::Stale)
                 {
                     mailbox.mark(id, effect, EffectState::Stale)?;
                 }
-                return Err(format!("{key}: mail {id}: {reason}"));
+                return Err(format!("{key}: mail {id}: {}", state.refusal()));
             }
         }
     }

@@ -49,11 +49,12 @@ elif (noun, verb) == ("agent", "get"):
     raise SystemExit(1)
 elif (noun, verb) == ("tab", "list"):
     assert args == ["--workspace", "w5"]
-    result(tabs=[dict(tab_id=key, label=tab["label"], number=2, pane_count=1)
+    result(tabs=[dict(tab_id=key, label=tab["label"], number=2, pane_count=2 if tab.get("split") else 1)
                  for key, tab in tabs.items()])
 elif (noun, verb) == ("pane", "list"):
     assert args == ["--workspace", "w5"]
-    result(panes=[dict(tab_id=key, pane_id=tab["pane"]) for key, tab in tabs.items()])
+    result(panes=[dict(tab_id=key, pane_id=pane) for key, tab in tabs.items()
+                  for pane in [tab["pane"]] + ["w5:p9"] * bool(tab.get("split"))])
 elif (noun, verb) == ("tab", "create"):
     assert args[:4] == ["--workspace", "w5", "--cwd", cwd]
     key, pane = "w5:t3", "w5:p3"

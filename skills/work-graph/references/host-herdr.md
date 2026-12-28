@@ -24,7 +24,7 @@ approvals.
 
 Repeat the same dispatch command after an interrupted start. A crash during setup or before `wg` saves its completion can run the setup script again.
 
-If a claim or a restart stops before `wg` records its job, the worker can already finish that job. `wg next` then shows the result with the command that records the job, and `wg done` refuses it. Run the same `wg claim --send` again, or `wg dispatch <plan-dir> <key> --run`. The command records the job and starts no second worker. Then run `wg done`. If a restart replaced a job, a late result of the old job is stale.
+If a claim or a restart stops before `wg` records its job, the worker can already finish that job. `wg next` then shows the result with the command that records the job, and `wg done` refuses it. Run the same `wg claim --send` again, or `wg dispatch <plan-dir> <key> --run`. The command records the job and starts no second worker. Then run `wg done`. If a restart replaced a job, a late result of the old job is stale. `wg done` without `--mail` follows the same rule. Do not pass the ID of a result to `wg claim` before `wg done` settled that job: the claim refuses it.
 
 Use `wg claim <plan-dir> <key> <job> --send --work-file <file>` to claim and send a follow-up. If an unhandled message prompted the claim, pass its ID with `--mail <id>`. To send a follow-up after the current job has settled, use `wg mail send <plan-dir> <key> --subject "<subject>" --body-file <file>`.
 

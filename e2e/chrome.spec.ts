@@ -115,10 +115,11 @@ test("the sheet shows the coordinator state and sends full-size commands", async
   await expect(sheet.getByText("coordinator listening", { exact: true })).toBeVisible();
   for (const name of ["Run wg next now", "Pause", "Resume"]) {
     const button = sheet.getByRole("button", { name, exact: true });
+    // The opening animation moves the sheet, and a size read during it can be a fraction below the real one.
+    await sheet.locator(".sheet-layout").evaluate((layout) => Promise.all(layout.getAnimations().map(({ finished }) => finished)));
     const box = (await button.boundingBox())!;
-    // The opening animation of the sheet can give a size a fraction below 44px.
-    expect(box.width).toBeGreaterThanOrEqual(43.5);
-    expect(box.height).toBeGreaterThanOrEqual(43.5);
+    expect(box.width).toBeGreaterThanOrEqual(44);
+    expect(box.height).toBeGreaterThanOrEqual(44);
     await button.click();
     if (name === "Pause") {
       await expect(sheet.getByText("Coordinator paused", { exact: true })).toBeVisible();

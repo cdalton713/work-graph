@@ -1336,6 +1336,8 @@ fn doctor_reports_herdr_agent_args() {
             .command_for(Path::new(env!("CARGO_BIN_EXE_wg")), "doctor", &dir)
             .arg("doctor")
             .env("WG_UI_URL", "http://127.0.0.1:1")
+            // The name that wg uses when it finds no Orca.
+            .env("ORCA_CLI_COMMAND", "orca")
             .env_remove("LINEAR_API_KEY")
             .env_remove("LINEAR_DEFAULT_API_KEY")
             .output()
@@ -1348,6 +1350,7 @@ fn doctor_reports_herdr_agent_args() {
     )
     .unwrap();
     let output = doctor();
+    assert!(!output.contains("FAIL orca"), "{output}");
     let warning = "warn herdr Codex workers stop at the first git commit in a linked worktree; set agent_args.codex (README Config)";
     assert!(output.lines().any(|line| line == warning), "{output}");
     assert!(

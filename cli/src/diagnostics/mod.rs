@@ -288,6 +288,10 @@ pub fn tools() -> Lines {
         ("orca", orca.to_str().unwrap_or("orca"), &["--version"][..]),
     ]
     .into_iter()
+    // An effort in herdr does not need Orca. The bare name means that no Orca was found.
+    .filter(|(name, program, _)| {
+        *name != "orca" || *program != "orca" || crate::host::for_caller().name() == "orca"
+    })
     .map(|(name, program, args)| {
         match machine::output(Command::new(program).args(args), Duration::from_secs(30)) {
             Ok(_) => line("ok", format!("{name}: {program} {}", args.join(" "))),

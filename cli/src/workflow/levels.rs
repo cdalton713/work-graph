@@ -1,5 +1,5 @@
 use super::{
-    load::{ProjectLabel, sync_label},
+    load::{ProjectLabel, assign_label, sync_label},
     *,
 };
 use crate::state::{PlanLock, load_keymap};
@@ -90,13 +90,7 @@ impl Level {
                 .ok_or("missing project labels")?
             {
                 if self.read(std::slice::from_ref(label)) == "on" {
-                    let result = linear.request(
-                        "mutation($id:String!,$l:String!){projectRemoveLabel(id:$id,labelId:$l){success}}",
-                        json!({"id":id,"l":label["id"]}),
-                    )?;
-                    if result["projectRemoveLabel"]["success"] != true {
-                        return Err("could not remove project label".into());
-                    }
+                    assign_label(linear, "projectRemoveLabel", id, &label["id"])?;
                 }
             }
             return Ok(());
@@ -150,12 +144,7 @@ impl Level {
             ));
         }
         let mut linear = client(installation, plan)?;
-        let scope = workspace(installation, plan)?;
-        let scoped = installation
-            .workspaces()
-            .iter()
-            .find(|w| w["id"] == scope)
-            .is_none_or(|w| w["team_labels"] != false);
+        let scoped = team_labels(installation, plan)?;
         let r = linear.request(
             "query($id:String!){project(id:$id){labels(first:50){nodes{name parent{name}}}}}",
             json!({"id":id}),

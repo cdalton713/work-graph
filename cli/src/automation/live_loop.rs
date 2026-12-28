@@ -122,8 +122,7 @@ fn levels(e: &mut Effort, a: &mut Actions, labels: &[Value], record: bool) -> Re
             lines.push(("note".into(), format!("plan-review @effort -: {value}")));
         }
     }
-    let paused =
-        labels.iter().any(|l| l["name"] == "paused") || e.km["run"]["effort"]["paused"] == "yes";
+    let paused = super::hold::paused(labels, &e.km["run"]["effort"]);
     let seen = if paused { "yes" } else { "no" };
     if e.km["run"]["effort"]["paused_seen"] != seen {
         fields.push(("paused_seen", json!(seen)));

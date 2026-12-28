@@ -39,6 +39,7 @@ def scenario(binary, work):
     groups = {}
     active_labels = set()
     links = {}
+    updates = []
     milestones = {}
     archives = []
     mutations = []
@@ -46,6 +47,7 @@ def scenario(binary, work):
     fail_relation_once = True
     claim_reads = []
     refused = set()
+    crowd = []  # the first page of project labels, when it has no place for the labels of a hold
     archive_error = None
     paths = {k: work / k for k in ("clean", "dirty", "unrelated", "custom-coordinator-path")}
     for path in paths.values():
@@ -122,8 +124,21 @@ else:
             groups[uid] = {"id": uid, "name": inp["name"], "isGroup": inp.get("isGroup", False),
                            "parent": groups.get(inp.get("parentId")), "retiredAt": None}
             data = {"projectLabelCreate": {"projectLabel": {"id": uid}}}
+        elif "projectUpdateCreate(" in q:
+            assert v["i"]["projectId"] == "p" and v["i"]["health"] == "atRisk"
+            updates.append({"id": str(len(updates)), "body": v["i"]["body"], "comments": page([]),
+                            "createdAt": f"2026-01-0{len(updates) + 1}T00:00:00Z"})
+            data = {"projectUpdateCreate": {"success": True}}
+        elif "marks:labels(" in q:
+            on = [groups[uid] for uid in active_labels]
+            data = {"project": {"name": "Example", "labels": page(crowd or on), "projectUpdates": page(updates),
+                                "marks": page(label for label in on if label["name"] in ("paused", "on-hold"))}}
+        elif "labels(first:10,filter:{name:{eq:$n}})" in q:
+            data = {"project": {"labels": page(groups[uid] for uid in active_labels if groups[uid]["name"] == v["n"])}}
         elif "project(id:" in q and "labels(first:" in q:
-            data = {"project": {"labels": page(groups[uid] for uid in active_labels)}}
+            data = {"project": {"labels": page(crowd or [groups[uid] for uid in active_labels])}}
+        elif ("projectAddLabel(" in q or "projectRemoveLabel(" in q) and groups[v["l"]]["name"] in refused:
+            data = {q.split("{")[1].split("(")[0]: {"success": False}}
         elif "projectRemoveLabel(" in q:
             active_labels.remove(v["l"])
             data = {"projectRemoveLabel": {"success": True}}
@@ -392,6 +407,76 @@ else:
                 assert run(verb) == f"{title} {level}\n"
                 assert before == mutations
         assert {groups[uid]["name"] for uid in active_labels} == {"standard", "review:thorough"}
+        # The page reads the hold update that wg writes; its body is in contract.json `hold`.
+        before = set(active_labels)
+        assert run("hold") == "not on hold\n" == run("hold", "--clear")
+        first = "on hold: waits for Partner review"
+        assert run("hold", "--waiting-for", " Partner   review ") == first + "\n"
+        assert {groups[uid]["name"] for uid in active_labels - before} == {"on-hold", "paused"}
+        contract = json.loads((HERE.parents[1] / "skills/work-graph/contract.json").read_bytes())
+        sample = contract["hold"]["sample"]
+        # The sample has a date that came, so the hold ended, as on the page.
+        past = f"hold ended: {sample['until']} came; the effort waited for Partner review and stays paused until Human resumes it\n"
+        text = f"{first} · until 2999-01-31 · check every {sample['every_hours']} h: {sample['check']}"
+        assert run("hold", "--waiting-for", sample["waiting_for"], "--until", sample["until"], "--check", sample["check"],
+                   "--every-hours", str(sample["every_hours"])) == past
+        assert updates[-1]["body"] == sample["body"]
+        updates[-1]["body"] = sample["body"].replace(sample["until"], "2999-01-31")
+        assert run("hold") == text + "\n"
+        updates[-1]["comments"] = page([{"body": "Check not met: no answer", "createdAt": "2026-01-03T00:00:00Z"}])
+        assert run("hold") == text + " · last check not met: no answer\n"
+        updates[-1]["comments"] = page([
+            {"body": "Check not met: no answer", "createdAt": "2026-01-03T00:00:00Z"},
+            {"body": "Check met: approved", "createdAt": "2026-01-04T00:00:00Z"},
+            {"body": "a person writes", "createdAt": "2026-01-05T00:00:00Z"}])
+        assert run("hold") == past.replace(sample["until"] + " came", "check met: approved")
+        saved = list(updates)
+        updates.clear()
+        assert run("hold") == "on hold: Linear has no hold update\n"
+        updates.extend(saved)
+        assert run("hold", "--clear") == "hold ended; the effort is resumed\n"
+        assert active_labels == before and len(updates) == 2
+
+        def names():
+            return {groups[uid]["name"] for uid in active_labels - before}
+        # A change of the two labels that stops between them leaves the effort paused, and the same command ends it.
+        for name, left in (("paused", set()), ("on-hold", {"paused"})):
+            refused.add(name)
+            run("hold", "--waiting-for", "x", code=2)
+            assert "projectAddLabel" in outcomes.pop()[2] and names() == left
+            refused.clear()
+        run("hold", "--waiting-for", "x")
+        for name, left in (("paused", {"paused", "on-hold"}), ("on-hold", {"on-hold"})):
+            refused.add(name)
+            run("hold", "--clear", code=2)
+            assert "projectRemoveLabel" in outcomes.pop()[2] and names() == left
+            refused.clear()
+        # --clear also finds the labels behind a full first page, and it ends a pause that an old effort kept in its row.
+        run("hold", "--waiting-for", "x")
+        crowd.extend({"name": f"label {n}", "parent": None} for n in range(50))
+        keymap = json.loads((wgd(work) / "keymap.json").read_text())
+        keymap.setdefault("run", {}).setdefault("effort", {})["paused"] = "yes"
+        (wgd(work) / "keymap.json").write_text(json.dumps(keymap))
+        for args in (("--until", "2999-01-02"), ("--check", "xyz"), ("--every-hours", "5")):
+            run("hold", "--clear", *args, code=2)
+            outcomes.pop()
+        assert names() == {"paused", "on-hold"}
+        # The old pause ends before the last label, so a stop between the two does not hide the hold.
+        refused.add("on-hold")
+        run("hold", "--clear", code=2)
+        assert "projectRemoveLabel" in outcomes.pop()[2] and names() == {"on-hold"}
+        assert "paused" not in json.loads((wgd(work) / "keymap.json").read_text())["run"]["effort"]
+        refused.clear()
+        assert run("hold", "--clear") == "hold ended; the effort is resumed\n"
+        assert not names() and "paused" not in json.loads((wgd(work) / "keymap.json").read_text())["run"]["effort"]
+        crowd.clear()
+        made = len(updates)
+        for args in (("--waiting-for", "x", "--until", "2999- 1-02"), ("--until", "2026-01-31"), ("--waiting-for", " "), ("--waiting-for", "x", "--until", "2026-02-30"),
+                     ("--waiting-for", "x", "--every-hours", "5"), ("--waiting-for", "x", "--clear"),
+                     ("--waiting-for", "x", "--check", "y", "--every-hours", "337")):
+            run("hold", *args, code=2)
+            outcomes.pop()  # the two argument parsers word their errors differently
+        assert active_labels == before and len(updates) == made
         run("approve", "a", "--quote", "go ahead")
         assert comments[-1].endswith('Their words: "go ahead"')
         for key in ("dirty", "clean"):
@@ -755,7 +840,7 @@ print(json.dumps({'result': result}))
 
 candidate = str(Path(sys.argv[1]).resolve())
 frozen = json.loads((HERE / "expected.json").read_bytes())
-verbs = {"status", "load", "ready", "approve", "move", "archive", "autonomy", "review-effort"}
+verbs = {"status", "load", "ready", "approve", "move", "archive", "autonomy", "review-effort", "hold"}
 # Both parsers indent option definitions. The flag set catches omissions and additions.
 for indent in ("  ", "      "):
     definition = indent + "--apply  apply changes (see --ignored)"
@@ -768,7 +853,7 @@ for verb in sorted(verbs):
     assert help_flags(result["stdout"]) == frozen[f"{verb} --help"], (verb, result)
 cases = [case for case in frozen if case.removeprefix("service | ").split()[0] in verbs
          and not case.endswith(" --help")]
-assert len(cases) == 9
+assert len(cases) == 10
 for case in cases:
     result = run_case([candidate], case.removeprefix("service | ").split(), case.startswith("service | "))
     assert result == frozen[case], (case, result, frozen[case])

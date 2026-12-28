@@ -395,14 +395,22 @@ A workspace's key comes from `LINEAR_<ID>_API_KEY`, then the `key_env` names, th
 ### Put a project on hold
 
 **Hold…** in the project bar puts an effort on hold while it waits on an outside party. The page sets the plain
-project labels `on-hold` and `paused` and writes a Linear project update with the details: what it waits for, an
-optional date, and an optional check question with its interval. The coordinator holds each action, and the
-Overview shows the project in a closed **On hold** group, out of the inbox.
+project labels `on-hold` and `paused` (`wg setup` makes both) and writes a Linear project update with the details: what it waits for, an
+optional date, and an optional check question with its interval. The coordinator holds each action while the
+project has one of these labels, and the Overview shows the project in a closed **On hold** group, out of the inbox.
 
 When the date comes, or the check says the wait is over, the project returns to the inbox as your move.
 **End the hold and resume** removes both labels. `wg tick` runs the check: when it is due, it asks the coordinator's
 agent CLI the question with read-only tools (see `hold_tools`), and replies on the hold update only when the
 result changes. Only an effort with a plan under `tick_roots` on a machine that runs `wg tick` gets checked.
+
+`wg hold` does the same from the command line:
+
+```sh
+wg hold <plan-dir>            # show the hold
+wg hold <plan-dir> --waiting-for "Partner review" [--until 2026-12-04] [--check "Did the partner answer?" [--every-hours 48]]
+wg hold <plan-dir> --clear    # end the hold and resume the effort
+```
 
 ### Notices
 

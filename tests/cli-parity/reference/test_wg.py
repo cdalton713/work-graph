@@ -244,7 +244,7 @@ class SetupTests(unittest.TestCase):
             self.assertNotIn("teamId", issue[name])
         project = {label["name"]: label for label in self.labels["projectLabels"]}
         self.assertEqual(set(project), {"initiative", "autonomy", "full", "standard", "supervised",
-                                        "review", "review:light", "review:thorough", "review:standard", "paused", "shared",
+                                        "review", "review:light", "review:thorough", "review:standard", "paused", "on-hold", "shared",
                                         "plan-review", "plan-review:on"})
         self.assertTrue(all(label["teamId"] == "team" for label in project.values()))
         self.assertEqual(project["review:light"]["parentId"], project["review"]["id"])
@@ -5805,7 +5805,7 @@ class PublishTests(unittest.TestCase):
             saved.append(bool(state["work/proj"]["pending"]))
 
         with patch.dict(wg.os.environ, {"LINEAR_API_KEY": "ig"}, clear=True), \
-             patch.object(wg, "tick_refresh", return_value=(None, items)):
+             patch.object(wg, "hold_tick", return_value=None), patch.object(wg, "tick_refresh", return_value=(None, items)):
             self.assertEqual(wg.tick_effort(path, state, save, wg.TICK_CHANNELS["none"]), "ok")
         self.assertEqual(saved, [True, False])
         self.assertEqual(state["work/proj"]["members"], items)
@@ -5825,7 +5825,7 @@ class PublishTests(unittest.TestCase):
             return None, {}
 
         with patch.object(Path, "home", return_value=home), patch.dict(wg.os.environ, {}, clear=True), \
-             patch.object(wg, "tick_refresh", side_effect=refresh), contextlib.redirect_stdout(io.StringIO()) as out:
+             patch.object(wg, "hold_tick", return_value=None), patch.object(wg, "tick_refresh", side_effect=refresh), contextlib.redirect_stdout(io.StringIO()) as out:
             key = home / ".config/work-graph/work-linear-api-key"
             key.parent.mkdir(parents=True)
             key.write_text("test")
@@ -5854,7 +5854,7 @@ class PublishTests(unittest.TestCase):
 
         with patch.object(Path, "home", return_value=home), \
              patch.dict(wg.os.environ, {"LINEAR_API_KEY": "ig"}, clear=True), \
-             patch.object(wg, "tick_refresh", side_effect=refresh), \
+             patch.object(wg, "hold_tick", return_value=None), patch.object(wg, "tick_refresh", side_effect=refresh), \
              contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(wg.main(["wg", "tick", "--root", str(home)]), 1)
         self.assertEqual([line.removeprefix(f"{home}/") for line in out.getvalue().splitlines()],
@@ -9797,6 +9797,7 @@ class CollaborativePlanTests(DirTests):
         with patch.object(wg, "fetch_nodes", return_value=live), \
              patch.object(wg, "project_entries", return_value=[]), \
              patch.object(wg, "read_current_plan", return_value=self.p), \
+             patch.object(wg, "hold_tick", return_value=None), \
              patch.object(wg, "linear_key"), patch.object(wg, "publish", return_value=None) as publish:
             self.assertEqual(wg.tick_effort(self.d, {}, lambda: None, Mock()), "ok")
         self.assertEqual([req[0] for req in self.requests], ["GET", "PUT"])

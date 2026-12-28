@@ -1,4 +1,5 @@
 use super::*;
+use crate::automation::hold;
 use serde_json::json;
 
 pub(super) const KINDS: [&str; 6] = [
@@ -149,6 +150,19 @@ fn edges() -> Vec<Value> {
 const AUTONOMY: [&str; 3] = ["full", "standard", "supervised"];
 const REVIEW: [&str; 3] = ["thorough", "standard", "light"];
 
+fn hold_sample() -> Value {
+    let (waiting_for, until, check, every_hours) = (
+        "Partner review",
+        "2026-01-31",
+        "Did the partner answer?",
+        48,
+    );
+    json!({"every_hours_default":hold::EVERY_DEFAULT,"sample":{
+        "waiting_for":waiting_for,"until":until,"check":check,"every_hours":every_hours,
+        "body":hold::hold_body(waiting_for,Some(until),Some(check),every_hours)
+    }})
+}
+
 fn setup() -> Value {
     let groups = [
         ("triage", &["Triage"][..]),
@@ -186,7 +200,7 @@ fn setup() -> Value {
             "initiative":[], "autonomy":AUTONOMY, "review":REVIEW.map(|s|format!("review:{s}")),
             "plan-review":["plan-review:on"]
         },
-        "project_labels":["paused","shared"]
+        "project_labels":[hold::PAUSED_LABEL,hold::HOLD_LABEL,"shared"]
     })
 }
 
@@ -235,7 +249,8 @@ pub(super) fn generate() -> String {
         "project_labels":{
             "initiative_group":"initiative","autonomy_group":"autonomy","autonomy_levels":AUTONOMY,
             "autonomy_default":"standard","review_group":"review","review_prefix":"review:",
-            "review_levels":REVIEW,"review_default":"thorough","paused":"paused",
+            "review_levels":REVIEW,"review_default":"thorough","paused":hold::PAUSED_LABEL,
+            "on_hold":hold::HOLD_LABEL,"shared":"shared",
             "plan_review_group":"plan-review","plan_review_prefix":"plan-review:",
             "plan_review_levels":["on"],"plan_review_default":"off"
         },
@@ -243,6 +258,7 @@ pub(super) fn generate() -> String {
             "prefix":card::PREFIX,"footers":[card::FOOTER,"No acceptance or files in plan.json."],
             "fields":fields,"samples":samples()
         },
+        "hold":hold_sample(),
         "status_doc":{
             "title":"work-graph status","fields":["status","wave","lines","at","ran","wait_interval","contract","agents"],
             "note_verbs":{"metrics":super::metrics::NOTE_FIELDS,"plan-review":["on","off"]},

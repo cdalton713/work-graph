@@ -106,6 +106,7 @@
     },
     "project_labels": [
       "paused",
+      "on-hold",
       "shared"
     ]
   },
@@ -147,6 +148,8 @@
     ],
     "review_default": "thorough",
     "paused": "paused",
+    "on_hold": "on-hold",
+    "shared": "shared",
     "plan_review_group": "plan-review",
     "plan_review_prefix": "plan-review:",
     "plan_review_levels": [
@@ -260,6 +263,16 @@
         "body": "**work-graph node card** `a` \u00b7 kind `task` \u00b7 phase `1` \u00b7 lane `write` \u00b7 role `sync`\n\n**Acceptance**\n\nPass.\n\n**Files**\n\n- owns `src/a/**`\n- shares `pnpm-lock.yaml` (additive only)\n\n```json\n{\"wg\": 1, \"key\": \"a\", \"kind\": \"task\", \"phase\": \"1\", \"lane\": \"write\", \"role\": \"sync\", \"branch\": \"wg/xy-write-00-a\", \"pr\": \"7\", \"review\": \"clean\", \"merge_review\": \"requested\", \"state\": \"running\", \"job\": \"review\", \"started_at\": \"2025-12-31T23:00:00Z\", \"soak_until\": \"2026-01-01T00:00:00Z\", \"code_done\": \"yes\", \"wave\": \"yes\", \"next\": \"do ask-merge: #7\\nwait human: 2 review rounds; accept or ask for a fix\"}\n```\n\nGenerated from plan.json by `wg load`. Change plan.json, not this comment."
       }
     ]
+  },
+  "hold": {
+    "every_hours_default": 24,
+    "sample": {
+      "waiting_for": "Partner review",
+      "until": "2026-01-31",
+      "check": "Did the partner answer?",
+      "every_hours": 48,
+      "body": "On hold. Waiting for: Partner review\n\nUntil: 2026-01-31\n\nCheck every 48 h: Did the partner answer?"
+    }
   },
   "status_doc": {
     "title": "work-graph status",

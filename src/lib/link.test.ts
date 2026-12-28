@@ -3,7 +3,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { Overview } from "../components/Overview";
 import { describe, expect, it } from "vitest";
 import contract from "../../skills/work-graph/contract.json";
-import { ANSWERED_LABEL, AUTONOMY_DEFAULT, AUTONOMY_GROUP, AUTONOMY_LEVELS, autonomyOf, PAUSED_LABEL, pausedOf } from "./autonomy";
+import { ANSWERED_LABEL, AUTONOMY_DEFAULT, AUTONOMY_GROUP, AUTONOMY_LEVELS, autonomyOf, PAUSED_LABEL, pausedOf, SHARED_LABEL } from "./autonomy";
+import { HOLD_EVERY_DEFAULT, HOLD_LABEL, holdBody, parseHold } from "./hold";
 import { REVIEW_DEFAULT, REVIEW_GROUP, REVIEW_LEVELS, REVIEW_PREFIX, reviewOf } from "./review";
 import { PLAN_REVIEW_DEFAULT, PLAN_REVIEW_GROUP, PLAN_REVIEW_LEVELS, PLAN_REVIEW_PREFIX, planReviewOf } from "./planReview";
 import { type Agents, type CoordinatorPresence, AGENT_REPLY_STATUSES, HOSTED_AGENTS, LINK_COMMANDS, LINK_FROM_COORDINATOR, LINK_TO_COORDINATOR, LINK_VERSION, RECYCLE_CODE, RESTART_CODE, agentState, agentsShown, liveJob, presenceText, canCommandCoordinator, pageLinkPath, plannedReconnect, plannedRetryAfterFailure, reconnectImmediately } from "./link";
@@ -137,11 +138,17 @@ describe("the autonomy label agrees with wg (contract.json)", () => {
     expect(contract.project_labels).toMatchObject({ autonomy_group: AUTONOMY_GROUP, autonomy_levels: [...AUTONOMY_LEVELS], autonomy_default: AUTONOMY_DEFAULT });
   });
   it("has the same pause and answer labels, and reads the pause only from a plain label", () => {
-    expect(contract.project_labels).toMatchObject({ paused: PAUSED_LABEL });
+    expect(contract.project_labels).toMatchObject({ paused: PAUSED_LABEL, on_hold: HOLD_LABEL, shared: SHARED_LABEL });
     expect(contract.labels).toMatchObject({ answered: ANSWERED_LABEL });
     expect(pausedOf([{ name: "paused", parent: null }])).toBe(true);
     expect(pausedOf([{ name: "paused", parent: { name: "autonomy" } }])).toBe(false);
     expect(pausedOf(undefined)).toBe(false);
+  });
+  it("writes and reads the hold update as wg does", () => {
+    const { waiting_for: waitingFor, until, check, every_hours: everyHours, body } = contract.hold.sample;
+    expect(contract.hold.every_hours_default).toBe(HOLD_EVERY_DEFAULT);
+    expect(holdBody({ waitingFor, until, check, everyHours })).toBe(body);
+    expect(parseHold(body)).toEqual({ waitingFor, until, check, everyHours });
   });
   it("reads the level from the label group, in any case of the group name", () => {
     expect(autonomyOf([{ name: "Tooling", parent: { name: "initiative" } }, { name: "full", parent: { name: "Autonomy" } }])).toBe("full");

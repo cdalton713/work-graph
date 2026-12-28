@@ -34,6 +34,7 @@ that Python, and without it `wg next` polls Linear.
   wg owns diff    <dir> <key> <base>
   wg tick      [--root <dir>]... [--channel none|notify] [--install | --uninstall]
   wg wake      <dir>
+  wg hold      <dir> [--waiting-for "<text>" [--until <date>] [--check "<question>" [--every-hours <n>]] | --clear]
   wg autostart <dir> [--install | --uninstall]
   wg health    <dir> [--install | --uninstall | --due | --report <file>]
   wg doctor    [<dir>]
@@ -81,7 +82,7 @@ import urllib.parse
 import urllib.request
 import warnings
 from collections import Counter
-from datetime import date as datetime_date, datetime, time as datetime_time, timezone
+from datetime import date as datetime_date, datetime, time as datetime_time, timedelta, timezone
 from pathlib import Path
 
 SKILL_DIR = Path(__file__).resolve().parents[3] / "skills/work-graph"
@@ -321,6 +322,8 @@ REVIEW_DEFAULT = "thorough"
 REVIEW_PREFIX = "review:"
 # The plain project label that pauses an effort. The page sets it; `wg next` holds each `do` line while it is there.
 PAUSED_LABEL = "paused"
+HOLD_LABEL = "on-hold"
+SHARED_LABEL = "shared"
 # The workspace issue label that marks the human's answer from the page on a Needs <human> issue. `wg next`
 # prints `do answer` while it is there; any `wg move` of the issue removes it.
 ANSWERED_LABEL = "answered"
@@ -2032,7 +2035,7 @@ def setup_labels_contract():
         "project_label_groups": {INITIATIVE_GROUP: [], AUTONOMY_GROUP: list(AUTONOMY_LEVELS),
                                  REVIEW_GROUP: [review_label(level) for level in REVIEW_LEVELS],
                                  "plan-review": ["plan-review:on"]},
-        "project_labels": [PAUSED_LABEL, "shared"],
+        "project_labels": [PAUSED_LABEL, HOLD_LABEL, SHARED_LABEL],
     }
 
 
@@ -2630,23 +2633,51 @@ def effort_review(plan_dir, km=None):
     return project_review_effort(project_id) or REVIEW_DEFAULT
 
 
+# The second read finds the two labels of a pause and a hold also on a project with more labels than the first page has.
+PROJECT_LABELS = """labels(first:50){ nodes{name parent{name}} }
+                    marks: labels(first:10, filter:{name:{in:["paused","on-hold"]}}){ nodes{name parent{name}} }"""
+
+
+def plain_labels(project):
+    """The names of the project labels in no group, in the answer to `PROJECT_LABELS`."""
+    nodes = project["labels"]["nodes"] + (project.get("marks") or {}).get("nodes", [])
+    return {label["name"] for label in nodes if not label.get("parent")}
+
+
 def project_paused(project_id):
-    """Does the project have the plain label `paused`?"""
-    on = gql("""query($id:String!){ project(id:$id){ labels(first:50){ nodes{name parent{name}} } } }""",
-             {"id": project_id})["project"]["labels"]["nodes"]
-    return any(label["name"] == PAUSED_LABEL and not label.get("parent") for label in on)
+    """Does the project have the plain label `paused` or `on-hold`? A hold sets both, and each of them alone stops the
+    coordinator: a change of the two can fail between them."""
+    on = plain_labels(gql("query($id:String!){ project(id:$id){ %s } }" % PROJECT_LABELS, {"id": project_id})["project"])
+    return bool(on & {PAUSED_LABEL, HOLD_LABEL})
 
 
 def set_project_paused(plan, project_id, paused):
-    """Add or remove the plain project label `paused`, made when it is missing (a team label where `team_labels` is true,
+    set_plain_label(plan, project_id, PAUSED_LABEL, paused,
+                    f"work-graph: the coordinator holds each action until {HUMAN} resumes the effort.")
+
+
+def assign_label(verb, project_id, label_id):
+    answer = gql("mutation($id:String!,$l:String!){ %s(id:$id, labelId:$l){ success } }" % verb,
+                 {"id": project_id, "l": label_id})
+    if not answer[verb]["success"]:
+        raise ReadError(f"Linear did not confirm {verb}")
+
+
+def plain_label(project_id, name):
+    """The plain label `name` of the project, or None."""
+    labels = gql("""query($id:String!,$n:String!){ project(id:$id){
+                    labels(first:10, filter:{name:{eq:$n}}){ nodes{id name parent{id}} } } }""",
+                 {"id": project_id, "n": name})["project"]["labels"]["nodes"]
+    return next((label for label in labels if label["name"] == name and not label.get("parent")), None)
+
+
+def set_plain_label(plan, project_id, name, on, description):
+    """Add or remove the plain project label `name`, made when it is missing (a team label where `team_labels` is true,
     workspace label where `team_labels` is false, as for autonomy)."""
-    on = gql("""query($id:String!){ project(id:$id){ labels(first:50){ nodes{id name parent{id}} } } }""",
-             {"id": project_id})["project"]["labels"]["nodes"]
-    have = next((label for label in on if label["name"] == PAUSED_LABEL and not label.get("parent")), None)
-    if not paused:
+    have = plain_label(project_id, name)
+    if not on:
         if have:
-            gql("""mutation($id:String!,$l:String!){ projectRemoveLabel(id:$id, labelId:$l){ success } }""",
-                {"id": project_id, "l": have["id"]})
+            assign_label("projectRemoveLabel", project_id, have["id"])
         return
     if have:
         return
@@ -2655,16 +2686,206 @@ def set_project_paused(plan, project_id, paused):
     scope = {"team": {"id": {"eq": team_id}}} if team_scoped else {"team": {"null": True}}
     labels = gql("""query($f:ProjectLabelFilter!){ projectLabels(first:250, filter:$f){
                     nodes{id name isGroup retiredAt parent{id}} } }""", {"f": scope})["projectLabels"]["nodes"]
-    found = next((label for label in labels if label["name"] == PAUSED_LABEL and not label["isGroup"]
+    found = next((label for label in labels if label["name"] == name and not label["isGroup"]
                   and not label.get("parent")), None)
     if found and found.get("retiredAt"):
-        die(f"the project label {PAUSED_LABEL!r} is retired; restore it in Linear")
+        die(f"the project label {name!r} is retired; restore it in Linear")
     label_id = (found or gql("""mutation($i:ProjectLabelCreateInput!){ projectLabelCreate(input:$i){ projectLabel{id} } }""",
-                             {"i": {"name": PAUSED_LABEL, **({"teamId": team_id} if team_scoped else {}),
-                                    "description": f"work-graph: the coordinator holds each action until {HUMAN} resumes the effort."}}
+                             {"i": {"name": name, **({"teamId": team_id} if team_scoped else {}),
+                                    "description": description}}
                              )["projectLabelCreate"]["projectLabel"])["id"]
-    gql("""mutation($id:String!,$l:String!){ projectAddLabel(id:$id, labelId:$l){ success } }""",
-        {"id": project_id, "l": label_id})
+    assign_label("projectAddLabel", project_id, label_id)
+
+
+HOLD_EVERY_DEFAULT = 24
+
+
+def hold_body(waiting_for, until=None, check=None, every_hours=HOLD_EVERY_DEFAULT):
+    """The body of the project update for a hold, one line for each field (contract.json `hold`)."""
+    lines = [f"On hold. Waiting for: {' '.join(waiting_for.split())}"]
+    if until:
+        lines.append(f"Until: {until}")
+    if check:
+        lines.append(f"Check every {every_hours} h: {' '.join(check.split())}")
+    return "\n\n".join(lines)
+
+
+def hold_of(update):
+    """The hold of a project update with its newest check result, or None when the update is not a hold."""
+    lines = [line for line in (line.replace("\\", "").strip() for line in update["body"].splitlines()) if line]
+    if not lines or not lines[0].startswith("On hold. Waiting for: "):
+        return None
+    hold = {"update": update.get("id", ""), "waiting_for": lines[0].removeprefix("On hold. Waiting for: "), "until": None,
+            "check": None, "every_hours": HOLD_EVERY_DEFAULT, "met": None, "evidence": ""}
+    for line in lines[1:]:
+        if found := re.fullmatch(r"Until: (\d{4}-\d\d-\d\d)", line):
+            hold["until"] = found[1]
+        if found := re.fullmatch(r"Check every (\d+) h: (.+)", line):
+            hold.update(every_hours=max(1, int(found[1])), check=found[2])
+    replies = (update.get("comments") or {}).get("nodes", [])
+    for reply in sorted(replies, key=lambda reply: reply["createdAt"], reverse=True):
+        if found := re.match(r"Check (met|not met):(.*)", reply["body"].strip(), re.S):
+            return hold | {"checked_at": reply["createdAt"], "met": found[1] == "met", "evidence": " ".join(found[2].split())}
+    return hold
+
+
+def hold_ended(hold):
+    """Why the hold ended, or None while it holds. A met check or the until date ends it, as on the page. The coordinator
+    stays paused until the human resumes the effort."""
+    if hold["met"]:
+        return f"check met: {hold['evidence']}" if hold["evidence"] else "check met"
+    if hold["until"] and hold["until"] <= datetime.now().strftime("%Y-%m-%d"):
+        return f"{hold['until']} came"
+    return None
+
+
+def hold_text(hold):
+    """The hold as one line."""
+    if reason := hold_ended(hold):
+        return (f"hold ended: {reason}; the effort waited for {hold['waiting_for']} "
+                f"and stays paused until {HUMAN} resumes it")
+    text = f"on hold: waits for {hold['waiting_for']}"
+    if hold["until"]:
+        text += f" · until {hold['until']}"
+    if hold["check"]:
+        text += f" · check every {hold['every_hours']} h: {hold['check']}"
+    if hold["met"] is not None:
+        text += f" · last check not met: {hold['evidence']}"
+    return text
+
+
+def project_hold(project_id):
+    """The project with its key `hold`. No `hold`: not held. None: the label `on-hold` has no hold update."""
+    project = gql("""query($id:String!){ project(id:$id){ name %s
+                     projectUpdates(first:10){ nodes{ id body createdAt comments(first:20){ nodes{body createdAt} } } } } }"""
+                  % PROJECT_LABELS, {"id": project_id})["project"]
+    if HOLD_LABEL in plain_labels(project):
+        updates = sorted(project["projectUpdates"]["nodes"], key=lambda update: update["createdAt"], reverse=True)
+        project["hold"] = next((hold for hold in map(hold_of, updates) if hold), None)
+    return project
+
+
+@journaled("hold")
+def hold_command(plan_dir, plan, ns):
+    """`wg hold <plan-dir>`: show, set (`--waiting-for`), or end (`--clear`) the hold of the effort."""
+    project_id = (load_keymap(plan_dir).get("project") or {}).get("id")
+    if not project_id:
+        die("keymap.json has no project; run wg load --apply first, then wg hold")
+
+    def confirm(on):
+        # Read both labels again: a report of success needs the state in Linear.
+        for name in (PAUSED_LABEL, HOLD_LABEL):
+            if bool(plain_label(project_id, name)) != on:
+                die(f"Linear did not {'add' if on else 'remove'} the project label '{name}'; run the command again")
+
+    if ns.waiting_for:
+        body = hold_body(ns.waiting_for, ns.until, ns.check, ns.every_hours or HOLD_EVERY_DEFAULT)
+        # The pause goes first: a failure after it leaves the effort paused, and the same command can run again.
+        set_project_paused(plan, project_id, True)
+        made = gql("""mutation($i:ProjectUpdateCreateInput!){ projectUpdateCreate(input:$i){ success } }""",
+                   {"i": {"projectId": project_id, "body": body, "health": "atRisk"}})
+        if not made["projectUpdateCreate"]["success"]:
+            die("Linear did not save the hold update")
+        set_plain_label(plan, project_id, HOLD_LABEL, True,
+                        f"work-graph: the effort waits on an outside party; {HUMAN} ends the hold.")
+        confirm(True)
+        print(hold_text(hold_of({"body": body})))
+        return 0
+    project = project_hold(project_id)
+    if "hold" not in project:
+        print("not on hold")
+    elif ns.clear:
+        # `on-hold` goes last: after a failure, the next --clear still finds the hold.
+        set_project_paused(plan, project_id, False)
+        # An effort from before the label kept the pause in its row, and `wg next` would put it on the project again.
+        with plan_lock(plan_dir):
+            km = load_keymap(plan_dir)
+            if run_rows(km)["effort"].pop("paused", None) is not None:
+                save_keymap(plan_dir, km)
+        set_plain_label(plan, project_id, HOLD_LABEL, False, "")
+        confirm(False)
+        print("hold ended; the effort is resumed")
+    else:
+        print(hold_text(project["hold"]) if project["hold"] else "on hold: Linear has no hold update")
+    return 0
+
+
+HOLD_READ_TOOLS = ("Read", "Grep", "Glob", "WebSearch", "WebFetch")
+
+
+def hold_agent(agent, question):
+    """The headless command of the agent CLI, read-only where the CLI can enforce it."""
+    program = shutil.which(agent)
+    if not program:
+        raise ReadError(f"install {agent} for the hold check")
+    if agent == "codex":
+        return [program, "exec", "--sandbox", "read-only", "--skip-git-repo-check", question]
+    extra = [tool for tool in CONFIG.get("hold_tools") or []
+             if isinstance(tool, str) and tool and not tool.startswith("-")]
+    return [program, "-p", question, "--output-format", "text", "--allowedTools", *HOLD_READ_TOOLS, *extra,
+            "--disallowedTools", "Bash", "Edit", "Write", "NotebookEdit"]
+
+
+def hold_verdict(answer):
+    """The verdict of the agent: the last line of its answer that is a JSON object with a boolean `met`."""
+    for line in reversed(answer.splitlines()):
+        try:
+            value = json.loads(line.strip().strip("`").removeprefix("json"))
+        except ValueError:
+            continue
+        if isinstance(value, dict) and isinstance(value.get("met"), bool):
+            return value["met"], " ".join(str(value.get("evidence") or "").split())
+    return None
+
+
+def deliver_hold_check(hold, record):
+    """Reply with the result that `record` keeps, and forget it when Linear has it. A reply that is newer than the check
+    replaces the result."""
+    kept = record["hold"]
+    met = kept["pending"]["met"]
+    result = "met" if met else "not met"
+    newer = hold["met"] is not None and datetime.fromisoformat(hold["checked_at"]) > datetime.fromisoformat(kept["at"])
+    if not newer and hold["met"] is not met:
+        made = gql("mutation($i:CommentCreateInput!){ commentCreate(input:$i){ success } }",
+                   {"i": {"projectUpdateId": hold["update"], "body": f"Check {result}: {kept['pending']['evidence']}"}})
+        if not made["commentCreate"]["success"]:
+            raise ReadError("Linear did not save the result of the hold check")
+    del kept["pending"]
+    return f"hold: check {result}"
+
+
+def hold_tick(plan_dir, project_id, record):
+    """Run the check of a held effort when it is due, and reply on the hold update when the result changes. Returns a
+    note for the tick log, or None: no hold. The coordinator stays paused until the human resumes the effort."""
+    project = project_hold(project_id)
+    hold = project.get("hold")
+    if not hold:
+        record.pop("hold", None)
+        return None
+    last, now = record.get("hold") or {}, utc_now()
+    if last.get("update") == hold["update"] and last.get("pending"):
+        return deliver_hold_check(hold, record)
+    if (not hold["check"] or hold_ended(hold) or last.get("update") == hold["update"]
+            and now - datetime.fromisoformat(last["at"]) < timedelta(hours=hold["every_hours"])):
+        return "hold: no check due"
+    agent = (CONFIG.get("agents", {}).get("coordinator") or {}).get("agent") or "claude"
+    question = (f'You check whether an outside wait is over for the project "{project["name"]}".\n'
+                f"It waits for: {hold['waiting_for']}.\nQuestion: {hold['check']}\n\n"
+                "Use only tools that search or read (connectors, web search, files). Do not send messages, "
+                "write files, run commands that change anything, or change any record.\n"
+                'Answer "met" only when you found clear evidence. End with one line that holds only this JSON:\n'
+                '{"met": true or false, "evidence": "one sentence with the source or link"}')
+    result = subprocess.run(hold_agent(agent, question), cwd=plan_dir, stdin=subprocess.DEVNULL, capture_output=True,
+                            text=True, timeout=600)
+    if result.returncode:
+        raise ReadError(command_error(result))
+    # A run that gives no verdict counts as a check, so a broken prompt does not run on every tick.
+    record["hold"] = {"update": hold["update"], "at": now.isoformat()}
+    verdict = hold_verdict(result.stdout)
+    if not verdict:
+        return f"hold: {agent} gave no verdict"
+    record["hold"]["pending"] = dict(zip(("met", "evidence"), verdict))
+    return deliver_hold_check(hold, record)
 
 
 def effort_paused(plan_dir, plan):
@@ -3550,6 +3771,8 @@ CONTRACT_STATUS_CASES = (
     ("In Review", "started", ("ready-to-merge",)),
     ("In Review", "started", ("ready-to-merge", "needs-human")),
 )
+CONTRACT_HOLD = {"waiting_for": "Partner review", "until": "2026-01-31", "check": "Did the partner answer?",
+                 "every_hours": 48}
 CONTRACT_SAMPLE_ROW = {"branch": "wg/xy-write-00-a", "pr": "7", "review": "clean", "merge_review": "requested",
                        "state": "running", "job": "review", "started_at": "2025-12-31T23:00:00Z",
                        "soak_until": "2026-01-01T00:00:00Z", "code_done_head": "abc"}
@@ -3593,10 +3816,13 @@ def contract():
                            "autonomy_levels": list(AUTONOMY_LEVELS), "autonomy_default": AUTONOMY_DEFAULT,
                            "review_group": REVIEW_GROUP, "review_prefix": REVIEW_PREFIX,
                            "review_levels": list(REVIEW_LEVELS), "review_default": REVIEW_DEFAULT,
-                           "paused": PAUSED_LABEL, "plan_review_group": "plan-review", "plan_review_prefix": "plan-review:",
+                           "paused": PAUSED_LABEL, "on_hold": HOLD_LABEL, "shared": SHARED_LABEL,
+                           "plan_review_group": "plan-review", "plan_review_prefix": "plan-review:",
                            "plan_review_levels": ["on"], "plan_review_default": "off"},
         "card": {"prefix": "**work-graph node card**", "footers": [CARD_FOOTER, EMPTY_CARD],
                  "fields": [*CARD_PLAN_FIELDS, *CARD_RUN_FIELDS], "samples": cards},
+        "hold": {"every_hours_default": HOLD_EVERY_DEFAULT,
+                 "sample": {**CONTRACT_HOLD, "body": hold_body(**CONTRACT_HOLD)}},
         "status_doc": {"title": STATUS_DOC, "fields": ["status", "wave", "lines", "at", "ran", "wait_interval", "contract", "agents"],
                        "note_verbs": {"metrics": list(METRICS_NOTE_FIELDS), "plan-review": ["on", "off"]},
                        "plan_review_verbs": ["plan-review", "graph-review", "readiness-review", "plan-reviewer",
@@ -8467,6 +8693,11 @@ def tick_effort(plan_dir, state, save, sender, notify=False):
     token = LINEAR_WORKSPACE.set(workspace)
     try:
         linear_key()
+        # The agent check of a held effort; a failure is a note, so the refresh still runs.
+        try:
+            hold_note = hold_tick(plan_dir, project, record)
+        except TICK_ERRORS as error:
+            hold_note = f"hold: {tick_error(error)}"
         skipped, members = tick_refresh(plan_dir, plan, km, record, notify)
         if skipped:
             outcome = f"skipped: {skipped}"
@@ -8482,6 +8713,8 @@ def tick_effort(plan_dir, state, save, sender, notify=False):
                     raise ReadError("the channel did not accept the notice")
                 record["pending"] = {}
             outcome = "ok"
+        if hold_note:
+            outcome += f"; {hold_note}"
     except TICK_ERRORS as error:
         outcome = tick_error(error)
     finally:
@@ -11356,6 +11589,25 @@ def add_agent_flags(parser):
     parser.add_argument("--effort", type=agent_flag_value, help="the effort level for the model")
 
 
+def filled_text(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("the text is empty")
+    return value.strip()
+
+
+def hold_date(value):
+    if not re.fullmatch(r"\d{4}-\d\d-\d\d", value):
+        raise argparse.ArgumentTypeError("use a date like 2026-12-04")
+    datetime.strptime(value, "%Y-%m-%d")
+    return value
+
+
+def hold_hours(value):
+    if not value.isdigit() or not 1 <= int(value) <= 336:
+        raise argparse.ArgumentTypeError("use a whole number from 1 to 336")
+    return int(value)
+
+
 def cli_parser():
     parser = argparse.ArgumentParser(prog="wg", description="Validate and manage a work-graph effort.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -11452,6 +11704,15 @@ def cli_parser():
     add(sub, "autonomy").add_argument("level", nargs="?", choices=AUTONOMY_LEVELS)
     add(sub, "review-effort").add_argument("level", nargs="?", choices=REVIEW_LEVELS)
     add(sub, "plan-review").add_argument("level", nargs="?", choices=("on", "off"))
+    ho = add(sub, "hold")
+    action = ho.add_mutually_exclusive_group()
+    action.add_argument("--waiting-for", type=filled_text, metavar="TEXT", help="put the effort on hold: what it waits for")
+    action.add_argument("--clear", action="store_true", help="end the hold and resume the effort")
+    ho.add_argument("--until", type=hold_date, metavar="DATE", help="the date (YYYY-MM-DD) on which the hold ends")
+    ho.add_argument("--check", type=filled_text, metavar="QUESTION",
+                    help="the question that wg tick asks an agent to see if the wait is over")
+    ho.add_argument("--every-hours", type=hold_hours, metavar="N",
+                    help="hours between two checks, 1 to 336 (default 24)")
     add(sub, "verify").add_argument("key")
     o = sub.add_parser("owns").add_subparsers(dest="mode", required=True)
     add(o, "overlap").add_argument("keys", nargs="+")
@@ -11587,6 +11848,14 @@ def run_command(ns, d, plan, given):
         return review_effort_command(d, plan, ns.level)
     if ns.cmd == "plan-review":
         return plan_review_command(d, plan, ns.level)
+    if ns.cmd == "hold":
+        if ns.clear and (ns.until or ns.check or ns.every_hours):
+            die("--clear takes no other option")
+        if (ns.until or ns.check) and not ns.waiting_for:
+            die("--until and --check need --waiting-for")
+        if ns.every_hours and not ns.check:
+            die("--every-hours needs --check")
+        return hold_command(d, plan, ns)
     if ns.cmd == "verify":
         return verify(d, plan, ns.key)
     if ns.mode == "overlap":

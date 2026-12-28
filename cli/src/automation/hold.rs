@@ -4,12 +4,13 @@
 //! the human; the coordinator stays paused until the human resumes the effort.
 use super::machine::*;
 use super::production::Effort;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{Value, json};
 use std::{path::Path, process::Command, time::Duration};
 
 pub const HOLD_LABEL: &str = "on-hold";
-const EVERY_DEFAULT: i64 = 24;
+pub const PAUSED_LABEL: &str = "paused";
+pub const EVERY_DEFAULT: i64 = 24;
 const AGENT_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +31,11 @@ pub struct Hold {
 
 fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A date in the one form that the page reads: YYYY-MM-DD.
+pub fn is_date(s: &str) -> bool {
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok_and(|d| d.format("%Y-%m-%d").to_string() == s)
 }
 
 /// The hold fields of a project update body, or None when it is not a hold.
@@ -53,7 +59,7 @@ pub fn parse_hold(body: &str, update_id: &str) -> Option<Hold> {
     };
     for line in &lines[1..] {
         if let Some(date) = line.strip_prefix("Until: ")
-            && date.len() == 10
+            && is_date(date)
         {
             hold.until = Some(date.to_owned());
         }
@@ -66,6 +72,24 @@ pub fn parse_hold(body: &str, update_id: &str) -> Option<Hold> {
         }
     }
     Some(hold)
+}
+
+/// The body of the project update for a hold, one line for each field (contract.json `hold`).
+pub fn hold_body(
+    waiting_for: &str,
+    until: Option<&str>,
+    check: Option<&str>,
+    every_hours: i64,
+) -> String {
+    [
+        Some(format!("On hold. Waiting for: {}", one_line(waiting_for))),
+        until.map(|date| format!("Until: {date}")),
+        check.map(|question| format!("Check every {every_hours} h: {}", one_line(question))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n\n")
 }
 
 /// A check result from the body of a reply on the hold update.
@@ -107,20 +131,29 @@ pub fn hold_from_updates(updates: &[Value]) -> Option<Hold> {
     Some(hold)
 }
 
-/// Is a check due? Not when the hold has no question, the check already said met, or the until date
-/// came (the page ends the hold then). Else when this hold was never checked here, or `every_hours` passed.
-pub fn due(hold: &Hold, last_run: &Value, now: DateTime<Utc>) -> bool {
-    if hold.check.is_none() || hold.last_check.as_ref().is_some_and(|c| c.met) {
-        return false;
+/// Why the hold ended, or None while it holds. A met check or the until date ends it, as on the page. The coordinator
+/// stays paused until the human resumes the effort.
+pub fn ended(hold: &Hold, now: DateTime<Utc>) -> Option<String> {
+    if let Some(check) = hold.last_check.as_ref().filter(|c| c.met) {
+        return Some(match check.evidence.as_str() {
+            "" => "check met".into(),
+            evidence => format!("check met: {evidence}"),
+        });
     }
-    if let Some(until) = &hold.until
-        && until.as_str()
-            <= now
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d")
-                .to_string()
-                .as_str()
-    {
+    let today = now
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d")
+        .to_string();
+    hold.until
+        .as_ref()
+        .filter(|until| **until <= today)
+        .map(|until| format!("{until} came"))
+}
+
+/// Is a check due? Not when the hold has no question or ended. Else when this hold was never checked here, or
+/// `every_hours` passed.
+pub fn due(hold: &Hold, last_run: &Value, now: DateTime<Utc>) -> bool {
+    if hold.check.is_none() || ended(hold, now).is_some() {
         return false;
     }
     if text(&last_run["update"]) != hold.update_id {
@@ -210,29 +243,95 @@ pub fn agent_command(agent: &str, prompt: &str, dir: &Path, tools: &[String]) ->
     Ok(command)
 }
 
-fn read_hold(e: &Effort) -> Result<Option<(String, Hold)>> {
-    let data = e.linear()?.request(
-        "query($id:String!){project(id:$id){name labels(first:50){nodes{name parent{name}}}
-           marks: labels(first:5, filter:{name:{eq:\"on-hold\"}}){nodes{name parent{name}}}
-           projectUpdates(first:10){nodes{id body createdAt comments(first:20){nodes{body createdAt}}}}}}",
-        json!({"id":e.project()?}),
-    )?;
-    let project = &data["project"];
-    let held = ["labels", "marks"].iter().any(|k| {
-        project[k]["nodes"]
+/// The labels of a project, for `project_labels`. The second read finds the two labels of a pause and a hold also
+/// on a project with more labels than the first page has.
+macro_rules! labels {
+    () => {
+        "labels(first:50){nodes{name parent{name}}}
+    marks: labels(first:10, filter:{name:{in:[\"paused\",\"on-hold\"]}}){nodes{name parent{name}}}"
+    };
+}
+pub const LABELS_QUERY: &str = concat!("query($id:String!){project(id:$id){", labels!(), "}}");
+/// The labels and the updates of a project, for `held`.
+pub const QUERY: &str = concat!(
+    "query($id:String!){project(id:$id){name ",
+    labels!(),
+    "
+    projectUpdates(first:10){nodes{id body createdAt comments(first:20){nodes{body createdAt}}}}}}"
+);
+
+/// The project labels in the answer to `LABELS_QUERY` or `QUERY`.
+pub fn project_labels(project: &Value) -> Result<Vec<Value>> {
+    let mut labels = project["labels"]["nodes"]
+        .as_array()
+        .cloned()
+        .ok_or("invalid project labels")?;
+    labels.extend(
+        project["marks"]["nodes"]
             .as_array()
             .into_iter()
             .flatten()
-            .any(|l| l["name"] == HOLD_LABEL && l["parent"].is_null())
-    });
-    if !held {
-        return Ok(None);
+            .cloned(),
+    );
+    Ok(labels)
+}
+
+/// Is the plain label `name` on the project? A child of a label group with that name does not count.
+fn plain(labels: &[Value], name: &str) -> bool {
+    labels
+        .iter()
+        .any(|l| l["name"] == name && l["parent"].is_null())
+}
+
+/// Is the effort paused? A hold sets both labels, and each of them alone stops the coordinator: a change of the two
+/// can fail between them. An effort paused before the label kept `paused=yes` in its row (`effort`).
+pub fn paused(labels: &[Value], effort: &Value) -> bool {
+    plain(labels, PAUSED_LABEL) || plain(labels, HOLD_LABEL) || effort["paused"] == "yes"
+}
+
+/// The hold of a held project in the answer to `QUERY`. None: not held. Some(None): the label has no hold update.
+pub fn held(project: &Value) -> Result<Option<Option<Hold>>> {
+    Ok(plain(&project_labels(project)?, HOLD_LABEL).then(|| {
+        let updates = project["projectUpdates"]["nodes"].as_array();
+        hold_from_updates(updates.map_or(&[], Vec::as_slice))
+    }))
+}
+
+fn read_hold(e: &Effort) -> Result<Option<(String, Hold)>> {
+    let data = e.linear()?.request(QUERY, json!({"id":e.project()?}))?;
+    let project = &data["project"];
+    Ok(held(project)?
+        .flatten()
+        .map(|h| (text(&project["name"]).to_owned(), h)))
+}
+
+/// Reply with the result that `record` keeps, and forget it when Linear has it. A reply that is newer than the check
+/// replaces the result.
+fn deliver(e: &Effort, hold: &Hold, record: &mut Value) -> Result<String> {
+    let kept = &record["hold"];
+    let met = kept["pending"]["met"] == true;
+    let time = |at: &str| DateTime::parse_from_rfc3339(at).ok();
+    let newer = hold
+        .last_check
+        .as_ref()
+        .is_some_and(|c| time(&c.at) > time(text(&kept["at"])));
+    if !newer && changed(hold.last_check.as_ref(), met) {
+        let body = check_body(met, text(&kept["pending"]["evidence"]));
+        let made = e.linear()?.request(
+            "mutation($i:CommentCreateInput!){commentCreate(input:$i){success}}",
+            json!({"i":{"projectUpdateId":hold.update_id,"body":body}}),
+        )?;
+        if made["commentCreate"]["success"] != true {
+            return Err("Linear did not save the result of the hold check".into());
+        }
     }
-    let updates = project["projectUpdates"]["nodes"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    Ok(hold_from_updates(&updates).map(|h| (text(&project["name"]).to_owned(), h)))
+    if let Some(kept) = record["hold"].as_object_mut() {
+        kept.remove("pending");
+    }
+    Ok(format!(
+        "hold: check {}",
+        if met { "met" } else { "not met" }
+    ))
 }
 
 /// Run the hold check of one effort when it is due. Returns a note for the tick log, or None: no hold.
@@ -243,6 +342,9 @@ pub fn tick(e: &Effort, record: &mut Value) -> Result<Option<String>> {
         }
         return Ok(None);
     };
+    if record["hold"]["update"] == hold.update_id && record["hold"]["pending"].is_object() {
+        return deliver(e, &hold, record).map(Some);
+    }
     let now = Utc::now();
     if !due(&hold, &record["hold"], now) {
         return Ok(Some("hold: no check due".into()));
@@ -265,16 +367,8 @@ pub fn tick(e: &Effort, record: &mut Value) -> Result<Option<String>> {
     let Some((met, evidence)) = verdict(&answer) else {
         return Ok(Some(format!("hold: {agent} gave no verdict")));
     };
-    if changed(hold.last_check.as_ref(), met) {
-        e.linear()?.request(
-            "mutation($i:CommentCreateInput!){commentCreate(input:$i){success}}",
-            json!({"i":{"projectUpdateId":hold.update_id,"body":check_body(met, &evidence)}}),
-        )?;
-    }
-    Ok(Some(format!(
-        "hold: check {}",
-        if met { "met" } else { "not met" }
-    )))
+    record["hold"]["pending"] = json!({"met": met, "evidence": evidence});
+    deliver(e, &hold, record).map(Some)
 }
 
 #[cfg(test)]

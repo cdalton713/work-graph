@@ -409,12 +409,7 @@ pub(super) fn load(
     }
     let pid = km["project"]["id"].clone();
     if let Some(name) = eff["initiative"].as_str().filter(|s| !s.trim().is_empty()) {
-        let scope = workspace(installation, plan)?;
-        let scoped = installation
-            .workspaces()
-            .iter()
-            .find(|w| w["id"] == scope)
-            .is_none_or(|w| w["team_labels"] != false);
+        let scoped = team_labels(installation, plan)?;
         sync_label(
             &mut linear,
             ProjectLabel {
@@ -792,12 +787,12 @@ pub(super) fn load(
     Ok(0)
 }
 
-fn project_labels(l: &mut Linear, scope: &Value) -> Result<Vec<Value>, String> {
+pub(super) fn project_labels(l: &mut Linear, scope: &Value) -> Result<Vec<Value>, String> {
     let r=l.request("query($f:ProjectLabelFilter!){projectLabels(first:250,filter:$f){nodes{id name isGroup retiredAt parent{id}}}}",json!({"f":scope}))?;
     Ok(rows(&r["projectLabels"], "nodes")?.clone())
 }
 
-fn create_label(
+pub(super) fn create_label(
     l: &mut Linear,
     scope: &Value,
     body: Value,
@@ -826,6 +821,21 @@ pub(super) struct ProjectLabel<'a> {
     pub name: &'a str,
     pub noun: &'a str,
     pub description: &'a str,
+}
+
+/// Add a label to a project (`projectAddLabel`), or remove it (`projectRemoveLabel`).
+pub(super) fn assign_label(
+    l: &mut Linear,
+    verb: &str,
+    pid: &Value,
+    label: &Value,
+) -> Result<(), String> {
+    let query = format!("mutation($id:String!,$l:String!){{{verb}(id:$id,labelId:$l){{success}}}}");
+    let answer = l.request(&query, json!({"id":pid,"l":label}))?;
+    if answer[verb]["success"] != true {
+        return Err(format!("Linear did not confirm {verb}"));
+    }
+    Ok(())
 }
 
 pub(super) fn sync_label(
@@ -944,22 +954,10 @@ pub(super) fn sync_label(
     changes.push(format!("set {noun} '{name}'{previous}"));
     if apply {
         for v in stale {
-            let r = l.request(
-                "mutation($id:String!,$l:String!){projectRemoveLabel(id:$id,labelId:$l){success}}",
-                json!({"id":pid,"l":v["id"]}),
-            )?;
-            if r["projectRemoveLabel"]["success"] != true {
-                return Err("could not remove project label".into());
-            }
+            assign_label(l, "projectRemoveLabel", pid, &v["id"])?;
         }
         let child = child.ok_or("missing project label")?;
-        let r = l.request(
-            "mutation($id:String!,$l:String!){projectAddLabel(id:$id,labelId:$l){success}}",
-            json!({"id":pid,"l":child["id"]}),
-        )?;
-        if r["projectAddLabel"]["success"] != true {
-            return Err("could not add project label".into());
-        }
+        assign_label(l, "projectAddLabel", pid, &child["id"])?;
     }
     Ok(())
 }

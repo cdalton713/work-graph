@@ -350,7 +350,7 @@ fn schedule(
 mod actions;
 pub mod activity;
 pub mod findings;
-mod hold;
+pub(crate) mod hold;
 pub(crate) mod live_loop;
 mod page_agents;
 mod publish;

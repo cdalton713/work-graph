@@ -145,6 +145,16 @@ fn workspace<'a>(installation: &'a Installation, plan: &'a Value) -> Result<&'a 
         .ok_or_else(|| "missing workspace".into())
 }
 
+/// Whether the project labels of the plan's workspace belong to the team.
+fn team_labels(installation: &Installation, plan: &Value) -> Result<bool, String> {
+    let scope = workspace(installation, plan)?;
+    Ok(installation
+        .workspaces()
+        .iter()
+        .find(|w| w["id"] == scope)
+        .is_none_or(|w| w["team_labels"] != false))
+}
+
 pub(crate) type Linear = Client<'static, Value, LinearHttp, SystemTiming>;
 
 pub(crate) fn client(installation: &Installation, plan: &Value) -> Result<Linear, String> {
@@ -160,6 +170,7 @@ pub(crate) fn client(installation: &Installation, plan: &Value) -> Result<Linear
 pub(crate) mod cleanup;
 pub use cleanup::cleanup_worktrees;
 
+mod hold;
 mod load;
 
 mod transition;

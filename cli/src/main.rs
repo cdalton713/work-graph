@@ -80,6 +80,7 @@ fn dispatch(on_io_failure: &dyn Fn(std::io::ErrorKind)) -> ExitCode {
                 | "autonomy"
                 | "review-effort"
                 | "plan-review"
+                | "hold"
         )
     ) {
         return wg::workflow::command();

@@ -57,7 +57,7 @@ Setup creates a public team by default. Use `--private` for a private team on a 
 - **Team issue labels** are `merge-point`, `ship-point`, `ops`, `decision`, `spike`, and `reviewed`.
 - The **workspace issue label** `answered` marks an issue when the human answers on the page.
 - **Claim labels** belong to the workspace group `agent`. The single-select group holds `agent:codex`, `agent:claude`, and `agent:coordinator`. An issue holds at most one claim. The claim comment names the Orca dispatch.
-- **Project labels** include single-select groups `initiative`, `autonomy`, and `review`, and plain labels `paused` and `shared`. Setup creates the fixed choices for autonomy and review. `wg load --apply` creates initiative choices when an effort first uses them. Set `team_labels: true` for team project labels or `false` for workspace project labels.
+- **Project labels** include single-select groups `initiative`, `autonomy`, and `review`, and plain labels `paused`, `on-hold`, and `shared`. Setup creates the fixed choices for autonomy and review. `wg load --apply` creates initiative choices when an effort first uses them. Set `team_labels: true` for team project labels or `false` for workspace project labels.
 
 Agents use the human's API key, so Linear shows them as the author of each agent comment and status change. Record an agent's words about a node with `wg approve --quote`. Record ops evidence and answers with `wg move --note`.
 

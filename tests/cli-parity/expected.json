@@ -108,6 +108,15 @@
     "--uninstall",
     "-h"
   ],
+  "hold --help": [
+    "--check",
+    "--clear",
+    "--every-hours",
+    "--help",
+    "--until",
+    "--waiting-for",
+    "-h"
+  ],
   "join --help": [
     "--help",
     "--project",
@@ -481,6 +490,12 @@
     "stderr": "no Linear key for default: set LINEAR_DEFAULT_API_KEY\n",
     "files": {}
   },
+  "hold effort": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "no Linear key for default: set LINEAR_DEFAULT_API_KEY\n",
+    "files": {}
+  },
   "run set effort a graph_seen=value": {
     "exit": 1,
     "stdout": "",
@@ -514,7 +529,7 @@
   "doctor --invalid-option": {
     "exit": 2,
     "stdout": "",
-    "stderr": "usage: wg [-h] {check,share,pull,preflight,base,status,load,ready,next,watch,wake,health,autostart,approve,dispatch,claim,started,done,move,cleanup,archive,run,log,usage,evidence,autonomy,review-effort,plan-review,verify,owns,explain,doctor,setup,config,contract,tick,agents,login,logout,join,leave,ui} ...\nwg: error: unrecognized arguments: --invalid-option\n",
+    "stderr": "usage: wg [-h] {check,share,pull,preflight,base,status,load,ready,next,watch,wake,health,autostart,approve,dispatch,claim,started,done,move,cleanup,archive,run,log,usage,evidence,autonomy,review-effort,plan-review,hold,verify,owns,explain,doctor,setup,config,contract,tick,agents,login,logout,join,leave,ui} ...\nwg: error: unrecognized arguments: --invalid-option\n",
     "files": {}
   },
   "setup --team EX --private": {

@@ -315,6 +315,10 @@ class Service:
         ws_send(h.wfile, reply)
         if SESSION in ids:
             self.messages.append(ws_read(h.rfile)["payload"])
+        else:
+            # A page keeps the connection open. If it drops before wg closes it, wg must send the agents again.
+            with suppress(OSError):
+                h.rfile.read()
 
     def post(self, h):
         req = json.loads(h.rfile.read(int(h.headers["Content-Length"])))

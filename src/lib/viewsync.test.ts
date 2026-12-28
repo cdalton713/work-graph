@@ -174,17 +174,19 @@ it("starts the join again at its invitation when the view changes during the pre
 
 /**
  * A fresh page at `address` that gets the view `viewAs` (undefined: the account itself) with its config. No storage:
- * the check needs none, and a use of it fails the test.
+ * the check needs none, and a use of it fails the test. With `refused`, the browser refuses each write of the history.
  */
-async function startPage(address: string, viewAs?: string) {
+async function startPage(address: string, viewAs?: string, refused = false) {
   vi.resetModules();
   const page = { href: new URL(address, "https://example.com").href };
   const url = () => new URL(page.href);
   vi.stubGlobal("location", {
     get href() { return page.href; }, get pathname() { return url().pathname; },
     get search() { return url().search; }, get hash() { return url().hash; },
+    replace: (path: string) => { page.href = new URL(path, page.href).href; },
   });
   vi.stubGlobal("history", { state: null, replaceState: (_state: unknown, _title: string, path: string) => {
+    if (refused) throw new DOMException("Too many calls to the History API", "SecurityError");
     // As in a browser: an address of another origin is refused.
     const next = new URL(path, page.href);
     if (next.origin !== new URL(page.href).origin) throw new DOMException("Another origin", "SecurityError");
@@ -228,6 +230,14 @@ it("takes the marker out of an address whose path starts with two slashes", asyn
   expect(page.afterStart).toBe("https://example.com//x");
   expect(page.address).toBe("https://example.com//x");
   expect((await startPage("https://example.com//x?wg-view=self", "grace")).address).toBe("https://example.com/");
+});
+
+it("starts the page and loads the overview when the browser refuses to change the address", async () => {
+  const address = "/?workspace=example&project=project&wg-view=self";
+  // The load got another view than it expected: the old address must not stay.
+  expect((await startPage(address, "grace", true)).address).toBe("https://example.com/");
+  // The load got the view that it expected: it keeps its address, and no second load starts.
+  expect((await startPage(address, undefined, true)).address).toBe(marked("self"));
 });
 
 it("starts the page when the address cannot be read", async () => {

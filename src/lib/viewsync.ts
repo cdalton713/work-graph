@@ -88,12 +88,18 @@ export function takeViewMark() {
  * Keep the address of a marked load only when the load got the view that it expected. The server can commit the change
  * of another tab after a refusal for the page's own view and before the load fetches its config, and the notice of that
  * tab can come after the config: the load then has the new view at the old address, so it opens the overview in place
- * of the address. Called with the config of the load, before the page renders.
+ * of the address. Called with the config of the load, before the page renders. It never stops the start of the page.
  */
 export function checkViewAddress() {
   const wanted = expected;
   expected = null;
-  if (wanted !== null && wanted !== shownView()) history.replaceState(null, "", "/");
+  if (wanted === null || wanted === shownView()) return;
+  try {
+    history.replaceState(null, "", "/");
+  } catch {
+    // The browser refuses the write (Safari does after many of them): load the overview. "/" has no marker, so once.
+    location.replace("/");
+  }
 }
 
 /** Tell the other tabs that the view is now `state`. */

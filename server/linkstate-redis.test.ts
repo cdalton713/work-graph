@@ -7,7 +7,7 @@ import { roomAccount } from "./linkstate.ts";
 import { redisLinkState } from "./linkstate-redis.ts";
 import { linkStateContract } from "./testing/linkstate-contract.ts";
 import { connectRedis, RedisUnavailable, type RedisLink, RedisCommandFailed } from "./redis.ts";
-import { startTestRedis, testRedis } from "./testing/redis.ts";
+import { localRedis, startLocalRedis, startTestRedis, testRedis } from "./testing/redis.ts";
 
 describe.skipIf(!testRedis)("Redis link state", () => {
   let server: Awaited<ReturnType<typeof startTestRedis>>;
@@ -159,6 +159,25 @@ describe.skipIf(!testRedis)("Redis link state", () => {
       const failing = redisLinkState({ ...first, run: async () => { throw new RedisCommandFailed("NOPERM"); } } as unknown as typeof first, prefix);
       await expect(failing.rooms()).rejects.toThrow("Redis command failed");
     } finally { warn.mockRestore(); }
+  });
+
+  it.skipIf(!localRedis)("reports a page renewal that Redis refuses", async () => {
+    const own = await startLocalRedis(), admin = connectRedis(own.url);
+    const url = new URL(own.url);
+    url.username = "link";
+    url.password = "test-password";
+    let link: RedisLink | undefined;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await admin.run((client) => client.acl("SETUSER", "link", "on", ">test-password", "~*", "&*", "+@all", "-zscore"));
+      link = connectRedis(url.href);
+      await link.waitReady();
+      const state = redisLinkState(link, `test:${randomUUID()}:`), ref = { workspace: "work", id: "project" };
+      await state.openPage!(ref, "page");
+      await expect(state.renew!([{ ref, socket: "page", page: true }], new Date().toISOString())).rejects.toThrow("Redis command failed");
+      expect(link.ready).toBe(false);
+      expect(warn).toHaveBeenCalled();
+    } finally { warn.mockRestore(); link?.close(); admin.close(); await own.close(); }
   });
 
   it("removes only the named messages when instances acknowledge concurrently", async () => {

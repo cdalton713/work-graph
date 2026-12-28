@@ -30,8 +30,9 @@ local renewed = {}
 for i = 1, #KEYS do
   local page = ARGV[3 + i]
   if page ~= "" then
-    -- A key of the wrong type gives an error table. The other rooms of this renewal continue.
+    -- A key of the wrong type breaks only its own room. Each other error ends the renewal.
     local expiry = redis.pcall("ZSCORE", KEYS[i], page)
+    if type(expiry) == "table" and not string.find(expiry.err, "WRONGTYPE", 1, true) then return expiry end
     if type(expiry) == "string" and tonumber(expiry) > now then
       redis.call("ZADD", KEYS[i], now + tonumber(ARGV[2]), page)
       redis.call("PEXPIRE", KEYS[i], ARGV[2])

@@ -52,7 +52,8 @@ Only a config installation can use `WG_STATE_DIR`. Other tenants keep the queue 
 - The GitHub CLI, `gh`, signed in (`gh auth login`).
 - [stax](https://github.com/cesarferreira/stax), the `st` command for stacked branches:
   `brew install cesarferreira/tap/stax` (or `cargo binstall stax`), then run `st setup` once.
-- [Orca](https://github.com/stablyai/orca), for worker agents and worktrees.
+- Orca or herdr, for worker agents and worktrees. [Orca](https://github.com/stablyai/orca) is the default. For
+  [herdr](https://herdr.dev), see [Use herdr](#use-herdr).
 - An agent CLI: Claude Code or Codex.
 - `curl` and `tar`.
 
@@ -587,6 +588,67 @@ config defaults. Command flags can override those settings. To apply changes
 to an installed coordinator automation, run `wg autostart <plan-dir> --install`
 again. `wg autostart` also takes `--agent`, `--model`, and `--effort`. They apply to that installation only: the
 next `--install` without them uses the plan and the config again.
+
+## Use herdr
+
+`wg` can run an effort in [herdr](https://herdr.dev) in place of Orca. It selects the host from the terminal that
+runs the command: herdr in a herdr pane, and Orca everywhere else. Each effort has one host at a time, and `wg`
+refuses a command from the other host while that effort has open work. Efforts in Orca do not change.
+
+### Set up herdr
+
+1. Install herdr 0.9.5 or later (`wg` is tested with 0.9.5), and the tools in [Prerequisites](#prerequisites). You do not need Orca.
+2. Open a named session with `herdr --session <name>`, and run the coordinator in a pane of that session. The
+   session name is part of the saved position of each worker, so keep one name for one effort.
+3. For Codex workers, set `agent_args.codex` ([Config](#config)). Without an approval-free setting, a Codex
+   worker stops at its first commit in a linked worktree.
+4. In that session, run `wg agents --install`. It writes a launchd job (macOS) and prints the `launchctl` command
+   that starts it. Run that command. On another system, keep `wg agents` running in a pane.
+5. Run `wg doctor`.
+
+Then follow [`host-herdr.md`](skills/work-graph/references/host-herdr.md), which has the commands for dispatch,
+follow-up jobs, mail, and reviews.
+
+### The herdr sender
+
+Orca has its own mail and automations. In herdr, `wg agents` does this work, so an effort needs the sender:
+
+- It delivers the mail between the coordinator and its workers, and it wakes an agent that has unread mail.
+- It runs the duties that `wg autostart <plan-dir> --install` and `wg health <plan-dir> --install` record.
+  The plan must be under a folder in `tick_roots`.
+- It sends the agents of the effort to the page.
+
+`wg agents --install --session <name>` adds another herdr session.
+
+### Folder trust
+
+Claude Code and Codex ask you to trust a new folder. `wg` answers for the worktrees that it starts an agent in:
+
+- Claude Code: it sets `hasTrustDialogAccepted` for that one path in `.claude.json`.
+- Codex: it passes `trust_level="trusted"` for that one path as a launch argument, and changes no file.
+
+`wg` sets no trust for a parent folder or for all folders. `wg host trust --agent claude --path <worktree>` sets it
+by hand.
+
+### Workers on another machine
+
+The coordinator can place a worker on another machine that herdr reaches through SSH. Add the machine to
+`herdr_machines`, then use `wg dispatch <plan-dir> <key> --machine <label> --run`. The setup, the checks, and the
+limits are in [`host-herdr.md`](skills/work-graph/references/host-herdr.md) "Workers on another machine".
+
+### Before you go back to an old release
+
+Releases before 0.6.0 do not know herdr. Such a release can start a second coordinator or remove a lane worktree
+that is in use. Before you install one, do these steps for each herdr effort:
+
+1. Finish the herdr jobs, or stop them with `wg host stop <plan-dir> <key>`.
+2. Stop the herdr coordinators.
+3. Remove the duties with `wg autostart <plan-dir> --uninstall` and `wg health <plan-dir> --uninstall`, and the
+   sender with `wg agents --uninstall`. Run the `launchctl` command that it prints. Run these commands in herdr.
+4. Remove each Orca autostart of the same efforts: run `wg autostart <plan-dir> --uninstall` in Orca.
+
+`wg update rollback` refuses until this is done. `wg` cannot check a downgrade that you make in another way, for
+example with `WG_UPDATE_PIN` or an older installer.
 
 ## Run the page on this machine
 

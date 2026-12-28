@@ -7,7 +7,7 @@ branch prefix, release branch, and test runner.
 ## Hosting
 
 A host serves only the page and its API. The coordinator and workers run on the user's machine.
-Each user who runs an effort needs access to Linear and a local installation of `gh`, `st`, Orca,
+Each user who runs an effort needs access to Linear and a local installation of `gh`, `st`, Orca or herdr,
 the native `wg`, and an agent CLI (Claude Code or Codex).
 
 The `Dockerfile` and Vercel support both modes. A live function test with managed Redis verified the
@@ -22,9 +22,15 @@ and secrets out of the repository.
 
 1. `pnpm test` and `pnpm build` (the page).
 2. `python3 -m unittest test_wg` in `tests/cli-parity/reference` (the development oracle; Python 3.11 or later). `pnpm test`
-   does not run it.
+   does not run it. The oracle covers the logic that all hosts share and the Orca adapter. Do not add herdr to it:
+   test herdr in `cli/tests/herdr_contract.rs`, with the recorded replies in `tests/fakes/herdr`.
 3. Run `cargo test --locked --manifest-path cli/Cargo.toml` for the native CLI.
-4. After a CLI change that touches names, the node card, the link, or the edge rule: `wg contract --write`,
+4. After a change in `cli/`, compare the calls that `wg` makes to Orca with the golden trace:
+   `cargo build --locked --manifest-path cli/Cargo.toml`, then
+   `python3 tests/cli-parity/orca_trace.py --binary cli/target/debug/wg`. A change for another host must show no
+   difference. For an intended change of the Orca calls, follow the notes at the top of `orca_trace.py`. CI also
+   compares a release build (`--managed-binary`) and the system calls on Linux.
+5. After a CLI change that touches names, the node card, the link, or the edge rule: `wg contract --write`,
    then change the page until both suites pass (README "The contract between `wg` and the page").
 
 ## Deploy

@@ -460,6 +460,8 @@ Overview shows one line for each agent below its project. An agent that Orca rep
 stopped at a prompt: it counts as a move of the human's, and it sends one notice through the `notify` channels
 when it waits for two reads in sequence. The message text goes to the page server. On a config page, use
 `wg agents` only if everyone with access may read the agent lines.
+The page confirms when it has the agents. Without that confirmation, `wg agents` sends them again at its next read.
+A page of an older release gives no confirmation; `wg agents` then sends as before.
 
 The Overview inbox puts moves with a waiting agent first, then moves that hold back the most open issues.
 When these are equal, the oldest move comes first. Each move shows if an agent waits, how many open issues

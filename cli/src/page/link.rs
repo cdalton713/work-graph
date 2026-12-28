@@ -20,6 +20,15 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(3);
 /// 3 s connect timeout, so the coordinator still gets the 503 and its `Retry-After` in time.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// What the page told the agent sender.
+#[derive(Debug, Default, PartialEq)]
+pub struct Sent {
+    /// The page confirms a save. False: an older page, or the caller did not ask.
+    pub confirmed: bool,
+    /// The page answered the reply poll, or the caller did not ask for replies.
+    pub replies: bool,
+}
+
 pub struct Link {
     url: url::Url,
     credential: Option<Credential>,
@@ -93,8 +102,11 @@ impl Link {
             "project":{"workspace":"","id":self.project},"at":chrono::Utc::now().to_rfc3339(),"payload":payload}).to_string())
     }
     async fn handshake(&self) -> Result<WebSocket> {
+        self.handshake_at(&self.url).await
+    }
+    async fn handshake_at(&self, url: &url::Url) -> Result<WebSocket> {
         for attempt in 0..4 {
-            let mut request = self.http.get(self.url.clone());
+            let mut request = self.http.get(url.clone());
             if let Some(token) = &self.credential {
                 request = request.header("Authorization", token.clone().into_header());
             }
@@ -150,15 +162,20 @@ impl Link {
     }
 
     /// A sender opens a separate short-lived connection. Only the coordinator sends hello.
-    /// A false return means the server did not answer a requested reply poll.
+    /// With `receipts`, success means that the page has the agents, or that the page is older and gives no receipt.
     pub fn send_agents(
         &self,
         payload: Value,
+        receipts: bool,
         deliver: impl FnOnce(&Value) -> Value,
-    ) -> Result<bool> {
+    ) -> Result<Sent> {
         let end = tokio::time::Instant::now() + Duration::from_secs(9);
+        let mut url = self.url.clone();
+        if receipts {
+            url.query_pairs_mut().append_pair("receipts", "1");
+        }
         let mut socket = self.runtime.block_on(async {
-            timeout(Duration::from_secs(5), self.handshake())
+            timeout(Duration::from_secs(5), self.handshake_at(&url))
                 .await
                 .map_err(|_| "agents handshake timed out")?
         })?;
@@ -171,43 +188,70 @@ impl Link {
             })
         };
         send(&mut socket, self.frame("agents", &payload))?;
-        if payload["replies"] != true {
-            return Ok(true);
-        }
-        let received = self.runtime.block_on(async {
-            timeout(Duration::from_secs(2), async {
-                while let Some(frame) = socket.next().await {
-                    match frame.map_err(|_| "agents receive failed")? {
-                        Message::Text(text) => {
-                            return serde_json::from_str::<Value>(&text)
-                                .map_err(|_| "invalid agent-reply frame");
+        let poll = payload["replies"] == true;
+        let mut sent = Sent {
+            confirmed: false,
+            replies: !poll,
+        };
+        let mut offered = false;
+        let mut saved = false;
+        let mut reply = Value::Null;
+        // An older page sends no offer, and an answer only to a reply poll. A page that made the offer gets more time.
+        let mut until = end.min(tokio::time::Instant::now() + Duration::from_secs(2));
+        while !sent.replies || (receipts && !saved) {
+            let frame = self
+                .runtime
+                .block_on(async { tokio::time::timeout_at(until, socket.next()).await });
+            let Ok(frame) = frame else {
+                if offered {
+                    return Err("the page did not confirm the agents".into());
+                }
+                break;
+            };
+            match frame
+                .ok_or("agents connection closed")?
+                .map_err(|_| "agents receive failed")?
+            {
+                Message::Text(text) => {
+                    let mut msg: Value =
+                        serde_json::from_str(&text).map_err(|_| "invalid agents answer")?;
+                    if msg["v"] != 1 || msg["project"]["id"] != self.project {
+                        continue;
+                    }
+                    match msg["type"].as_str() {
+                        Some("receipts") => {
+                            offered = true;
+                            until = end;
                         }
-                        Message::Ping(_) => {
-                            socket.flush().await.map_err(|_| "agents pong failed")?
+                        Some("agents-saved") => {
+                            saved = true;
+                            sent.confirmed = true;
                         }
-                        Message::Close { .. } => break,
+                        Some("agent-reply") => {
+                            sent.replies = true;
+                            reply = msg["payload"].take();
+                            // An older page answers the poll after the save.
+                            saved = true;
+                        }
                         _ => (),
                     }
                 }
-                Err("agents connection closed")
-            })
-            .await
-        });
-        let Ok(received) = received else {
-            return Ok(false);
-        };
-        let msg = received?;
-        if msg["v"] == 1
-            && msg["type"] == "agent-reply"
-            && msg["project"]["id"] == self.project
-            && msg["payload"]["id"]
-                .as_str()
-                .is_some_and(|id| (1..=200).contains(&id.chars().count()))
+                Message::Ping(_) => self
+                    .runtime
+                    .block_on(socket.flush())
+                    .map_err(|_| "agents pong failed")?,
+                Message::Close { .. } => return Err("agents connection closed".into()),
+                _ => (),
+            }
+        }
+        if reply["id"]
+            .as_str()
+            .is_some_and(|id| (1..=200).contains(&id.chars().count()))
         {
-            let outcome = deliver(&msg["payload"]);
+            let outcome = deliver(&reply);
             send(&mut socket, self.frame("agent-reply-result", &outcome))?;
         }
-        Ok(true)
+        Ok(sent)
     }
 
     /// Hosted snapshots always receive the current ownership epoch, even without a reply poll.

@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Write,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -203,9 +203,14 @@ pub fn record_send(dir: &Path) -> Result<()> {
 #[derive(Default)]
 pub struct Heartbeat {
     sent: Option<(Vec<Value>, Instant)>,
+    /// The page can have other rows than `sent`: a send has no confirmation yet.
+    pending: bool,
 }
 impl Heartbeat {
     pub fn due(&self, rows: &[Value], now: Instant, resend: bool) -> bool {
+        if self.pending {
+            return true;
+        }
         match &self.sent {
             None => !rows.is_empty(),
             Some((previous, at)) => {
@@ -217,6 +222,38 @@ impl Heartbeat {
     }
     pub fn sent(&mut self, rows: Vec<Value>, now: Instant) {
         self.sent = Some((rows, now));
+        self.pending = false;
+    }
+    /// The next poll sends the rows of that time again, also when there are none.
+    pub fn failed(&mut self) {
+        self.pending = true;
+    }
+}
+
+/// The pages that confirm a save, and when an older page last gave no receipt.
+#[derive(Default)]
+pub struct Receipts {
+    confirming: HashSet<String>,
+    older: HashMap<String, Instant>,
+}
+impl Receipts {
+    /// Do not wait for a receipt at each send to an older page. Ask again later: the page can get an update.
+    pub fn ask(&self, page: &str, now: Instant) -> bool {
+        self.older
+            .get(page)
+            .is_none_or(|at| now.duration_since(*at) >= Duration::from_secs(600))
+    }
+    /// A page that confirmed before and is silent now did not save, or went back to an older release. Send once more.
+    pub fn answered(&mut self, page: &str, confirmed: bool, now: Instant) -> Result<()> {
+        if confirmed {
+            self.older.remove(page);
+            self.confirming.insert(page.into());
+        } else if self.confirming.remove(page) {
+            return Err("the page did not confirm the agents".into());
+        } else {
+            self.older.insert(page.into(), now);
+        }
+        Ok(())
     }
 }
 

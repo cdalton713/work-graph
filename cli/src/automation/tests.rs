@@ -777,3 +777,37 @@ fn an_effort_with_do_lines_and_no_change_for_30_minutes_is_stalled() {
         "{text}"
     );
 }
+
+#[test]
+fn unconfirmed_agents_stay_due_until_a_send_is_confirmed() {
+    let now = std::time::Instant::now();
+    let a = [json!({"id":"a"})];
+    let mut beat = activity::Heartbeat::default();
+    // The page can have a snapshot that it did not confirm, so an empty list is due too.
+    beat.failed();
+    assert!(beat.due(&[], now, false));
+    beat.sent(a.to_vec(), now);
+    assert!(!beat.due(&a, now, false));
+    // The rows changed, the send failed, and the rows are back.
+    beat.failed();
+    assert!(beat.due(&a, now, false));
+    beat.sent(vec![], now);
+    assert!(!beat.due(&[], now + Duration::from_secs(600), false));
+}
+
+#[test]
+fn a_page_without_receipts_is_asked_again_after_ten_minutes() {
+    let now = std::time::Instant::now();
+    let mut receipts = activity::Receipts::default();
+    assert!(receipts.ask("page", now));
+    receipts.answered("page", false, now).unwrap();
+    assert!(!receipts.ask("page", now + Duration::from_secs(599)));
+    let later = now + Duration::from_secs(600);
+    assert!(receipts.ask("page", later));
+    receipts.answered("page", true, later).unwrap();
+    assert!(receipts.ask("page", later));
+    // Silence after a confirmed send fails once. Then the page counts as an older release.
+    receipts.answered("page", false, later).unwrap_err();
+    receipts.answered("page", false, later).unwrap();
+    assert!(!receipts.ask("page", later));
+}

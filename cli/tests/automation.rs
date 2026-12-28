@@ -1,6 +1,9 @@
 use serde_json::{Value, json};
 use std::{net::TcpListener, path::PathBuf, thread, time::Duration};
-use wg::page::{Settings, link::Link};
+use wg::page::{
+    Settings,
+    link::{Link, Sent},
+};
 
 #[test]
 fn agents_connection_exchanges_a_reply_without_registering_a_coordinator() {
@@ -35,14 +38,125 @@ fn agents_connection_exchanges_a_reply_without_registering_a_coordinator() {
         workspaces: vec![],
     };
     let link = Link::new(&settings, &page, "test", "p", "s", json!({}), None).unwrap();
-    assert!(
-        link.send_agents(json!({"agents":[],"replies":true,"sender":"s"}), |reply| {
-            assert_eq!(reply["body"], "fixture");
-            json!({"id":reply["id"],"status":"delivered","messageId":"fixture"})
-        })
-        .unwrap()
+    let sent = link
+        .send_agents(
+            json!({"agents":[],"replies":true,"sender":"s"}),
+            true,
+            |reply| {
+                assert_eq!(reply["body"], "fixture");
+                json!({"id":reply["id"],"status":"delivered","messageId":"fixture"})
+            },
+        )
+        .unwrap();
+    // This page made no offer: an older release.
+    assert_eq!(
+        sent,
+        Sent {
+            confirmed: false,
+            replies: true
+        }
     );
     server.join().unwrap();
+}
+
+/// Send one empty snapshot to a page that answers with these message types. Each waits first. Then the page closes, or waits.
+fn send_to(
+    answers: &'static [(u64, &str)],
+    close: bool,
+    replies: bool,
+    receipts: bool,
+) -> (Result<Sent, String>, String, Duration) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let page = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let stream = listener.accept().unwrap().0;
+        let mut asked = String::new();
+        #[allow(clippy::result_large_err)]
+        let mut socket = tungstenite::accept_hdr(
+            stream,
+            |request: &tungstenite::handshake::server::Request, response| {
+                asked = request.uri().query().unwrap().into();
+                Ok(response)
+            },
+        )
+        .unwrap();
+        socket.read().unwrap();
+        for (wait, kind) in answers {
+            thread::sleep(Duration::from_millis(*wait));
+            let payload = if *kind == "agent-reply" {
+                Value::Null
+            } else {
+                json!({})
+            };
+            let frame = json!({"v":1,"project":{"id":"p"},"type":kind,"payload":payload});
+            // The sender can be gone.
+            let _ = socket.send(tungstenite::Message::text(frame.to_string()));
+        }
+        if close {
+            socket.close(None).unwrap();
+        }
+        while socket.read().is_ok() {}
+        asked
+    });
+    let settings = Settings {
+        page: Some(page.clone()),
+        human: "Human".into(),
+        token_directory: PathBuf::new(),
+        workspaces: vec![],
+    };
+    let link = Link::new(&settings, &page, "test", "p", "s", json!({}), None).unwrap();
+    let start = std::time::Instant::now();
+    let mut payload = json!({"agents":[]});
+    if replies {
+        payload["replies"] = json!(true);
+        payload["sender"] = json!("s");
+    }
+    let sent = link.send_agents(payload, receipts, |_| unreachable!());
+    let took = start.elapsed();
+    (sent, server.join().unwrap(), took)
+}
+
+#[test]
+fn agents_are_sent_only_after_the_page_confirms_the_save() {
+    let done = |confirmed, replies| Ok(Sent { confirmed, replies });
+    let cases = [
+        // A slow save is no older page, and it does not turn replies off.
+        thread::spawn(|| {
+            send_to(
+                &[(0, "receipts"), (2500, "agents-saved")],
+                false,
+                false,
+                true,
+            )
+        }),
+        thread::spawn(|| {
+            send_to(
+                &[(0, "receipts"), (2500, "agents-saved"), (0, "agent-reply")],
+                false,
+                true,
+                true,
+            )
+        }),
+        // The page could not save the rows.
+        thread::spawn(|| send_to(&[(0, "receipts")], true, false, true)),
+        thread::spawn(|| send_to(&[(0, "receipts")], false, false, true)),
+        // An older page answers nothing.
+        thread::spawn(|| send_to(&[], false, false, true)),
+        thread::spawn(|| send_to(&[], false, false, false)),
+    ]
+    .map(|case| case.join().unwrap());
+    assert_eq!(cases[0].0, done(true, true));
+    assert_eq!(cases[1].0, done(true, true));
+    assert_eq!(cases[2].0, Err("agents connection closed".into()));
+    assert_eq!(
+        cases[3].0,
+        Err("the page did not confirm the agents".into())
+    );
+    assert_eq!(cases[4].0, done(false, true));
+    assert_eq!(cases[5].0, done(false, true));
+    assert!(cases[4].1.ends_with("&receipts=1"));
+    assert!(!cases[5].1.contains("receipts"));
+    assert!(cases[5].2 < Duration::from_secs(2));
 }
 
 #[test]

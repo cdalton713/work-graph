@@ -307,6 +307,7 @@ pub(super) fn run(args: &Agents) -> Result<u8> {
     }
     let mut beats: HashMap<PathBuf, activity::Heartbeat> = HashMap::new();
     let mut unsupported = HashSet::new();
+    let mut receipts = activity::Receipts::default();
     let mut seen = HashMap::<PathBuf, HashMap<String, usize>>::new();
     let state_path = home()?.join(".local/state/work-graph/agents.json");
     let mut previous_settings = Value::Null;
@@ -369,9 +370,15 @@ pub(super) fn run(args: &Agents) -> Result<u8> {
                         if enabled {
                             payload["sender"] = json!(session);
                         }
-                        if !link
-                            .send_agents(payload, |reply| host.deliver_page_reply(&effort, reply))?
-                        {
+                        // A reply poll waits for an answer anyway. The receipt tells a slow save from a page without replies.
+                        let ask = enabled || receipts.ask(&endpoint, now);
+                        let sent = link.send_agents(payload, ask, |reply| {
+                            host.deliver_page_reply(&effort, reply)
+                        })?;
+                        if ask {
+                            receipts.answered(&endpoint, sent.confirmed, now)?;
+                        }
+                        if !sent.replies {
                             unsupported.insert(endpoint);
                         }
                         activity::record_send(dir)?;
@@ -386,6 +393,7 @@ pub(super) fn run(args: &Agents) -> Result<u8> {
                             }
                         }
                         Err(e) => {
+                            beat.failed();
                             let (start, warned) =
                                 failures.entry(dir.into()).or_insert((now, false));
                             if args.once || (!*warned && start.elapsed() > Duration::from_secs(60))

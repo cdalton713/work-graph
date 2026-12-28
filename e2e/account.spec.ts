@@ -149,7 +149,7 @@ test("one-time share links can be copied without the Clipboard API", async ({ pa
   await page.addInitScript(() => Object.defineProperty(navigator, "clipboard", { value: undefined }));
   const dialog = await openShare(page);
   await dialog.getByRole("button", { name: "Make link" }).click();
-  await expect(dialog.getByRole("textbox", { name: "New read-only link" })).toHaveValue(url);
+  await expect(dialog.getByRole("textbox", { name: "Read-only link" })).toHaveValue(url);
   const copy = dialog.getByRole("button", { name: "Copy read-only link" });
 
   await page.evaluate(() => { document.execCommand = () => false; });
@@ -256,5 +256,5 @@ test("account screens keep their desktop layout at 1440 pixels", async ({ page }
   await expectBox(page.getByRole("heading", { name: "Install wg" }), { x: 507, y: 151, width: 632 }, { height: 26 });
   await expectBox(page.locator(".account-command").first(), { x: 507, width: 632 }, { y: 608, height: 252 });
 
-  await expectBox(await openShare(page), { x: 450, width: 540, centerY: 450 }, { height: 776 });
+  await expectBox(await openShare(page), { x: 450, width: 540, centerY: 450 }, { height: 819 });
 });

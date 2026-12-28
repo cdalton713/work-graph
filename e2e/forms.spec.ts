@@ -162,6 +162,22 @@ test("comments keep a separate draft per issue and clear it after a successful s
   await expect(field).toHaveValue("");
 });
 
+test("the comment and its button stay above the keyboard while the page shows that Linear is unavailable", async ({ page }, info) => {
+  test.skip(!info.project.name.startsWith("phone-"), "Only a phone has too little room for the notices and the form.");
+  await page.route("**/api/projects/panel/graph*", async (route) => {
+    const response = await route.fetch();
+    if (response.status() !== 200) return route.fulfill({ response });
+    await route.fulfill({ response, json: { ...await response.json(), stale: true, loadedAt: Date.now() } });
+  });
+  const panel = await panelFor(page, 14);
+  const notice = page.getByText(/Linear is unavailable/);
+  await expect(notice).toBeVisible();
+  const field = panel.getByRole("textbox", { name: "Comment", exact: true });
+  await checkKeyboard(page, field);
+  await field.blur();
+  await expect(notice).toBeVisible();
+});
+
 for (const { issue, word, id } of [
   { issue: 1, word: "answer", id: "issue-1" },
   { issue: 15, word: "evidence", id: "panel-ops" },

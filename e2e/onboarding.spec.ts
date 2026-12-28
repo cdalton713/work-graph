@@ -11,12 +11,12 @@ test("a new account completes the verified setup steps", async ({ page, context 
   await page.getByRole("button", { name: "Save name" }).click();
   await next.click();
   await expect(page.getByLabel("Parent team")).toHaveValue("DEMO");
-  await expect(page.getByLabel("Key for Setup workspace", { exact: true })).toHaveValue("WG");
+  await expect(page.getByLabel("Key for Setup workspace", { exact: true })).toHaveValue("A");
   await page.getByRole("button", { name: "Create private sub-team" }).click();
-  const confirmation = page.getByRole("status").filter({ hasText: "Created Work Graph – Alex (WG), private, under DEMO. It is now the team for Setup workspace." });
+  const confirmation = page.getByRole("status").filter({ hasText: "Created Work Graph – Alex (A), private, under DEMO. It is now the team for Setup workspace." });
   await expect(confirmation).toBeFocused();
   await expect(page.getByRole("button", { name: "Create private sub-team" })).toHaveCount(0);
-  await expect(page.getByRole("combobox", { name: "Team for Setup workspace", exact: true })).toHaveValue("WG");
+  await expect(page.getByRole("combobox", { name: "Sub-team for Setup workspace", exact: true })).toHaveValue("A");
   await next.click();
   await expect(page.getByRole("list", { name: "Status flow" }).getByText("Needs Alex")).toBeVisible();
   await page.getByRole("button", { name: /Add \d+ missing/ }).click();
@@ -40,7 +40,7 @@ test("a new account completes the verified setup steps", async ({ page, context 
   await expect(page.getByText("Agents saved.")).toBeVisible();
   await page.getByRole("button", { name: "Copy wg config" }).click();
   const config = JSON.parse(await page.evaluate(() => navigator.clipboard.readText()));
-  expect(config.workspaces[0].team).toBe("WG");
+  expect(config.workspaces[0].team).toBe("A");
   expect(config.agents).toEqual({
     coordinator: { agent: "claude", model: "claude-next" }, worker: { agent: "codex", model: "gpt-6.1-sol", effort: "high" },
   });
@@ -63,7 +63,7 @@ test("a refused private sub-team shows the setup command", async ({ page, contex
   await page.goto(serviceUrl() + "/auth/login?setup-user=refused");
   await page.getByRole("button", { name: /^(Done|Pending) Team$/ }).click();
   await page.getByRole("button", { name: "Create private sub-team" }).click();
-  await expect(page.getByRole("alert")).toContainText(/wg setup .*--team WG .*--private --parent DEMO --apply/);
+  await expect(page.getByRole("alert")).toContainText(/wg setup .*--team A .*--private --parent DEMO --apply/);
   const fallback = await page.getByRole("alert").locator("pre").innerText();
   await page.getByRole("button", { name: "Copy fallback command" }).click();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(fallback);
@@ -73,11 +73,11 @@ test("a team that Linear could not make private can be selected", async ({ page 
   await page.goto(serviceUrl() + "/auth/login?setup-user=refused-private");
   await page.getByRole("button", { name: /^(Done|Pending) Team$/ }).click();
   await page.getByRole("button", { name: "Create private sub-team" }).click();
-  await expect(page.getByRole("alert")).toContainText("Linear created Work Graph – Alex (WG)");
+  await expect(page.getByRole("alert")).toContainText("Linear created Work Graph – Alex (A)");
   await expect(page.getByRole("button", { name: "Copy fallback command" })).toBeVisible();
-  await expect(page.getByRole("combobox", { name: "Team for Setup workspace", exact: true })).toHaveValue("DEMO");
+  await expect(page.getByRole("combobox", { name: "Sub-team for Setup workspace", exact: true })).toHaveValue("DEMO");
   await page.getByRole("button", { name: "Use this team" }).click();
-  await expect(page.getByRole("combobox", { name: "Team for Setup workspace", exact: true })).toHaveValue("WG");
+  await expect(page.getByRole("combobox", { name: "Sub-team for Setup workspace", exact: true })).toHaveValue("A");
   await expect(page.getByRole("status").filter({ hasText: "public, under DEMO" })).toBeFocused();
   await page.getByRole("button", { name: "Check again" }).click();
   await page.getByRole("button", { name: /Pending Statuses and labels/ }).click();
@@ -91,7 +91,9 @@ for (const scope of ["team", "workspace"] as const) {
     const account = async () => (await (await page.request.get(origin + "/api/account")).json()).connections[0];
     const workspace = await account();
     const path = origin + "/api/account/workspaces/" + workspace.id;
-    const headers = { origin };
+    // A write names the page state of the session, as the page does.
+    const { viewState } = await (await page.request.get(origin + "/api/config")).json();
+    const headers = { origin, "x-wg-view": viewState };
     const select = (team_labels: boolean) => page.request.patch(path, { headers, data: { team_labels } });
 
     expect((await select(scope === "team")).ok()).toBe(true);

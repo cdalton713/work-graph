@@ -1,9 +1,7 @@
 import { expect } from "@playwright/test";
 import { screens, test } from "./support/screens.ts";
 
-test("the agents form of a project fits the screen and sends the agents", async ({ page }, info) => {
-  // At 320 px the project bar is wider than the screen before this form opens (CD Triage: bar overflow at 320 px).
-  test.skip(info.project.name === "phone-320x568", "the 320 px project bar overflows; tracked separately");
+test("the agents form of a project fits the screen and sends the agents", async ({ page }) => {
   await screens.project(page);
   const menu = page.locator(".bar").getByRole("button", { name: "More" });
   if (await menu.count()) await menu.click();

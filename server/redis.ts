@@ -11,7 +11,12 @@ const PING_WAIT_MS = 500;
 export const LINK_PREFIX = "wg:link:";
 
 export class RedisUnavailable extends Error {
-  constructor() { super("Redis link unavailable"); }
+  constructor(message = "Redis link unavailable") { super(message); }
+}
+
+/** Other instances changed the room at each attempt. The caller can try again. */
+export class LinkRoomBusy extends RedisUnavailable {
+  constructor() { super("Redis link room is busy"); }
 }
 
 export class RedisCommandFailed extends Error {

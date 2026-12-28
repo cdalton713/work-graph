@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, vi, expect, it } from "vitest";
 import { redisLinkBus } from "./linkbus-redis.ts";
 import { redisLinkState } from "./linkstate-redis.ts";
 import { linkStateContract } from "./testing/linkstate-contract.ts";
-import { connectRedis, type RedisLink } from "./redis.ts";
+import { connectRedis, RedisUnavailable, type RedisLink } from "./redis.ts";
 import { startTestRedis, testRedis } from "./testing/redis.ts";
 
 describe.skipIf(!testRedis)("Redis link state", () => {
@@ -142,5 +142,51 @@ describe.skipIf(!testRedis)("Redis link state", () => {
     }
     await Promise.all([a.ack(ref, ["one", "two"]), b.ack(ref, ["two", "four"])]);
     expect((await b.read(ref))?.queue.map(({ id }) => id)).toEqual(["three"]);
+  });
+
+  it("saves an edit when the host suspends the process between its read and its write", async () => {
+    const prefix = `test:${randomUUID()}:`;
+    const other = redisLinkState(second, prefix);
+    const ref = { workspace: "work", id: "project" };
+    const message = { v: 1 as const, id: "other", type: "command", project: ref, at: "", payload: {} };
+    const now = performance.now.bind(performance);
+    const clock = vi.spyOn(performance, "now");
+    // While the process does not run, the clock goes on and another instance changes the room.
+    let suspended = false;
+    const resumed = redisLinkState({ ...first, write: async (call, requireBus) => {
+      if (!suspended) {
+        suspended = true;
+        await other.append(ref, message);
+        clock.mockImplementation(() => now() + 60_000);
+      }
+      return first.write(call, requireBus);
+    } }, prefix);
+    const ask = { id: "ask", key: null, issue: null, from: "worker", body: "Question", at: "" };
+    try { await resumed.setAsks(ref, [ask]); } finally { clock.mockRestore(); }
+    expect(await other.read(ref)).toMatchObject({ queue: [message], asks: [ask] });
+  });
+
+  it("saves each of many edits that one process makes to a room at the same time", async () => {
+    const state = redisLinkState(first, `test:${randomUUID()}:`);
+    const ref = { workspace: "work", id: "project" };
+    const writes = vi.spyOn(first, "write");
+    try {
+      await Promise.all(Array.from({ length: 60 }, (_, i) => state.edit(ref, (room) => {
+        room.progress.push({ key: String(i), issue: null, job: null, state: null, ci: null, evidence: null, at: null });
+      })));
+      expect(writes).toHaveBeenCalledTimes(60);
+    } finally { writes.mockRestore(); }
+    expect((await state.read(ref))?.progress).toHaveLength(60);
+  });
+
+  it("fails the waiting edits of a room together when Redis does not answer", async () => {
+    let calls = 0;
+    const state = redisLinkState({ ...first, run: async () => { calls++; throw new RedisUnavailable(); } }, `test:${randomUUID()}:`);
+    const ref = { workspace: "work", id: "project" };
+    const results = await Promise.allSettled([1, 2, 3].map(() => state.edit(ref, () => {})));
+    expect(results.map(({ status }) => status)).toEqual(["rejected", "rejected", "rejected"]);
+    expect(calls).toBe(1);
+    await expect(state.edit(ref, () => {})).rejects.toThrow(RedisUnavailable);
+    expect(calls).toBe(2);
   });
 });

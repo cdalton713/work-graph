@@ -13,7 +13,7 @@ import {
   acceptAgentSnapshot, addRoomAccount, appendMessage, expireAgentReplies, replyDeadline, checkLinkTenant, expireReconnectGrace, memoryLinkState, roomAccount, roomAccounts,
   roomKey, type LinkRoom, type LinkRoomState, type RoomRef,
 } from "./linkstate.ts";
-import { RedisCommandFailed, RedisUnavailable } from "./redis.ts";
+import { LinkRoomBusy, RedisCommandFailed, RedisUnavailable } from "./redis.ts";
 import { requestSite } from "./site.ts";
 import { ASKS_MAX, type LinkState as SavedState, type Store } from "./store.ts";
 
@@ -128,7 +128,7 @@ export function stopOnSignals(shutdown: () => Promise<boolean | void>, on: (sign
 }
 
 export const reportLinkError = (error: unknown) => {
-  if (!(error instanceof RedisUnavailable || error instanceof RedisCommandFailed)) console.error("link:", error);
+  if (error instanceof LinkRoomBusy || !(error instanceof RedisUnavailable || error instanceof RedisCommandFailed)) console.error("link:", error);
 };
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -488,11 +488,12 @@ export class LinkHub {
   /**
    * Keep track of an open socket. While the heartbeat runs, a peer with `ping` has a deadline of `DEAD_MS`; each pong
    * sets it again. At the deadline the hub terminates the socket. With the heartbeat stopped, no socket has a deadline.
-   * `closed` runs once, from the transport or from the deadline.
+   * The release runs once, from the transport or from the deadline.
    */
   private track(socket: Socket, closed: (lost: boolean) => Promise<void>): Connection {
     const { peer } = socket;
     let done = false;
+    let release: Promise<void> | undefined;
     const cancelRecycle = Number.isFinite(socket.recycleAt)
       ? this.timers.after(() => this.forSocket(socket, () => this.recycle(socket)), socket.recycleAt - this.now().getTime())
       : undefined;
@@ -508,8 +509,8 @@ export class LinkHub {
         void socket.closed(true).catch(reportLinkError);
       }), this.pongMs);
     };
-    socket.closed = (lost = false) => this.forSocket(socket, async () => {
-      if (done) return;
+    // Each caller waits for the one release, so the transport knows when the last write ended.
+    socket.closed = (lost = false) => release ??= this.forSocket(socket, async () => {
       done = true;
       cancelRecycle?.();
       socket.deadline?.();

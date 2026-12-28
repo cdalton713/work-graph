@@ -1733,8 +1733,11 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     const afterOpen = (action: () => Promise<void> | undefined) => {
       pending = pending.then(() => inSocket(action)).catch(reportLinkError);
     };
+    let released = () => {};
     return {
       onOpen: (_event, ws) => inSocket(() => {
+        // A function host suspends the instance when its last request ends. Tell it now to wait for the writes after the close.
+        waitUntil?.(new Promise<void>((resolve) => { released = resolve; }));
         if (!current() || !linkAvailable()) return ws.close(RESTART_CODE, "server restart");
         // The raw socket of `ws` has the ping frames of the heartbeat, which WSContext does not have.
         const raw = ws.raw as import("ws").WebSocket;
@@ -1813,9 +1816,18 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       onMessage: (event, ws) => afterOpen(async () => {
         if (!current()) return;
         if (member && !await currentMember()) return ws.close(RESTART_CODE, "server restart");
-        await connection?.receive(typeof event.data === "string" ? event.data : String(event.data));
+        try {
+          await connection?.receive(typeof event.data === "string" ? event.data : String(event.data));
+        } catch (error) {
+          // The room did not take the message. A new connection sends the current state again.
+          if (error instanceof RedisUnavailable) ws.close(RESTART_CODE, "link unavailable");
+          throw error;
+        }
       }),
-      onClose: () => afterOpen(() => connection?.closed()),
+      onClose: () => {
+        afterOpen(() => connection?.closed());
+        void pending.then(released);
+      },
     };
   }));
   if (accountStore) {

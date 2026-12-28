@@ -68,9 +68,9 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
   /** The instance with its HTTP server and its real timers, on the test's clock. */
   async function page() {
     const { tenants } = await instance();
-    const jobs: Promise<void>[] = [];
+    const jobs = new Set<Promise<void>>();
     const app = createApp({ port: 443, tailnet: null, hosted: { host } }, {
-      team: "", dist: "/unused/", workspaces: [], readOnly: false, linearAuth, tenants, waitUntil: (job) => { jobs.push(job); },
+      team: "", dist: "/unused/", workspaces: [], readOnly: false, linearAuth, tenants, waitUntil: (job) => { jobs.add(job); void job.finally(() => jobs.delete(job)); },
       redisUrl: server.url, redisPrefix: prefix, linkMaxAgeMs: 270_000,
       telemetryEnv: { ADMINS: "ada@example.com", DD_API_KEY: "key", WG_SESSION_SECRET: secret, WG_TELEMETRY_WORKSPACES: "ada" },
     });
@@ -113,7 +113,8 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
       vi.advanceTimersByTime(ms);
       expect(heartbeat.mock.calls.length).toBeGreaterThan(beats);
       await Promise.all([...pings, ...heartbeat.mock.results, ...check.mock.results].map((item) => "value" in item ? item.value : item));
-      await Promise.all(jobs);
+      // The job of a socket ends after its close. Each other job ends now.
+      while (jobs.size > [...sockets].filter((ws) => ws.readyState === WebSocket.OPEN).length) await new Promise((resolve) => setTimeout(resolve, 1));
     };
     return { tenants, app, connect, advance, heartbeat, check };
   }

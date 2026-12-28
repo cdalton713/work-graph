@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import type { Envelope } from "../src/lib/link.ts";
 import { emptyRoom, expireRoomAgentReplies, expireReconnectGrace, pruneRoom, roomAccounts, QUEUE_MAX, roomKey as refKey, type RoomRef, type Coordinator, type MemberAccount, type LinkRoom, type LinkRoomState, type PrunedRoom } from "./linkstate.ts";
-import { LINK_PREFIX, type RedisLink } from "./redis.ts";
+import { LINK_PREFIX, LinkRoomBusy, RedisUnavailable, type RedisLink } from "./redis.ts";
 import { ASKS_MAX } from "./store.ts";
 
 // Compare the snapshot before changing it so concurrent acknowledgments preserve other messages.
@@ -49,6 +49,10 @@ if not expiry or tonumber(expiry) < tonumber(ARGV[1]) then
   redis.call("SET", KEYS[1], ARGV[1], "PX", ARGV[2])
 end
 `;
+
+const BUSY_MS = 2_000;
+/** The most time that one attempt takes from the budget. A longer attempt means that the host suspended the process. */
+const ATTEMPT_MS = 250;
 
 type SavedAccount = Omit<MemberAccount, "coordinators"> & { coordinators: [string, Coordinator][] };
 
@@ -145,12 +149,27 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
     } while (cursor !== "0");
     return [...keys];
   };
-  const update = async <T>(
+  const turns = new Map<string, Promise<unknown>>();
+  /** The edits of one room take turns in this process, so that only other instances can make an edit try again. */
+  const update = <T>(...args: Parameters<typeof attempt<T>>): Promise<T | null> => {
+    const [roomKey] = args;
+    const turn = (turns.get(roomKey) ?? Promise.resolve()).then(() => attempt(...args), (error) => {
+      // Redis did not answer the edit before this one. Do not add its wait to each edit in the line.
+      if (error instanceof RedisUnavailable && !(error instanceof LinkRoomBusy)) throw error;
+      return attempt(...args);
+    });
+    turns.set(roomKey, turn);
+    const leave = () => { if (turns.get(roomKey) === turn) turns.delete(roomKey); };
+    turn.then(leave, leave);
+    return turn;
+  };
+  async function attempt<T>(
     roomKey: string, ref: RoomRef | null, change: (room: LinkRoom, expired: boolean) => T,
     { prune = false }: { prune?: boolean } = {},
-  ): Promise<T | null> => {
-    const until = performance.now() + 2_000;
+  ): Promise<T | null> {
+    let left = BUSY_MS;
     do {
+      const startedAt = performance.now();
       const { raw, json, room: loaded, expired, storedSeen, corrupt } = await load(roomKey);
       const room = loaded ?? (ref && emptyRoom(ref));
       if (!room) return null;
@@ -180,9 +199,10 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
         return result;
       }
       await new Promise((resolve) => setTimeout(resolve, 5 + Math.random() * 20));
-    } while (performance.now() < until);
-    throw new Error("Redis link room is busy");
-  };
+      left -= Math.min(performance.now() - startedAt, ATTEMPT_MS);
+    } while (left > 0);
+    throw new LinkRoomBusy();
+  }
   const edit = <T>(ref: RoomRef, change: (room: LinkRoom) => T) => update(key(ref), ref, change) as Promise<T>;
   const append = (ref: RoomRef, message: Envelope, answeredAsk?: string) => edit(ref, (room) => {
     if (room.queue.some(({ id }) => id === message.id)) return room;

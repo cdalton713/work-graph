@@ -35,7 +35,7 @@ function linearCode(code: unknown, status: number): string {
 export class LinearError extends Error {
   status: number;
   retryAfter?: string;
-  /** Linear's message for the first error of its answer, when it answered with one. A hosted server keeps it out of `message`. */
+  /** Linear's message for the first error of its answer, when it answered with one. It can hold a secret: do not show it. */
   reason?: string;
   /** A safe code for error reports: a known Linear error code, the HTTP status, or the transport failure. */
   code?: string;
@@ -95,7 +95,7 @@ interface RawComment {
 // The GraphQL answers are not checked against a schema: each caller names the shape it reads.
 type Data = any;
 
-/** At most this many Linear requests of this process run at the same time. */
+/** At most this many Linear requests of a tenant run at the same time in this process. */
 export const MAX_PARALLEL = 6;
 /** The tries of one request, the first one included. */
 export const MAX_TRIES = 3;
@@ -140,7 +140,6 @@ export function limiter(size: number) {
     }
   };
 }
-const slot = limiter(MAX_PARALLEL);
 
 /** Maps the items with at most `size` calls of `fn` active at the same time; the order of the items stays. */
 export async function mapLimit<T, U>(items: T[], size: number, fn: (item: T) => Promise<U>): Promise<U[]> {
@@ -170,8 +169,17 @@ export interface LinearBudget {
 }
 type LinearMeta = { at: number; teams: Record<string, Team>; labels: Label[] };
 
-export function createLinearCache(readDeadlines = new Map<string, number>()) {
-  return { readDeadlines, budgets: new Map<string, LinearBudget>(), meta: new Map<string, LinearMeta>() };
+/** The rate-limit deadlines that the server instances share. A failure must not stop a Linear request. */
+export interface SharedCooldowns {
+  /** The deadline (epoch ms) of each scope, 0 for none. */
+  read(scopes: string[]): Promise<number[]>;
+  /** Keep the deadline of each scope, or the one that is there when it is later. */
+  hold(scopes: string[], until: number): Promise<void>;
+}
+
+/** The state of one tenant. Its own request limit keeps a slow tenant from delaying the others. */
+export function createLinearCache(readDeadlines = new Map<string, number>(), cooldowns?: SharedCooldowns) {
+  return { readDeadlines, cooldowns, slot: limiter(MAX_PARALLEL), budgets: new Map<string, LinearBudget>(), meta: new Map<string, LinearMeta>() };
 }
 
 export const linearCache = new AsyncLocalStorage<ReturnType<typeof createLinearCache>>();
@@ -208,6 +216,36 @@ function exhaustedBudgets(headers: Headers) {
     }
   }
   return exhausted;
+}
+
+const credentialId = (credential: string) => createHash("sha256").update(credential).digest("hex");
+
+/** Record a rate limit of the credential: for each request, or only for this query when Linear limits the endpoint. */
+async function holdReads({ readDeadlines, cooldowns }: ReturnType<typeof createLinearCache>, ids: string[], query: string, headers: Headers): Promise<void> {
+  const now = transport.now();
+  for (const [id, deadline] of readDeadlines) {
+    if (deadline <= now) readDeadlines.delete(id);
+  }
+  const retryAfter = headers?.get?.("retry-after") ?? null;
+  const budgets = exhaustedBudgets(headers);
+  for (const endpoint of [false, true]) {
+    const resets = [...budgets].filter(([name]) => name.startsWith("endpoint-") === endpoint).map(([, reset]) => reset);
+    if (!resets.length && (endpoint || budgets.size)) continue;
+    const reset = Math.max(0, ...resets);
+    const until = Math.max(reset, retryDeadline(retryAfter, now, reset > now ? 0 : 30_000));
+    const scopes = ids.map(id => endpoint ? id + query : id);
+    const held = Math.max(until, ...scopes.map(scope => readDeadlines.get(scope) ?? 0));
+    for (const scope of scopes) readDeadlines.set(scope, held);
+    await cooldowns?.hold(scopes, held);
+  }
+}
+
+/** A Linear message that a hosted page can show, or undefined when it can hold a credential. */
+function safeDetail(messages: string[], secrets: string[]): string | undefined {
+  const text = messages.join("; ");
+  if (!text || secrets.some((secret) => secret && text.includes(secret))
+    || /\blin_[a-z]+_|\bbearer\s|[A-Za-z0-9+/_=]{32,}/i.test(text)) return undefined;
+  return text.length > 500 ? text.slice(0, 500) + "…" : text;
 }
 
 function keepBudget(headers: Headers | undefined): void {
@@ -312,12 +350,16 @@ export async function readLinearTeams(key: string, kind: "api_key" | "oauth", id
       teams(first: 100, after: $after) { nodes { key name parent { key } } pageInfo { hasNextPage endCursor } }
     }`;
     try {
-      const response = await slot(() => transport.fetch(ENDPOINT, {
+      const request = () => transport.fetch(ENDPOINT, {
         method: "POST", redirect: "error", signal,
         headers: { Authorization: kind === "oauth" ? `Bearer ${key}` : key, "Content-Type": "application/json" },
         body: JSON.stringify({ query, variables: { after } }),
-      }));
+      });
+      // The check of a new key belongs to no tenant cache. It sends one request at a time.
+      const cache = linearCache.getStore();
+      const response = cache ? await cache.slot(request) : await request();
       if (!response.ok) {
+        if (response.status === 429 && cache) await holdReads(cache, [credentialId(key)], query, response.headers);
         await response.body?.cancel().catch(() => {});
         throw new LinearError("Linear refused the workspace credential", response.status === 401 ? 401 : 400);
       }
@@ -360,7 +402,8 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
   const workspace = memberWrite ? shared.writer : workspaceOf();
   if (!workspace || (memberWrite && workspace.needsKey)) throw new NeedsLinearAccess();
   const { key, kind, oauthKey, needsKey, rejectApiKey } = workspace;
-  const { readDeadlines } = currentCache();
+  const cache = currentCache();
+  const { readDeadlines, cooldowns } = cache;
   serverSite();
   if (needsKey) throw new LinearSignInRequired();
   if (!key) throw new LinearError("LINEAR_API_KEY is not set", 500);
@@ -373,7 +416,7 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
   });
   for (let tryNumber = 1; ; tryNumber++) {
     // The slot is held for one try only, not during the delay before the next try.
-    const result = await slot(async (): Promise<{ data: Data } | { failure: Failure; error: LinearError; retryAfter: string | null }> => {
+    const result = await cache.slot(async (): Promise<{ data: Data } | { failure: Failure; error: LinearError; retryAfter: string | null }> => {
       const credentialFor = async (rejected?: string) => {
         try { return oauthKey ? await oauthKey(rejected) : key; }
         catch (error) {
@@ -387,7 +430,7 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
         return kind === "oauth" || rejectApiKey ? { ...result, error: new LinearError("Linear request failed") } : result;
       };
       const credentialIds = (value: string) => {
-        const ids = [createHash("sha256").update(value).digest("hex")];
+        const ids = [credentialId(value)];
         if (kind === "oauth" && workspace.connectionId) ids.push(`connection:${workspace.connectionId}`);
         return ids;
       };
@@ -399,9 +442,17 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
       const send = async (value: string) => {
         if (!mutation && boardRead.getStore()) {
           const ids = credentialIds(value);
-          if (ids.some(id => readDeadlines.has(id) || readDeadlines.has(id + query))) {
+          const check = () => {
             const limit = readLimit(ids);
             if (limit.deadline > transport.now()) throw limit;
+          };
+          check();
+          if (cooldowns) {
+            const scopes = ids.flatMap(id => [id, id + query]);
+            (await cooldowns.read(scopes)).forEach((deadline, i) => {
+              if (deadline > (readDeadlines.get(scopes[i]) ?? 0)) readDeadlines.set(scopes[i], deadline);
+            });
+            check();
           }
         }
         try { return await transport.fetch(ENDPOINT, init(value)); } catch (error) { return failed(error); }
@@ -433,7 +484,11 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
         body = null;
       }
       if (response.ok && body && !body.errors) return { data: body.data };
-      const detail = (kind !== "oauth" && !rejectApiKey ? body?.errors?.map((e) => e.message).join("; ") : undefined) ?? `HTTP ${response.status}`;
+      const hosted = kind === "oauth" || !!rejectApiKey;
+      const messages = body?.errors?.map((e) => e.message);
+      // On a hosted connection, "HTTP 200" says nothing, so the owner gets Linear's text when it holds no secret.
+      const detail = (!hosted ? messages?.join("; ")
+        : response.ok && !shared && messages ? safeDetail(messages, [key, credential, sentCredential]) : undefined) ?? `HTTP ${response.status}`;
       const rated = response.status === 429 || !!body?.errors?.some((e) => e.extensions?.code === "RATELIMITED");
       if (options?.teamSetup) {
         const redact = (value: string) => {
@@ -487,21 +542,8 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
         linearCode(body?.errors?.[0]?.extensions?.code, response.status));
       error.reason = body?.errors?.[0]?.message;
       if (rated) {
-        const now = transport.now();
-        for (const [id, deadline] of readDeadlines) {
-          if (deadline <= now) readDeadlines.delete(id);
-        }
         const ids = credentialIds(sentCredential);
-        const budgets = exhaustedBudgets(response.headers);
-        for (const endpoint of [false, true]) {
-          const resets = [...budgets].filter(([name]) => name.startsWith("endpoint-") === endpoint).map(([, reset]) => reset);
-          if (!resets.length && (endpoint || budgets.size)) continue;
-          const reset = Math.max(0, ...resets);
-          const until = Math.max(reset, retryDeadline(retryAfter, now, reset > now ? 0 : 30_000));
-          const scopes = ids.map(id => endpoint ? id + query : id);
-          const held = Math.max(until, ...scopes.map(scope => readDeadlines.get(scope) ?? 0));
-          for (const scope of scopes) readDeadlines.set(scope, held);
-        }
+        await holdReads(cache, ids, query, response.headers);
         if (!mutation && boardRead.getStore()) throw readLimit(ids, error.message);
       }
       if (rated && retryAfter) error.retryAfter = retryAfter;

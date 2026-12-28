@@ -597,7 +597,9 @@ The service fixture stops if `DATABASE_URL`, `WG_HOSTED`, `WG_DATA_KEY`, or `WG_
 the page on your tailnet with Tailscale Serve while it runs; `--no-tailnet` keeps it on this machine. Keys stay in
 the server. Every graph, edit, comment, and cache is scoped to its workspace.
 
-The server sends at most 6 Linear requests at the same time. It tries a query again, at most 3 tries, after a
+Each server process sends at most 6 Linear requests of one account at the same time. After a rate limit, the page
+reads of that credential wait until Linear's limit ends. With Redis, all server instances share this wait. The Redis
+key is a hash; it holds no credential. The server tries a query again, at most 3 tries, after a
 network error, a timeout, HTTP 429, HTTP 5xx, or Linear's `RATELIMITED` error. It tries a mutation again only after
 HTTP 429 or `RATELIMITED`, because Linear can have applied a mutation that timed out.
 

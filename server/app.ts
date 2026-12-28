@@ -47,6 +47,7 @@ import { type Connection, type LinkMember, LinkHub, LinkRoomFull, QUEUE_MAX, REC
 import type { LinkBus } from "./linkbus.ts";
 import { redisLinkBus } from "./linkbus-redis.ts";
 import { redisLinkState } from "./linkstate-redis.ts";
+import { redisCooldowns } from "./linearcooldown.ts";
 import { connectRedis, LINK_PREFIX, RedisCommandFailed, RedisUnavailable, type RedisTiming } from "./redis.ts";
 import { checkLinkTenant, memoryLinkState, roomAccount, roomAccounts, roomKey, type LinkRoomState, type RoomRef } from "./linkstate.ts";
 import { fileStore, isInside, type Store } from "./store.ts";
@@ -463,7 +464,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     waiting: new Map<string, ReturnType<typeof createGraphCache>>(),
     viewerWaiting: new Map<string, ReturnType<typeof createGraphCache>>(),
     graphs: new Map<string, ReturnType<typeof createGraphCache>>(),
-    linear: createLinearCache(readDeadlines),
+    linear: createLinearCache(readDeadlines, cooldowns),
     names: newList(), sharedNames: newList(),
     lists: { started: 0, stored: 0, pending: new Map<boolean, Promise<ProjectList>>() },
     sharedRefresh: undefined as Promise<ProjectList> | undefined,
@@ -534,6 +535,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       void requestSite.run(installationSite, flushLogouts);
     } else if (hub.hasSockets) hub.restartSockets();
   }, readOnly, () => hub.hasSockets, redisTiming) : null;
+  const cooldowns = redis ? redisCooldowns(redis, linkPrefix ?? LINK_PREFIX, clock) : undefined;
   const eventLimit = attemptLimit({ redis: redis ?? undefined, prefix: linkPrefix ?? LINK_PREFIX, now: clock }, "usage-events:", 60_000, 60);
   const projectDays = new Set<string>();
   let lastProjectDay = -1;
@@ -1363,7 +1365,6 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   api.get("/projects/:id/confirm", async (c) => {
     c.header("Cache-Control", "no-store");
     const id = c.req.param("id");
-    const workspaceKey = createHash("sha256").update(JSON.stringify([scope().tenant.id, linearWorkspace.getStore()!.id])).digest("hex");
     const callerKey = createHash("sha256").update(JSON.stringify([scope().tenant.id, linearWorkspace.getStore()!.id, c.var.caller ?? null])).digest("hex");
     const wait = await confirmLimit(callerKey);
     if (wait > 0) {
@@ -1371,27 +1372,8 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       error.retryAfter = String(Math.max(1, Math.ceil(wait / 1000)));
       throw error;
     }
-    // The cooldown of the credential after a rate limit, for all instances: each one also keeps its own (`boardRead`).
-    const cooldownKey = (linkPrefix ?? LINK_PREFIX) + "project-check-cooldown:" + workspaceKey;
-    if (redis) {
-      const left = Number(await redis.write((client) => client.pttl(cooldownKey), false));
-      if (left > 0) {
-        const error = new LinearError("Linear rate limit", 429);
-        error.retryAfter = String(Math.ceil(left / 1000));
-        throw error;
-      }
-    }
     if (c.var.viewer) await sharedProject(id);
-    let project;
-    try {
-      project = await readProject(id);
-    } catch (error) {
-      if (redis && error instanceof LinearReadLimited) {
-        const left = Math.max(1, Number(error.remaining())) * 1000;
-        await redis.write((client) => client.set(cooldownKey, "1", "PX", left), false).catch(() => {});
-      }
-      throw error;
-    }
+    const project = await readProject(id);
     if (project.id !== id) throw new LinearError("project not found", 404);
     return c.json({ ...project, workspace: linearWorkspace.getStore()!.id });
   });

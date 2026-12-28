@@ -10,6 +10,16 @@ const PING_WAIT_MS = 500;
 
 export const LINK_PREFIX = "wg:link:";
 
+/** Set each key to a time (ARGV: the time, and the ms until the key expires), but keep a later time that is there. */
+export const keepLater = `
+for _, key in ipairs(KEYS) do
+  local kept = redis.call("GET", key)
+  if not kept or tonumber(kept) < tonumber(ARGV[1]) then
+    redis.call("SET", key, ARGV[1], "PX", ARGV[2])
+  end
+end
+`;
+
 export class RedisUnavailable extends Error {
   constructor(message = "Redis link unavailable") { super(message); }
 }

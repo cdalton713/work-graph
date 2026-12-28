@@ -104,19 +104,20 @@ function findConnection(rows: Connection[], id: string) {
   return row;
 }
 
-async function currentTeams(tenant: Tenant, row: Connection) {
+async function currentTeams(tenant: Tenant, row: Connection, runLinear: Options["runLinear"]) {
   const workspace = tenant.workspaces.find(({ id }) => id === row.workspaceId);
   if (!workspace?.key || workspace.needsKey || row.status !== "ok") {
     throw new LinearError("This workspace needs a new credential", 409);
   }
+  const inTenant = runLinear(tenant, workspace);
   let key = workspace.oauthKey ? await workspace.oauthKey() : workspace.key;
   try {
-    return { ...await readLinearTeams(key, row.kind), key };
+    return { ...await inTenant(() => readLinearTeams(key, row.kind)), key };
   } catch (error) {
     if (!(error instanceof LinearError) || error.status !== 401) throw error;
     if (workspace.oauthKey) {
       key = await workspace.oauthKey(key);
-      return { ...await readLinearTeams(key, row.kind), key };
+      return { ...await inTenant(() => readLinearTeams(key, row.kind)), key };
     }
     await workspace.rejectApiKey?.();
     throw new LinearError("Linear refused the workspace key. Replace it in your account.", 409);
@@ -337,7 +338,7 @@ export function accountRoutes(options: Options) {
     }
     let checkedKey: string | undefined;
     if (team !== undefined) {
-      const { teams, key } = await currentTeams(tenant, row);
+      const { teams, key } = await currentTeams(tenant, row, options.runLinear);
       const chosen = teams.find((entry) => entry.key === team);
       if (!chosen) throw new LinearError("The workspace credential cannot read that team", 400);
       // A top-level team holds the projects of a whole group: loading them all exceeds Linear's rate limits.
@@ -410,7 +411,7 @@ export function accountRoutes(options: Options) {
 
   routes.get("/workspaces/:id/teams", async (c) => {
     const { tenant, account } = c.var;
-    const { teams } = await currentTeams(tenant, findConnection(account.connections, c.req.param("id")));
+    const { teams } = await currentTeams(tenant, findConnection(account.connections, c.req.param("id")), options.runLinear);
     return c.json({ teams });
   });
 

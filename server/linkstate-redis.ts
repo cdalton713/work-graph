@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import type { Envelope } from "../src/lib/link.ts";
 import { emptyRoom, expireRoomAgentReplies, expireReconnectGrace, pruneRoom, roomAccounts, QUEUE_MAX, roomKey as refKey, type RoomRef, type Coordinator, type MemberAccount, type LinkRoom, type LinkRoomState, type PrunedRoom } from "./linkstate.ts";
-import { LINK_PREFIX, LinkRoomBusy, RedisUnavailable, type RedisLink } from "./redis.ts";
+import { keepLater, LINK_PREFIX, LinkRoomBusy, RedisUnavailable, type RedisLink } from "./redis.ts";
 import { ASKS_MAX } from "./store.ts";
 
 // Compare the snapshot before changing it so concurrent acknowledgments preserve other messages.
@@ -42,12 +42,6 @@ for i = 1, #KEYS do
   end
 end
 return renewed
-`;
-const endSession = `
-local expiry = redis.call("GET", KEYS[1])
-if not expiry or tonumber(expiry) < tonumber(ARGV[1]) then
-  redis.call("SET", KEYS[1], ARGV[1], "PX", ARGV[2])
-end
 `;
 
 const BUSY_MS = 2_000;
@@ -315,7 +309,7 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
       return changed;
     },
     async endSession(id, expiresAt, now) {
-      if (expiresAt > now) await redis.write((client) => client.eval(endSession, 1, prefix + "ended:" + id, expiresAt, expiresAt - now), false);
+      if (expiresAt > now) await redis.write((client) => client.eval(keepLater, 1, prefix + "ended:" + id, expiresAt, expiresAt - now), false);
     },
     sessionExpiry,
     async sessionEnded(id, now) { return (await sessionExpiry(id) ?? 0) > now; },

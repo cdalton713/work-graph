@@ -24,6 +24,7 @@ export const SOURCE_FILES: readonly string[] = [
   "server/linear.ts",
   "server/linearaccess.ts",
   "server/linearauth.ts",
+  "server/linearcooldown.ts",
   "server/link.ts",
   "server/linkbus-redis.ts",
   "server/linkbus.ts",

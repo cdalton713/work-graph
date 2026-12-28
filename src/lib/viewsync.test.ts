@@ -174,17 +174,19 @@ it("starts the join again at its invitation when the view changes during the pre
 
 /**
  * A fresh page at `address` that gets the view `viewAs` (undefined: the account itself) with its config. No storage:
- * the check needs none, and a use of it fails the test.
+ * the check needs none, and a use of it fails the test. With `refused`, the browser refuses each write of the history.
  */
-async function startPage(address: string, viewAs?: string) {
+async function startPage(address: string, viewAs?: string, refused = false) {
   vi.resetModules();
   const page = { href: new URL(address, "https://example.com").href };
   const url = () => new URL(page.href);
   vi.stubGlobal("location", {
     get href() { return page.href; }, get pathname() { return url().pathname; },
     get search() { return url().search; }, get hash() { return url().hash; },
+    replace: (path: string) => { page.href = new URL(path, page.href).href; },
   });
   vi.stubGlobal("history", { state: null, replaceState: (_state: unknown, _title: string, path: string) => {
+    if (refused) throw new DOMException("Too many calls to the History API", "SecurityError");
     // As in a browser: an address of another origin is refused.
     const next = new URL(path, page.href);
     if (next.origin !== new URL(page.href).origin) throw new DOMException("Another origin", "SecurityError");
@@ -198,8 +200,8 @@ async function startPage(address: string, viewAs?: string) {
   const afterStart = page.href;
   const { site: fresh } = await import("./site");
   fresh.viewAs = viewAs ? { account: viewAs, name: viewAs, email: `${viewAs}@example.com` } : undefined;
-  sync.checkViewAddress();
-  return { afterStart, address: page.href };
+  const starts = sync.checkViewAddress();
+  return { afterStart, address: page.href, starts };
 }
 
 it("opens the overview at a load that the view sync started, when the load got another view than it expected", async () => {
@@ -228,6 +230,16 @@ it("takes the marker out of an address whose path starts with two slashes", asyn
   expect(page.afterStart).toBe("https://example.com//x");
   expect(page.address).toBe("https://example.com//x");
   expect((await startPage("https://example.com//x?wg-view=self", "grace")).address).toBe("https://example.com/");
+});
+
+it("loads the overview in place of the page when the browser refuses to change the address", async () => {
+  const address = "/?workspace=example&project=project&wg-view=self";
+  // The load got another view than it expected: the old address must not stay, and the page must not start at it.
+  expect(await startPage(address, "grace", true)).toMatchObject({ address: "https://example.com/", starts: false });
+  // The load got the view that it expected: the page starts at its address, and no second load happens.
+  expect(await startPage(address, undefined, true)).toMatchObject({ address: marked("self"), starts: true });
+  // A browser that accepts the change needs no load.
+  expect(await startPage(address, "grace")).toMatchObject({ address: "https://example.com/", starts: true });
 });
 
 it("starts the page when the address cannot be read", async () => {

@@ -3221,6 +3221,11 @@ def context_note(plan_dir):
             f"{fix}ask {HUMAN} to run /compact"]
 
 
+def milestone_description(phase):
+    return (f"target {phase.get('target', 'main')} · ship to {phase.get('ship_env', '?')}"
+            + (f" · soak {phase['soak']}" if phase.get("soak") else ""))
+
+
 @journaled("load")
 def load(plan_dir, plan, apply, prune, adopt=False):
     errs = check(plan)
@@ -3232,6 +3237,12 @@ def load(plan_dir, plan, apply, prune, adopt=False):
     raw = (effort_files(plan_dir) / "plan.json").read_bytes() if collab else None
     if raw is not None and local_plan(json.loads(raw), collab) != plan:
         raise ReadError("plan.json changed during wg load; check the change and run wg load --apply again")
+    phase_of = {}
+    for phase in (str(ph["key"]) for ph in plan["phases"]):
+        milestone = km["milestones"].get(phase)
+        if milestone and phase_of.setdefault(milestone, phase) != phase:
+            die(f"phases {phase_of[milestone]} and {phase} have the same milestone in keymap.json; "
+                "remove one of them from 'milestones', then run wg load again")
 
     def save_progress():
         save_keymap(plan_dir, km, sync=not collab)
@@ -3287,17 +3298,45 @@ def load(plan_dir, plan, apply, prune, adopt=False):
         if apply and conflicts:
             print("\n".join(changes))
             return 2
+    current = {}
+    if existing_project and plan["phases"]:
+        current = {m["id"]: m for m in project_entries(km["project"]["id"], "projectMilestones", "id name description")}
+    # An earlier load can stop between a milestone of Linear and its id in the keymap, and a person can delete one.
+    taken = {km["milestones"].get(str(ph["key"])) for ph in plan["phases"]} & current.keys()
     for ph in plan["phases"]:
         k = str(ph["key"])
-        if k not in km["milestones"]:
+        fields = {"name": ph["name"], "description": milestone_description(ph)}
+        m = current.get(km["milestones"].get(k))
+        if not m:
+            named = [m for m in current.values() if m["name"] == ph["name"] and m["id"] not in taken]
+            if len(named) > 1:
+                die(f"{len(named)} milestones of the project have the name {ph['name']!r}; "
+                    "keep one in Linear, then run wg load again")
+            if named:
+                m = named[0]
+                changes.append(f"map milestone {ph['name']!r} -> existing")
+                taken.add(m["id"])
+                # The milestone leaves its old key: a new phase can use that key.
+                km["milestones"] = {key: uid for key, uid in km["milestones"].items() if uid != m["id"]} | {k: m["id"]}
+                if apply:
+                    save_progress()
+        if not m:
             changes.append(f"create milestone {ph['name']!r}")
+            km["milestones"].pop(k, None)
             if apply:
                 m = gql("""mutation($i:ProjectMilestoneCreateInput!){ projectMilestoneCreate(input:$i){ projectMilestone{id} } }""",
-                        {"i": {"name": ph["name"], "projectId": km["project"]["id"],
-                               "description": f"target {ph.get('target', 'main')} · ship to {ph.get('ship_env', '?')}"
-                                              + (f" · soak {ph['soak']}" if ph.get("soak") else "")}})
+                        {"i": {**fields, "projectId": km["project"]["id"]}})
                 km["milestones"][k] = m["projectMilestoneCreate"]["projectMilestone"]["id"]
                 save_progress()
+        # Linear can add a backslash before a Markdown character of the description.
+        elif (m["name"] != fields["name"]
+              or (m.get("description") or "").replace("\\", "") != fields["description"].replace("\\", "")):
+            changes.append(f"update milestone {ph['name']!r}")
+            if apply:
+                result = gql("""mutation($id:String!,$i:ProjectMilestoneUpdateInput!){
+                                projectMilestoneUpdate(id:$id,input:$i){ success } }""", {"id": m["id"], "i": fields})
+                if not result["projectMilestoneUpdate"]["success"]:
+                    die(f"could not update milestone {ph['name']!r}")
     for lab in sorted(({KIND_LABEL[n["kind"]] for n in nodes.values() if n["kind"] in KIND_LABEL} | {REVIEWED_LABEL})
                       - set(labels)):
         changes.append(f"create label {lab!r}")
@@ -3418,6 +3457,12 @@ def issue_relations(issue_id, page):
                    {"id": issue_id, "after": info["endCursor"]})["issue"]["relations"]
 
 
+def archived_settled(issue):
+    """An archived issue that blocks nothing. One with a wait label still blocks, also when its state is completed."""
+    return (bool(issue and issue.get("archivedAt"))
+            and norm(issue["state"], issue_labels(issue)) in ("Done", "Canceled"))
+
+
 def _relations(km, plan, apply, prune):
     live = fetch_nodes(km)
     uid = {k: v["id"] for k, v in km["nodes"].items()}
@@ -3431,10 +3476,18 @@ def _relations(km, plan, apply, prune):
     ident = {v["id"]: v["identifier"] for v in km["nodes"].values()}
     missing, extra = want - set(have), set(have) - want
     for a, b in sorted(missing):
-        print(f"relation {ident[a]} blocks {ident[b]}: {'created' if apply else 'missing'}")
+        line = f"relation {ident[a]} blocks {ident[b]}"
+        # Linear refuses a relation of an archived issue, and a settled issue blocks nothing.
+        settled = next((i for i in (a, b) if archived_settled(live.get(i))), None)
+        if settled:
+            print(f"{line}: skipped ({ident[settled]} is closed and archived)")
+            continue
         if apply:
-            gql("""mutation($i:IssueRelationCreateInput!){ issueRelationCreate(input:$i){ success } }""",
-                {"i": {"issueId": a, "relatedIssueId": b, "type": "blocks"}})
+            result = gql("""mutation($i:IssueRelationCreateInput!){ issueRelationCreate(input:$i){ success } }""",
+                         {"i": {"issueId": a, "relatedIssueId": b, "type": "blocks"}})
+            if not result["issueRelationCreate"]["success"]:
+                die(f"could not create {line}")
+        print(f"{line}: {'created' if apply else 'missing'}")
     for a, b in sorted(extra):
         print(f"relation {ident[a]} blocks {ident[b]}: not in plan.json" + (" (deleted)" if apply and prune else ""))
         if apply and prune:

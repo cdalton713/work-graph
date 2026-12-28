@@ -10,7 +10,7 @@
 | `journal.jsonl` | Written by `wg` only, mode 600: a baseline line with the run rows, then one JSON line for each change of a status, a claim, or a run row; `journal.1.jsonl` holds the older lines after 5 MB (recovery.md "Run state") |
 | `evidence/` | Written by `wg evidence`: the last test run of each node, and the repo-wide run of each phase |
 | `specs/` | Written by `wg dispatch` and `wg claim`: the worker spec of each job |
-| Linear | The plan's team. One project per effort; one project milestone per phase. |
+| Linear | The plan's team. One project per effort; one project milestone per phase. `wg load --apply` writes the name and the description (target, ship environment, soak) of each milestone from `plan.json`: it overwrites an edit made in Linear. |
 
 ## Run wg
 

@@ -331,7 +331,8 @@ class Service:
         team = {"id": "team", "key": "EX", "states": states, "labels": labels}
         project = {"id": "project", "name": "Example", "teams": page([team]),
                    "issues": page([]), "labels": page([]),
-                   "projectMilestones": page([{"id": "milestone", "name": "Build"}])}
+                   "projectMilestones": page([{"id": "milestone", "name": "Build",
+                                               "description": "target main · ship to ?"}])}
         issues = [{"id": row["id"], "identifier": row["identifier"], "state": self.status if key == "a"
                    else {"name": "Todo", "type": "unstarted"}, "labels": page(self.labels if key == "a" else []),
                    "relations": page([]), "project": {"id": "project"}, "team": team,

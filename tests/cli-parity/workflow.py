@@ -39,6 +39,7 @@ def scenario(binary, work):
     groups = {}
     active_labels = set()
     links = {}
+    milestones = {}
     archives = []
     mutations = []
     comments = []
@@ -140,13 +141,18 @@ else:
         elif "project(id:" in q and "issues(first:" in q:
             data = {"project": {"issues": page(issues.values())}}
         elif "project(id:" in q and "projectMilestones(first:" in q:
-            data = {"project": {"projectMilestones": page([{"id": "m", "name": "Build"}])}}
+            data = {"project": {"projectMilestones": page(milestones.values())}}
         elif "issue(id:" in q and "comments(first:" in q:
             data = {"issue": {"comments": page([])}}
         elif "projectCreate(" in q:
             data = {"projectCreate": {"project": {"id": "p", "url": "https://example.invalid/p"}}}
         elif "projectMilestoneCreate(" in q:
-            data = {"projectMilestoneCreate": {"projectMilestone": {"id": "m"}}}
+            uid = "m" * (1 + mutations.count("projectMilestoneCreate"))
+            milestones[uid] = {"id": uid, "name": v["i"]["name"], "description": v["i"]["description"]}
+            data = {"projectMilestoneCreate": {"projectMilestone": {"id": uid}}}
+        elif "projectMilestoneUpdate(" in q:
+            milestones[v["id"]].update(v["i"])
+            data = {"projectMilestoneUpdate": {"success": True}}
         elif "issueLabelCreate(" in q:
             name = v["i"]["name"]
             labels[name] = {"id": name, "name": name}
@@ -158,7 +164,7 @@ else:
             uid = str(len(issues) + 1)
             issues[uid] = {"id": uid, "identifier": "EX-" + uid, "title": inp["title"],
                            "state": {"name": inp["stateId"], "type": "unstarted"},
-                           "team": {"id": "team"}, "projectMilestone": {"id": "m"},
+                           "team": {"id": "team"}, "projectMilestone": {"id": v["i"]["projectMilestoneId"]},
                            "project": {"id": "p"}, "sortOrder": 0, "archivedAt": None,
                            "labels": page([{"name": "agent:codex", "id": "agent"}])}
             data = {"issueCreate": {"issue": {"id": uid, "identifier": "EX-" + uid}}}
@@ -182,6 +188,7 @@ else:
         elif "issueRelationCreate(" in q:
             pair = (v["i"]["issueId"], v["i"]["relatedIssueId"])
             assert pair not in links
+            assert not any(issues[uid]["archivedAt"] for uid in pair), "Linear refuses a relation of an archived issue"
             links[pair] = True
             if fail_relation_once:
                 fail_relation_once = False
@@ -193,6 +200,8 @@ else:
             issue = issues[v["id"]]
             if "o" in v:
                 issue["sortOrder"] = v["o"]
+            elif "projectMilestoneId" in v.get("i", {}):
+                issue["projectMilestone"] = {"id": v["i"]["projectMilestoneId"]}
             else:
                 state = v.get("s") or v["i"]["stateId"]
                 issue["state"] = {"name": state, "type": "completed" if state == "Done" else "started"}
@@ -231,8 +240,7 @@ else:
         run("load", "--apply", code=2)
         # Both adapters surface the injected GraphQL failure; their transport diagnostics differ.
         interrupted = outcomes.pop()
-        if len(binary) == 1:
-            assert ": created" not in interrupted[1]
+        assert ": created" not in interrupted[1]
         assert len(links) == 1
         run("load", "--apply")
         assert json.loads((work / ".claude/settings.local.json").read_text())["autoCompactWindow"] == 142000
@@ -242,6 +250,106 @@ else:
         before = list(mutations)
         run("load", "--apply")
         assert mutations == before
+        # A renamed phase and a removed soak reach the milestone that exists.
+        renamed = json.loads(json.dumps(plan))
+        renamed["phases"][0].update(name="Build it", soak="24h")
+        for phases in (renamed, plan):
+            (wgd(work) / "plan.json").write_text(json.dumps(phases))
+            before = list(mutations)
+            phase = phases["phases"][0]
+            assert f"update milestone '{phase['name']}'" in run("load")
+            assert mutations == before
+            run("load", "--apply")
+            assert mutations == [*before, "projectMilestoneUpdate"]
+            assert milestones["m"]["name"] == phase["name"]
+            assert milestones["m"]["description"].endswith(" · soak 24h") == ("soak" in phase)
+            milestones["m"]["description"] = milestones["m"]["description"].replace("target", "\\target")
+            assert "no changes to nodes" in run("load")
+        # Adoption and recovery match a milestone by its exact name, so the comparison is exact too.
+        milestones["m"]["name"] += "\\"
+        assert "update milestone" in run("load", "--apply") and milestones["m"]["name"] == phase["name"]
+        (wgd(work) / "plan.json").write_text(json.dumps(plan | {"phases": [phase | {"soak": ""}, *plan["phases"][1:]]}))
+        assert "no changes to nodes" in run("load")
+        (wgd(work) / "plan.json").write_text(json.dumps(plan))
+        # The keymap can miss a milestone that an interrupted load made. The next load finds it by its name.
+        def milestone_ids(ids=None):
+            km = json.loads((wgd(work) / "keymap.json").read_text())
+            if ids is not None:
+                km["milestones"] = ids
+                (wgd(work) / "keymap.json").write_text(json.dumps(km))
+            return km["milestones"]
+        mapped = milestone_ids()
+        milestone_ids({})
+        before = list(mutations)
+        assert f"map milestone '{phase['name']}' -> existing" in run("load") and milestone_ids() == {}
+        run("load", "--apply")
+        assert mutations == before and milestone_ids() == mapped
+        milestone_ids({})
+        milestones["copy"] = milestones["m"] | {"id": "copy"}
+        run("load", "--apply", code=2)
+        assert "2 milestones of the project have the name" in outcomes[-1][2]
+        assert mutations == before and milestone_ids() == {}
+        # A person deleted the mapped milestone: one load makes it again and moves the issues to it.
+        milestones.clear()
+        milestone_ids(mapped)
+        for issue in issues.values():
+            issue["projectMilestone"] = None
+        assert "create milestone" in run("load", "--apply")
+        assert mutations == [*before, "projectMilestoneCreate", *["issueUpdate"] * len(issues)]
+        assert set(milestone_ids().values()) == {"mm"} == {i["projectMilestone"]["id"] for i in issues.values()}
+        before = list(mutations)
+        run("load", "--apply")
+        assert mutations == before
+        # A phase that gets another key takes its milestone with it, so a new phase can use the old key.
+        files = {name: (wgd(work) / name).read_bytes() for name in ("keymap.json", "journal.jsonl", "plan.json")}
+        saved = json.loads(json.dumps(issues)), dict(links)
+        rekeyed = json.loads(json.dumps(plan))
+        rekeyed["phases"][0]["key"] = "9"
+        for node in rekeyed["nodes"]:
+            node["phase"] = "9"
+        (wgd(work) / "plan.json").write_text(json.dumps(rekeyed))
+        run("load", "--apply")
+        assert milestone_ids() == {"9": "mm"}
+        rekeyed["phases"].insert(0, plan["phases"][0] | {"name": "Prepare"})
+        rekeyed["nodes"] += [{"key": f"early-{kind}", "kind": f"{kind}-point", "phase": plan["phases"][0]["key"],
+                              "title": f"Early {kind}"} for kind in ("merge", "ship")]
+        rekeyed["edges"] += [{"from": "early-ship", "to": "early-merge"}, {"from": "a", "to": "early-ship"}]
+        (wgd(work) / "plan.json").write_text(json.dumps(rekeyed))
+        assert "create milestone 'Prepare'" in run("load", "--apply")
+        assert milestone_ids() == {"9": "mm", plan["phases"][0]["key"]: "mmm"}
+        assert [milestones[uid]["name"] for uid in ("mm", "mmm")] == [phase["name"], "Prepare"]
+        assert {i["title"] for i in issues.values() if i["projectMilestone"]["id"] == "mmm"} == {"Early merge", "Early ship"}
+        before = list(mutations)
+        run("load", "--apply")
+        assert mutations == before
+        # Two phases with one milestone would overwrite each other, so the load stops before a write.
+        milestone_ids(dict.fromkeys(milestone_ids(), "mm"))
+        for args in ((), ("--apply",)):
+            run("load", *args, code=2)
+            assert "have the same milestone in keymap.json" in outcomes[-1][2]
+        assert mutations == before
+        del milestones["mmm"]
+        for name, content in files.items():
+            (wgd(work) / name).write_bytes(content)
+        for held, value in zip((issues, links), saved):
+            held.clear()
+            held.update(value)
+        # Linear refuses a relation of an archived issue. A closed one blocks nothing, so the load goes on.
+        blocker = next(uid for uid, issue in issues.items() if issue["title"] == "Add a file")
+        blocked = next(b for a, b in links if a == blocker)
+        saved = dict(issues[blocker])
+        issues[blocker].update(state={"name": "Done", "type": "completed"}, archivedAt="2026-01-01T00:00:00Z")
+        del links[(blocker, blocked)]
+        before = list(mutations)
+        for args in ((), ("--apply",)):
+            assert (f"relation EX-{blocker} blocks EX-{blocked}: skipped (EX-{blocker} is closed and archived)\n"
+                    in run("load", *args))
+        assert mutations == before
+        # An archived issue that still waits for the human blocks its dependent, so the load does not call it closed.
+        issues[blocker]["labels"] = page([{"name": "needs-human", "id": "wait"}])
+        assert f"relation EX-{blocker} blocks EX-{blocked}: missing" in run("load")
+        issues[blocker] = saved
+        links[(blocker, blocked)] = True
         assert run("status").splitlines()[0].split("\t")[3] == "agent:codex"
         run("ready", "--apply")
         run("move", "a", "Merged", code=1)

@@ -574,6 +574,11 @@ class DirTests(unittest.TestCase):
     def write_plan(self):
         wg.save_json(wgd(self.d) / "plan.json", self.p)
 
+    def linear_milestones(self):
+        """The milestones of a project that wg load made before, as `project_entries` gives them."""
+        return [{"id": "p1", "name": self.p["phases"][0]["name"],
+                 "description": wg.milestone_description(self.p["phases"][0])}]
+
     def keymap(self, keys=None, rows=None):
         keys = keys if keys is not None else [n["key"] for n in self.p["nodes"]]
         km = {"project": {"id": "project"}, "milestones": {"1": "p1"},
@@ -825,7 +830,8 @@ Generated from plan.json by `wg load`. Change plan.json, not this comment."""
         self.keymap(keys=["mp"])
         conflict = {"id": "unmapped", "identifier": "CD-50", "title": "sp"}
         with patch.object(wg, "team_info", return_value=("cd", {}, {})), \
-             patch.object(wg, "project_entries", return_value=[conflict]), \
+             patch.object(wg, "project_entries", side_effect=lambda _, kind, fields:
+                          [conflict] if kind == "issues" else self.linear_milestones()), \
              patch.object(wg, "fetch_nodes", return_value={}), patch.object(wg, "gql") as gql:
             out, _ = self.call(wg.load, self.d, self.p, False, False)
             expected = 'conflict sp: CD-50 has this title; set "issue": "CD-50" in plan.json'
@@ -872,7 +878,7 @@ Generated from plan.json by `wg load`. Change plan.json, not this comment."""
         labels = {"merge-point": "l", "ship-point": "s", "reviewed": "r"}
         with patch.object(wg, "team_info", return_value=("cd", {}, labels)), \
              patch.object(wg, "fetch_nodes", return_value=live), patch.object(wg, "_relations"), \
-             patch.object(wg, "project_entries") as list_issues, patch.object(wg, "sync_card", return_value=False), \
+             patch.object(wg, "project_entries", return_value=self.linear_milestones()) as list_issues, patch.object(wg, "sync_card", return_value=False), \
              patch.object(wg, "gql", return_value={"viewer": {"id": "me"}}) as request:
             dry, _ = self.call(wg.load, self.d, self.p, False, False)
             self.assertEqual(dry, "no changes to nodes\n")
@@ -881,7 +887,7 @@ Generated from plan.json by `wg load`. Change plan.json, not this comment."""
             self.assertNotIn("update a:", out)
             self.assertEqual(request.call_count, 1)
             self.assertIn("viewer", request.call_args.args[0])
-            list_issues.assert_not_called()
+            self.assertEqual({c.args[1] for c in list_issues.call_args_list}, {"projectMilestones"})
             status, _ = self.call(wg.status, self.d, self.p, None)
             ready, _ = self.call(wg.ready, self.d, self.p, False)
         loaded = wg.load_keymap(self.d)
@@ -915,7 +921,8 @@ Generated from plan.json by `wg load`. Change plan.json, not this comment."""
     def test_load_refuses_adopt_with_project_and_refuses_foreign_cd_issue(self):
         self.keymap(keys=["mp", "sp"])
         with patch.object(wg, "team_info", return_value=("cd", {}, {"merge-point": "l", "ship-point": "s", "reviewed": "r"})), \
-             patch.object(wg, "fetch_nodes", return_value={}), patch.object(wg, "gql") as request:
+             patch.object(wg, "fetch_nodes", return_value={}), patch.object(wg, "project_entries"), \
+             patch.object(wg, "gql") as request:
             _, err = self.call(wg.load, self.d, self.p, False, False, True, code=2)
             self.assertIn("--adopt requires a keymap.json with no project", err)
             self.p["nodes"][0]["issue"] = "CD-50"
@@ -1032,11 +1039,11 @@ Generated from plan.json by `wg load`. Change plan.json, not this comment."""
         self.keymap(keys=["mp", "sp"])
         with patch.object(wg, "team_info", return_value=("cd", {}, {"merge-point": "l", "ship-point": "s", "reviewed": "r"})), \
              patch.object(wg, "fetch_nodes", return_value={}), patch.object(wg, "find_issue") as lookup, \
-             patch.object(wg, "project_entries") as list_issues:
+             patch.object(wg, "project_entries", return_value=self.linear_milestones()) as list_issues:
             out, _ = self.call(wg.load, self.d, self.p, False, False)
             self.assertIn("map a -> existing ENG-42", out)
             lookup.assert_not_called()
-            list_issues.assert_not_called()
+            self.assertEqual({c.args[1] for c in list_issues.call_args_list}, {"projectMilestones"})
 
     def test_move_rejects_unknown_status_and_unloaded_node(self):
         with patch.object(wg, "gql") as request:
@@ -1054,7 +1061,7 @@ Generated from plan.json by `wg load`. Change plan.json, not this comment."""
              patch.object(wg, "find_issue", return_value=looked_up), \
              patch.object(wg, "fetch_nodes", return_value={}), patch.object(wg, "gql", return_value={"viewer": {"id": "me"}}) as gql, \
              patch.object(wg, "issue_update") as update, patch.object(wg, "sync_card", return_value=False), \
-             patch.object(wg, "_relations"), patch.object(wg, "_sort"):
+             patch.object(wg, "project_entries", return_value=self.linear_milestones()), patch.object(wg, "_relations"), patch.object(wg, "_sort"):
             dry, _ = self.call(wg.load, self.d, self.p, False, False)
             update.assert_not_called()
             gql.assert_not_called()
@@ -1087,7 +1094,7 @@ Generated from plan.json by `wg load`. Change plan.json, not this comment."""
 
         with patch.object(wg, "team_info", return_value=("cd", {}, {"merge-point": "l", "ship-point": "s", "reviewed": "r"})), \
              patch.object(wg, "fetch_nodes", return_value=live), patch.object(wg, "gql", side_effect=gql) as request, \
-             patch.object(wg, "_sort"), patch.object(wg, "sync_card", return_value=False):
+             patch.object(wg, "project_entries", return_value=self.linear_milestones()), patch.object(wg, "_sort"), patch.object(wg, "sync_card", return_value=False):
             out, _ = self.call(wg.load, self.d, self.p, False, True)
             self.assertIn("orphan old -> CD-4", out)
             self.assertIn("orphan run_only -> -", out)
@@ -9902,6 +9909,7 @@ class CollaborativePlanTests(DirTests):
         self.enterContext(patch.object(wg, "team_info", return_value=(
             "team", {}, {"merge-point": "m", "ship-point": "s", "reviewed": "r"})))
         self.enterContext(patch.object(wg, "fetch_nodes", return_value={}))
+        self.enterContext(patch.object(wg, "project_entries"))
         self.enterContext(patch.object(wg, "_relations"))
         self.enterContext(patch.object(wg, "_sort"))
         self.enterContext(patch.object(wg, "sync_card", return_value=False))
@@ -10056,7 +10064,9 @@ class CollaborativePlanTests(DirTests):
         self.enterContext(patch.object(wg, "team_info", return_value=(
             "team", {"Todo": "todo"}, {"merge-point": "m", "ship-point": "s", "reviewed": "r"})))
         self.enterContext(patch.object(wg, "fetch_nodes", return_value={}))
-        self.enterContext(patch.object(wg, "project_entries", return_value=[]))
+        self.enterContext(patch.object(wg, "project_entries", side_effect=lambda _, kind, fields: [
+            {"id": m, "name": self.p["phases"][0]["name"], "description": wg.milestone_description(self.p["phases"][0])}
+            for m in self.km["milestones"].values()] if kind == "projectMilestones" else []))
         self.enterContext(patch.object(wg, "_sort"))
         self.enterContext(patch.object(wg, "sync_card", return_value=False))
         relations = self.enterContext(patch.object(wg, "_relations", side_effect=wg.ReadError("Linear stopped")))

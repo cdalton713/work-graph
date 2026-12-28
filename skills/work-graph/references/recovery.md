@@ -61,7 +61,7 @@ Every added node names its **anchor**: the open merge point (a pre-merge task, w
 2. Check: `wg check <plan-dir>` (exit 0), `wg load <plan-dir>` (dry run: review it), `wg load <plan-dir> --apply --prune`, `wg owns overlap <plan-dir> <every task key of the affected wave>` (exit 0), and `st ls`: each lane branch's parent matches its lane edge.
 3. `wg ready <plan-dir> --apply`. Update the `PLAN.md` flowchart and, if the wave changed, `wg run set <plan-dir> @effort wave=<keys>`.
 
-Done when: every check in step 2 passes and a new `wg load <plan-dir>` reports no change.
+Done when: every check in step 2 passes and a new `wg load <plan-dir>` reports no change. A line `relation <a> blocks <b>: skipped (<a> is closed and archived)` is not a change: Linear refuses a relation of an archived issue, and the edge stays in `plan.json`.
 
 ## Run state
 

@@ -1527,6 +1527,61 @@ describe("/api/link over a real socket", () => {
     } finally { error.mockRestore(); }
   });
 
+  it("confirms agents only after the save, and only to a sender that asks for it", async () => {
+    fakeLinear("WG");
+    const state = memoryLinkState();
+    let save: "now" | "later" | "never" = "now", release = () => {};
+    const edit: typeof state.edit = async (ref, change) => {
+      if (save === "never") throw new LinkRoomBusy();
+      if (save === "later") await new Promise<void>((resolve) => { release = resolve; });
+      return state.edit(ref, change);
+    };
+    const { port } = await start(undefined, undefined, { linkState: { ...state, edit,
+      editExisting: async (ref, change) => { if (save === "never") throw new LinkRoomBusy(); return state.editExisting(ref, change); } } });
+    const sender = async (query = "&receipts=1") => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/link?role=coordinator&workspace=work&project=${A.id}${query}`);
+      const inbox: string[] = [];
+      const closed = new Promise((resolve) => ws.once("close", resolve));
+      ws.on("message", (data) => inbox.push((JSON.parse(String(data)) as Envelope).type));
+      await new Promise((ok, fail) => { ws.once("open", ok); ws.once("error", fail); });
+      closers.push(() => ws.close());
+      return { ws, inbox, closed };
+    };
+    const rows = async () => (await state.read(A))?.agents?.agents.map(({ id }) => id);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const first = await sender();
+      first.ws.send(msg("agents", { agents: [{ id: "one" }] }));
+      await vi.waitFor(() => expect(first.inbox).toEqual(["receipts", "agents-saved"]));
+      expect(await rows()).toEqual(["one"]);
+
+      // The room is busy from the join on: the offer comes at once, and the receipt only after the save.
+      save = "later";
+      const slow = await sender();
+      slow.ws.send(msg("agents", { agents: [{ id: "two" }] }));
+      await vi.waitFor(() => expect(slow.inbox).toEqual(["receipts"]));
+      save = "now";
+      release();
+      await vi.waitFor(() => expect(slow.inbox).toEqual(["receipts", "agents-saved"]));
+      expect(await rows()).toEqual(["two"]);
+
+      const lost = await sender();
+      await vi.waitFor(async () => expect((await state.read(A))?.sockets.size).toBe(3));
+      save = "never";
+      lost.ws.send(msg("agents", { agents: [] }));
+      expect(await lost.closed).toBe(RESTART_CODE);
+      expect(lost.inbox).toEqual(["receipts"]);
+      expect(await rows()).toEqual(["two"]);
+
+      // wg 0.9.7 asks for no receipt. It reads the first message as the answer to its reply poll.
+      save = "now";
+      const old = await sender("");
+      old.ws.send(msg("agents", { agents: [{ id: "three" }], replies: true, sender: "s" }));
+      await vi.waitFor(() => expect(old.inbox).toEqual(["agent-reply"]));
+      expect(await rows()).toEqual(["three"]);
+    } finally { save = "now"; release(); error.mockRestore(); }
+  });
+
   it("accepts a queued command when its delivery fails and the coordinator reads the queue again", async () => {
     const state = memoryLinkState();
     const bus = memoryLinkBus();

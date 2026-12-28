@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, vi, expect, it } from "vitest";
 import { redisLinkBus } from "./linkbus-redis.ts";
+import type { Agents, Envelope } from "../src/lib/link.ts";
+import { LinkHub } from "./link.ts";
+import { roomAccount } from "./linkstate.ts";
 import { redisLinkState } from "./linkstate-redis.ts";
 import { linkStateContract } from "./testing/linkstate-contract.ts";
 import { connectRedis, RedisUnavailable, type RedisLink } from "./redis.ts";
@@ -164,6 +167,39 @@ describe.skipIf(!testRedis)("Redis link state", () => {
     const ask = { id: "ask", key: null, issue: null, from: "worker", body: "Question", at: "" };
     try { await resumed.setAsks(ref, [ask]); } finally { clock.mockRestore(); }
     expect(await other.read(ref)).toMatchObject({ queue: [message], asks: [ask] });
+  });
+
+  it.each([undefined, { account: "member", name: "Grace", workspace: "shared:row" }])("keeps newer agents when a suspended instance saves its old snapshot (%o)", async (member) => {
+    const prefix = `test:${randomUUID()}:`;
+    const ref = { workspace: "work", id: "project" };
+    const frame = (id: string) => JSON.stringify({ v: 1, type: "agents", id, project: ref, at: "", payload: { agents: [{ id }], replies: true, sender: "s" } });
+    const peer = () => {
+      const sent: Envelope[] = [];
+      return { sent, send: (text: string) => { sent.push(JSON.parse(text)); }, close: () => {} };
+    };
+    let suspend: (() => Promise<void>) | undefined;
+    const state = (redis: RedisLink) => redisLinkState(redis, prefix);
+    const a = new LinkHub(undefined, undefined, undefined, undefined, state({ ...first, write: async (call, bus) => {
+      const pause = suspend;
+      suspend = undefined;
+      await pause?.();
+      return first.write(call, bus);
+    } }));
+    // The clock of the other instance is five minutes behind.
+    const b = new LinkHub(() => new Date(Date.now() - 300_000), undefined, undefined, undefined, state(second));
+    try {
+      const page = peer();
+      await a.joinPage(page, ref, false, undefined, member);
+      // As in the upgrade: each connection has its number before the sender can open the next one.
+      const old = await a.joinCoordinator(peer(), ref, member, { order: await a.nextOrder() });
+      const late = peer();
+      const next = await b.joinCoordinator(late, ref, member, { order: await b.nextOrder() });
+      suspend = () => next.receive(frame("new"));
+      await old.receive(frame("old"));
+      const room = (await state(second).read(ref))!;
+      expect(roomAccount(room, member?.account)?.agents?.agents.map(({ id }) => id)).toEqual(["new"]);
+      expect(page.sent.filter(({ type }) => type === "agents").flatMap(({ payload }) => (payload as Agents).agents.map(({ id }) => id))).not.toContain("old");
+    } finally { a.stop(); b.stop(); }
   });
 
   it("saves each of many edits that one process makes to a room at the same time", async () => {

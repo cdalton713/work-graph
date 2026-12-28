@@ -1701,6 +1701,9 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (wanted && !id) return c.json({ error: `no project "${wanted}" in ${requested}` }, 404);
     c.set("linkMember" as never, (shared ? linkMember(shared, account) : undefined) as never);
     if (redis) await redis.waitReady();
+    // A sender opens its next connection only after this answer, so the number orders its snapshots. An instance that
+    // the host suspends later cannot get a higher number for an old snapshot.
+    if (role === "coordinator") c.set("linkOrder" as never, await hub.nextOrder() as never);
     if (hub.closing || lookupRevision !== revision) return restarting();
     c.set("linkRef" as never, (id ? roomRef({ workspace, id }, tenant) : null) as never);
     c.set("linkTenant" as never, tenant as never);
@@ -1720,6 +1723,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     const currentToken = async () => !tenants || (await directory.fromToken(c.req.header("authorization")))?.id === account;
     const role = c.req.query("role");
     const resume = c.req.query("resume") === "1";
+    const sender = { receipts: role === "coordinator" && c.req.query("receipts") === "1", order: c.get("linkOrder" as never) as number | undefined };
     const viewer = c.get("linkViewer" as never) as boolean;
     const session = c.get("linkSession" as never) as Session | null;
     const currentMember = async () => {
@@ -1739,6 +1743,8 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
         // A function host suspends the instance when its last request ends. Tell it now to wait for the writes after the close.
         waitUntil?.(new Promise<void>((resolve) => { released = resolve; }));
         if (!current() || !linkAvailable()) return ws.close(RESTART_CODE, "server restart");
+        // Before each wait: the sender must see at once that this server confirms a save, also when the save is slow.
+        if (sender.receipts) ws.send(hub.offerReceipts(ref!));
         // The raw socket of `ws` has the ping frames of the heartbeat, which WSContext does not have.
         const raw = ws.raw as import("ws").WebSocket;
         let permitted = true;
@@ -1790,7 +1796,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
           if (role === "coordinator" && (!await currentToken() || !await currentMember())) return ws.close(RESTART_CODE, "server restart");
           if (session && !await verify()) return;
           if (!current() || !linkAvailable()) return ws.close(RESTART_CODE, "server restart");
-          connection = role === "coordinator" ? await hub.joinCoordinator(peer, ref!, member)
+          connection = role === "coordinator" ? await hub.joinCoordinator(peer, ref!, member, sender)
             : viewer ? await hub.joinViewer(peer, ref, (project) => {
               if (member) return project.id === ref?.id && project.workspace === ref.workspace;
               const sharedNames = states.get(tenant.id)?.sharedNames;

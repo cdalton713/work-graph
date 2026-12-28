@@ -4,7 +4,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   agentAcceptsReply, agentHostName, agentsFresh, HERDR_AGENT_ID, HOSTED_AGENTS, type AgentReply, type AgentReplyOutcome, type AgentReplyResult, type AgentRow, type AgentsReceipt, type CoordinatorPresence, type Envelope, type FromCoordinator, type Hello, LINK_VERSION,
-  type Presence, type ProjectRef, type ToCoordinator, type ToPage, projectKey, RECYCLE_CODE, RECONNECT_GRACE_MS, RESTART_CODE,
+  type Presence, type ProjectRef, type ToCoordinator, type ToSender, type ToPage, projectKey, RECYCLE_CODE, RECONNECT_GRACE_MS, RESTART_CODE,
 } from "../src/lib/link.ts";
 import type { Site } from "../src/lib/site.ts";
 import type { RoomCounts } from "../src/lib/types.ts";
@@ -30,6 +30,9 @@ export interface Peer {
 }
 /** The transport waits for each receive to finish before it calls receive again. A pong answers a ping. */
 export interface Connection { receive: (text: string) => Promise<void>; closed: () => Promise<void>; pong: () => void }
+
+/** `receipts`: tell the sender when the page has its snapshot. `order`: the number that this connection got before it opened. */
+export interface SenderOptions { receipts?: boolean; order?: number }
 
 /** How long the page still shows a coordinator that went away. */
 export const GONE_MS = 24 * 60 * 60_000;
@@ -394,6 +397,14 @@ export class LinkHub {
           this.pages(room, "agent-reply-result", result, false, account))]
           .map((event) => ({ ...event, tenant: room.ref.tenant })))));
     }
+  }
+
+  /** See `LinkRoomState.nextOrder`. */
+  nextOrder(): Promise<number> { return this.shared.nextOrder(); }
+
+  /** The text that tells a sender that this server sends `agents-saved`. */
+  offerReceipts(ref: RoomRef): string {
+    return JSON.stringify(this.envelope<"receipts", ToSender["receipts"]>(ref, "receipts", {}));
   }
 
   get hasSockets(): boolean { return this.sockets.size > 0; }
@@ -866,7 +877,7 @@ export class LinkHub {
    * `agents` may come before it: a wg command that changed Linear, or `wg agents`, sends them on a short
    * connection that is no coordinator.
    */
-  async joinCoordinator(peer: Peer, ref: RoomRef, member?: LinkMember): Promise<Connection> {
+  async joinCoordinator(peer: Peer, ref: RoomRef, member?: LinkMember, { receipts = false, order }: SenderOptions = {}): Promise<Connection> {
     if (this.closing) return this.refuse(peer);
     const socket = this.socket(peer, ref, "coordinator");
     socket.member = member;
@@ -960,9 +971,11 @@ export class LinkHub {
         const sender = payload.replies === true && (!hosted || payload.release !== true) ? text(payload.sender, 200) : "";
         const now = Date.parse(at);
         const agents = { at, agents: rows, ...(sender && { replies: true as const }) };
+        const snapshotOrder = order ?? await this.shared.nextOrder();
+        order = undefined;
         const updated = await edit((room) => {
           const state = stateOf(room)!;
-          if (!acceptAgentSnapshot(state, payload, now)) return { accepted: false as const, ownerEpoch: state.ownerEpoch ?? 0 };
+          if (!acceptAgentSnapshot(state, payload, now, snapshotOrder)) return { accepted: false as const, ownerEpoch: state.ownerEpoch ?? 0 };
           state.agents = agents;
           state.agentSender = sender;
           const ownerEpoch = state.ownerEpoch ?? 0;
@@ -979,6 +992,7 @@ export class LinkHub {
           return { accepted: true as const, room, reply, expired, ownerEpoch };
         });
         if (!updated) return;
+        if (receipts) this.sendTo(socket, this.envelope<"agents-saved", ToSender["agents-saved"]>(ref, "agents-saved", { accepted: updated.accepted }));
         if (hosted) this.sendTo(socket, this.envelope<typeof HOSTED_AGENTS.receipt, AgentsReceipt>(ref, HOSTED_AGENTS.receipt, {
           ownerEpoch: updated.ownerEpoch, reply: updated.accepted ? updated.reply : null,
         }));

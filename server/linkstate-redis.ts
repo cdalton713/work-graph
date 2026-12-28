@@ -320,5 +320,7 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
     sessionExpiry,
     async sessionEnded(id, now) { return (await sessionExpiry(id) ?? 0) > now; },
     async flush() { return true; },
+    // `writeRoom` also counts with this key. A gap in the sequence of the rooms does no harm.
+    nextOrder: () => redis.write((client) => client.incr(prefix + "sequence")),
   };
 }

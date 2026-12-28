@@ -79,10 +79,19 @@ export interface RoomAccount {
   agentReleased?: boolean;
   ownerEpoch?: number;
   agentReplies?: QueuedAgentReply[];
+  /** The `nextOrder` number of the connection that sent `agents`. */
+  agentsOrder?: number;
 }
 
-/** Accept one snapshot for the current owner, or fence the previous owner on handover. */
-export function acceptAgentSnapshot(account: RoomAccount, frame: Record<string, unknown>, now: number): boolean {
+/** Accept one snapshot for the current owner, or fence the previous owner on handover. A late snapshot does not replace a newer one. */
+export function acceptAgentSnapshot(account: RoomAccount, frame: Record<string, unknown>, now: number, order: number): boolean {
+  if (order < (account.agentsOrder ?? 0)) return false;
+  if (!acceptAgentOwner(account, frame, now)) return false;
+  account.agentsOrder = order;
+  return true;
+}
+
+function acceptAgentOwner(account: RoomAccount, frame: Record<string, unknown>, now: number): boolean {
   const epoch = account.ownerEpoch ?? 0;
   if (frame.agent_host === "herdr") {
     if (frame.ownerEpoch !== epoch) return false;
@@ -172,6 +181,8 @@ export interface LinkRoomState {
   endSession(id: string, expiresAt: number, now: number): Promise<void>;
   sessionEnded(id: string, now: number): Promise<boolean>;
   flush(): Promise<boolean>;
+  /** A number that is higher than each earlier one of all instances. It orders work without comparing their clocks. */
+  nextOrder(): Promise<number>;
   renew?(sockets: { ref: RoomRef; socket: string; page?: boolean }[], at: string): Promise<Set<string>>;
   openPage?(ref: RoomRef, socket: string): Promise<LinkRoom>;
   closePage?(ref: RoomRef, socket: string): Promise<void>;
@@ -187,6 +198,7 @@ export const emptyRoom = (ref: RoomRef): LinkRoom => ({
 export function memoryLinkState(store: Store | null = null): LinkRoomState {
   const rooms = new Map<string, LinkRoom>();
   const ended = new Map<string, number>();
+  let order = 0;
   for (const { ref, queue, asks } of store?.load().rooms ?? []) {
     rooms.set(roomKey(ref), { ...emptyRoom(ref), queue: queue.slice(-QUEUE_MAX), asks: asks.slice(0, ASKS_MAX) });
   }
@@ -278,6 +290,7 @@ export function memoryLinkState(store: Store | null = null): LinkRoomState {
     async flush() {
       return store?.flush() ?? true;
     },
+    async nextOrder() { return ++order; },
   };
 }
 

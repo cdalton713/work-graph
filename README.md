@@ -976,7 +976,7 @@ personal API keys separately in Linear. Project and issue records stay in Linear
 
 - Each account can have 10 workspace connections including the sign-in workspace, and 10 active coordinator tokens.
 - Each account can make 10 personal key checks in 10 minutes. Attaching a workspace and replacing its key use the same limit.
-- Each server process uses one Linear request limiter for all accounts, with up to six requests in flight.
+- Each server process sends up to six Linear requests of one account at the same time. Views and key checks of the account count too.
 - The function configuration allows 300 seconds per invocation. Sockets have a default age of 270 seconds.
   Use 60 to 280 seconds for a custom age with that configuration. Allow at least 20 seconds before the function limit.
   Clients reconnect after a close. If the host pauses the instance, the server checks the Redis connection

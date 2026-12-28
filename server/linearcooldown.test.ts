@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { redisCooldowns } from "./linearcooldown.ts";
-import { connectRedis, type RedisLink } from "./redis.ts";
+import { connectRedis, type RedisLink, spendReadBudget, withReadBudget } from "./redis.ts";
 import { startTestRedis, testRedis } from "./testing/redis.ts";
 
 describe.skipIf(!testRedis)("shared Linear cooldowns", () => {
@@ -36,13 +37,45 @@ describe.skipIf(!testRedis)("shared Linear cooldowns", () => {
     expect(await b.read(["ended"])).toEqual([0]);
   });
 
-  it("does not wait for Redis, and gives no error, while Redis is not ready", async () => {
-    const closed = connectRedis(server.url);
-    closed.close();
-    const run = vi.spyOn(closed, "run"), write = vi.spyOn(closed, "write");
-    const cooldowns = redisCooldowns(closed, "test:", Date.now);
+  it("starts a lazy connection, and does not wait for one that is down", async () => {
+    const lazy = connectRedis(server.url, undefined, undefined, true);
+    try {
+      const prefix = `test:${randomUUID()}:`, until = Date.now() + 60_000;
+      await redisCooldowns(first, prefix, Date.now).hold(["scope"], until);
+      expect(await redisCooldowns(lazy, prefix, Date.now).read(["scope"])).toEqual([until]);
+    } finally { lazy.close(); }
+    const run = vi.spyOn(lazy, "run"), write = vi.spyOn(lazy, "write");
+    const cooldowns = redisCooldowns(lazy, "test:", Date.now);
     expect(await cooldowns.read(["scope"])).toEqual([]);
     await cooldowns.hold(["scope"], Date.now() + 1000);
     expect([run, write].flatMap((spy) => spy.mock.calls)).toEqual([]);
+  });
+
+  it("waits at most 500 ms in one request for a Redis that does not answer", async () => {
+    const silent = () => new Promise<never>(() => {});
+    const write = vi.fn(silent);
+    const cooldowns = redisCooldowns({ ...first, down: false, run: silent, write }, "test:", Date.now);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let at = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => at);
+    const advance = async (ms: number) => { at += ms; await vi.advanceTimersByTimeAsync(ms); };
+    try {
+      let done = "";
+      const request = withReadBudget(async () => {
+        await spendReadBudget(() => new Promise((resolve) => setTimeout(resolve, 200)));
+        await Promise.all([cooldowns.read(["a"]), cooldowns.read(["b"])]);
+        done += "read ";
+        expect(await cooldowns.read(["scope"])).toEqual([]);
+        await cooldowns.hold(["scope"], Date.now() + 60_000);
+        done += "held";
+      });
+      await advance(200);
+      await advance(299);
+      expect(done).toBe("");
+      await advance(1);
+      expect(done).toBe("read held");
+      expect(write).toHaveBeenCalledOnce();
+      await request;
+    } finally { vi.useRealTimers(); vi.restoreAllMocks(); }
   });
 });

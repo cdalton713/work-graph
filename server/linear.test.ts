@@ -2,7 +2,7 @@ import { afterEach, aroundEach, beforeEach, describe, expect, it, vi } from "vit
 import { readFileSync } from "node:fs";
 import {
   CHANGED_PAGES, INITIATIVE_GROUP, LinearError, MAX_PARALLEL, boardRead, updateIssue, addComment, addReviewUrls, changedProjects, changedSince, gql, initiativeOf, linearBudget, listProjects, loadGraph,
-  createLinearCache, delay, isMutation, linearCache, mapLimit, pullRequestsOf, readLinearTeams, setPlanReview, setTransport, sharedLinear,
+  createLinearCache, delay, isMutation, linearCache, mapLimit, pullRequestsOf, readLinearTeams, setPlanReview, setTransport,
 } from "./linear.ts";
 import { createSite } from "../src/lib/site.ts";
 import { requestSite } from "./site.ts";
@@ -360,6 +360,45 @@ describe("gql retry and limit", () => {
     expect(fetch).toHaveBeenCalledTimes(6);
   });
 
+  it("gives the longest wait that this or another instance knows, and its own when Redis is away", async () => {
+    const kept = new Map<string, number>();
+    let away = false;
+    const cooldowns = {
+      read: async (scopes: string[]) => away ? [] : scopes.map((scope) => kept.get(scope) ?? 0),
+      hold: async (scopes: string[], until: number) => { for (const scope of scopes) kept.set(scope, Math.max(until, kept.get(scope) ?? 0)); },
+    };
+    const a = createLinearCache(undefined, cooldowns), b = createLinearCache(undefined, cooldowns);
+    const read = (cache: typeof a) => linearCache.run(cache, () => boardRead.run(true, gql, "query{viewer{id}}"));
+    const limits: Record<string, string>[] = [{ "x-ratelimit-endpoint-requests-remaining": "0", "retry-after": "20" }, { "retry-after": "90" }];
+    let sent = 0;
+    const release: (() => void)[] = [];
+    setTransport({ now: () => 1000, sleep: async () => {}, fetch: async () => {
+      const headers = limits[sent++];
+      await new Promise<void>((resolve) => release.push(resolve));
+      return json(null, 429, headers);
+    } });
+    // Both instances ask at the same time, so each gets its own limit.
+    const both = [read(a), read(b)].map((job) => job.catch((error) => error));
+    await vi.waitFor(() => expect(release).toHaveLength(2));
+    for (const next of release) next();
+    expect(await both[0]).toMatchObject({ endpointOnly: true, retryAfter: "20" });
+    away = true;
+    await expect(read(a)).rejects.toMatchObject({ endpointOnly: true, retryAfter: "20" });
+    away = false;
+    await expect(read(a)).rejects.toMatchObject({ endpointOnly: false, retryAfter: "90" });
+    expect(sent).toBe(2);
+  });
+
+  it("keeps the rate limit of a team check for an OAuth connection when its token changes", async () => {
+    const fetch = answers(json(null, 429, { "retry-after": "90" }), ok());
+    await expect(readLinearTeams("old-token", "oauth", false, "connection")).rejects.toThrow();
+    const board = (connectionId: string) => linearWorkspace.run({ ...linearWorkspace.getStore()!, kind: "oauth", connectionId, key: "new-token", oauthKey: async () => "new-token" }, () =>
+      boardRead.run(true, gql, "query{viewer{id}}"));
+    await expect(board("connection")).rejects.toMatchObject({ retryAfter: "90" });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await board("other");
+  });
+
   it("records the rate limit of a workspace check for the reads of the board", async () => {
     const fetch = answers(json(null, 429, { "retry-after": "90" }));
     await expect(readLinearTeams("test-key", "api_key")).rejects.toThrow("did not verify");
@@ -390,16 +429,13 @@ describe("gql retry and limit", () => {
     ["Header Bearer abc is not valid", "Linear: HTTP 200"],
     ["Session 0123456789abcdef0123456789abcdef ended", "Linear: HTTP 200"],
     ["Entity 04958cf5-cb2a-466e-8432-a27b5e7eb572 is archived", "Linear: Entity 04958cf5-cb2a-466e-8432-a27b5e7eb572 is archived"],
-  ])("shows Linear's text on a hosted connection only when it holds no secret: %s", async (message, shown) => {
+  ])("keeps Linear's text of a hosted connection apart, only when it holds no secret: %s", async (message, shown) => {
     const oauth = { ...linearWorkspace.getStore()!, key: "saved-token", kind: "oauth" as const, oauthKey: async () => "access-token" };
     const stored = { ...linearWorkspace.getStore()!, key: "access-token", rejectApiKey: async () => {} };
     for (const workspace of [oauth, stored]) {
       answers(json({ errors: [{ message }] }));
-      await expect(linearWorkspace.run(workspace, () => gql("mutation{a}"))).rejects.toMatchObject({ message: shown });
+      await expect(linearWorkspace.run(workspace, () => gql("mutation{a}"))).rejects.toMatchObject({ message: "Linear: HTTP 200", detail: shown === "Linear: HTTP 200" ? undefined : shown });
     }
-    // A member of a shared project does not get the text of the owner's connection.
-    answers(json({ errors: [{ message }] }));
-    await expect(sharedLinear.run({ projectId: "p" }, () => linearWorkspace.run(oauth, () => gql("query{a}")))).rejects.toMatchObject({ message: "Linear: HTTP 200" });
   });
 
   it("stops after three tries and gives the last error", async () => {

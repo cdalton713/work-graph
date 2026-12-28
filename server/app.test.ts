@@ -1067,6 +1067,26 @@ describe("graph cache of the server", () => {
     }
   });
 
+  it.skipIf(!localRedis)("shares the Linear cooldown with read-only instances that did not use Redis yet", async () => {
+    graphLinear();
+    let limited = true;
+    const respond = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, init) => limited ? new Response(null, { status: 429, headers: { "retry-after": "90" } }) : respond(url, init));
+    const redis = await startLocalRedis();
+    const pages = Array.from({ length: 2 }, () => createApp(rules, {
+      team: TEAM, dist, workspaces: [{ ...workspace(), key: "read-only-key" }], watchMs: 0, redisUrl: redis.url, readOnly: true,
+    }));
+    try {
+      const list = (page: typeof pages[0]) => page.request("/api/projects", { headers: local });
+      await list(pages[0]);
+      expect(fetch).toHaveBeenCalled();
+      limited = false;
+      vi.mocked(fetch).mockClear();
+      for (const page of pages) await list(page);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally { for (const page of pages) page.link.stop(); await redis.close(); }
+  });
+
   it("keeps a limit of project checks for each signed-in person of a shared tenant", async () => {
     graphLinear();
     const page = createApp(hostedRoles, {

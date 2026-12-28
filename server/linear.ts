@@ -37,6 +37,8 @@ export class LinearError extends Error {
   retryAfter?: string;
   /** Linear's message for the first error of its answer, when it answered with one. It can hold a secret: do not show it. */
   reason?: string;
+  /** The error with Linear's text, for the owner of the connection only: see `ownerText`. It holds no known secret. */
+  detail?: string;
   /** A safe code for error reports: a known Linear error code, the HTTP status, or the transport failure. */
   code?: string;
   constructor(message: string, status = 502, code?: string) {
@@ -46,6 +48,10 @@ export class LinearError extends Error {
   }
   get [reportCode]() { return this.code; }
 }
+
+/** The text of an error for the owner of the Linear connection. Give each other reader `message`. */
+export const ownerText = (error: unknown): string =>
+  (error instanceof LinearError && error.detail) || (error as Error).message;
 
 export const boardRead = new AsyncLocalStorage<boolean>();
 
@@ -177,9 +183,26 @@ export interface SharedCooldowns {
   hold(scopes: string[], until: number): Promise<void>;
 }
 
-/** The state of one tenant. Its own request limit keeps a slow tenant from delaying the others. */
-export function createLinearCache(readDeadlines = new Map<string, number>(), cooldowns?: SharedCooldowns) {
-  return { readDeadlines, cooldowns, slot: limiter(MAX_PARALLEL), budgets: new Map<string, LinearBudget>(), meta: new Map<string, LinearMeta>() };
+export type Slot = <T>(run: () => Promise<T>) => Promise<T>;
+
+/**
+ * One request limit for each account, so a slow account does not delay the others. An account can have more than one
+ * cache at a time (a change of the account starts a new one, and a view has its own), so the limit is not part of the
+ * cache. It stays while a request of the account runs or waits.
+ */
+export function accountSlots(size = MAX_PARALLEL): (account: string) => Slot {
+  const kept = new Map<string, { slot: Slot; uses: number }>();
+  return (account) => async (run) => {
+    const entry = kept.get(account) ?? { slot: limiter(size), uses: 0 };
+    kept.set(account, entry);
+    entry.uses++;
+    try { return await entry.slot(run); } finally { if (!--entry.uses) kept.delete(account); }
+  };
+}
+
+/** The Linear state of one account. */
+export function createLinearCache(readDeadlines = new Map<string, number>(), cooldowns?: SharedCooldowns, slot: Slot = limiter(MAX_PARALLEL)) {
+  return { readDeadlines, cooldowns, slot, budgets: new Map<string, LinearBudget>(), meta: new Map<string, LinearMeta>() };
 }
 
 export const linearCache = new AsyncLocalStorage<ReturnType<typeof createLinearCache>>();
@@ -218,7 +241,15 @@ function exhaustedBudgets(headers: Headers) {
   return exhausted;
 }
 
-const credentialId = (credential: string) => createHash("sha256").update(credential).digest("hex");
+/** Send a request to Linear within the limit of the account. Before the sign-in there is no account. */
+export const inSlot: Slot = (run) => (linearCache.getStore()?.slot ?? ((now) => now()))(run);
+
+/** The scopes of a rate limit: the credential, and the OAuth connection, which stays when its token changes. */
+function credentialIds(credential: string, kind: Workspace["kind"], connectionId?: string): string[] {
+  const ids = [createHash("sha256").update(credential).digest("hex")];
+  if (kind === "oauth" && connectionId) ids.push(`connection:${connectionId}`);
+  return ids;
+}
 
 /** Record a rate limit of the credential: for each request, or only for this query when Linear limits the endpoint. */
 async function holdReads({ readDeadlines, cooldowns }: ReturnType<typeof createLinearCache>, ids: string[], query: string, headers: Headers): Promise<void> {
@@ -331,11 +362,11 @@ export class LinearKeyRequired extends LinearError {
 type ReadableTeam = { key: string; name: string; parent: string | null };
 type WorkspaceIdentity = { workspaceId: string; organization: string; name: string; ownerName: string };
 
-export async function readLinearTeams(key: string, kind: "api_key" | "oauth", identify: true):
+export async function readLinearTeams(key: string, kind: "api_key" | "oauth", identify: true, connectionId?: string):
   Promise<{ teams: ReadableTeam[]; identity: WorkspaceIdentity }>;
-export async function readLinearTeams(key: string, kind: "api_key" | "oauth", identify?: false):
+export async function readLinearTeams(key: string, kind: "api_key" | "oauth", identify?: false, connectionId?: string):
   Promise<{ teams: ReadableTeam[] }>;
-export async function readLinearTeams(key: string, kind: "api_key" | "oauth", identify = false) {
+export async function readLinearTeams(key: string, kind: "api_key" | "oauth", identify = false, connectionId?: string) {
   const teams: ReadableTeam[] = [];
   const cursors = new Set<string>();
   const signal = AbortSignal.timeout(TIMEOUT_MS);
@@ -350,16 +381,14 @@ export async function readLinearTeams(key: string, kind: "api_key" | "oauth", id
       teams(first: 100, after: $after) { nodes { key name parent { key } } pageInfo { hasNextPage endCursor } }
     }`;
     try {
-      const request = () => transport.fetch(ENDPOINT, {
+      const response = await inSlot(() => transport.fetch(ENDPOINT, {
         method: "POST", redirect: "error", signal,
         headers: { Authorization: kind === "oauth" ? `Bearer ${key}` : key, "Content-Type": "application/json" },
         body: JSON.stringify({ query, variables: { after } }),
-      });
-      // The check of a new key belongs to no tenant cache. It sends one request at a time.
+      }));
       const cache = linearCache.getStore();
-      const response = cache ? await cache.slot(request) : await request();
       if (!response.ok) {
-        if (response.status === 429 && cache) await holdReads(cache, [credentialId(key)], query, response.headers);
+        if (response.status === 429 && cache) await holdReads(cache, credentialIds(key, kind, connectionId), query, response.headers);
         await response.body?.cancel().catch(() => {});
         throw new LinearError("Linear refused the workspace credential", response.status === 401 ? 401 : 400);
       }
@@ -429,11 +458,7 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
         const result = transportFailure(error);
         return kind === "oauth" || rejectApiKey ? { ...result, error: new LinearError("Linear request failed") } : result;
       };
-      const credentialIds = (value: string) => {
-        const ids = [credentialId(value)];
-        if (kind === "oauth" && workspace.connectionId) ids.push(`connection:${workspace.connectionId}`);
-        return ids;
-      };
+      const scopeIds = (value: string) => credentialIds(value, kind, workspace.connectionId);
       const readLimit = (ids: string[], message?: string) => new LinearReadLimited(
         Math.max(...ids.map(id => readDeadlines.get(id) ?? 0)),
         Math.max(...ids.map(id => readDeadlines.get(id + query) ?? 0)),
@@ -441,19 +466,13 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
       );
       const send = async (value: string) => {
         if (!mutation && boardRead.getStore()) {
-          const ids = credentialIds(value);
-          const check = () => {
-            const limit = readLimit(ids);
-            if (limit.deadline > transport.now()) throw limit;
-          };
-          check();
-          if (cooldowns) {
-            const scopes = ids.flatMap(id => [id, id + query]);
-            (await cooldowns.read(scopes)).forEach((deadline, i) => {
-              if (deadline > (readDeadlines.get(scopes[i]) ?? 0)) readDeadlines.set(scopes[i], deadline);
-            });
-            check();
-          }
+          const ids = scopeIds(value), scopes = ids.flatMap(id => [id, id + query]);
+          // Another instance can know a later end than this one, or a limit of all queries.
+          (await cooldowns?.read(scopes))?.forEach((deadline, i) => {
+            if (deadline > (readDeadlines.get(scopes[i]) ?? 0)) readDeadlines.set(scopes[i], deadline);
+          });
+          const limit = readLimit(ids);
+          if (limit.deadline > transport.now()) throw limit;
         }
         try { return await transport.fetch(ENDPOINT, init(value)); } catch (error) { return failed(error); }
       };
@@ -486,9 +505,10 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
       if (response.ok && body && !body.errors) return { data: body.data };
       const hosted = kind === "oauth" || !!rejectApiKey;
       const messages = body?.errors?.map((e) => e.message);
-      // On a hosted connection, "HTTP 200" says nothing, so the owner gets Linear's text when it holds no secret.
-      const detail = (!hosted ? messages?.join("; ")
-        : response.ok && !shared && messages ? safeDetail(messages, [key, credential, sentCredential]) : undefined) ?? `HTTP ${response.status}`;
+      const detail = (hosted ? undefined : messages?.join("; ")) ?? `HTTP ${response.status}`;
+      // On a hosted connection, "HTTP 200" says nothing. The requests of two people can share this answer, so the error
+      // keeps Linear's text apart from its message, and each response decides if its reader is the owner.
+      const safe = hosted && response.ok && messages ? safeDetail(messages, [key, credential, sentCredential]) : undefined;
       const rated = response.status === 429 || !!body?.errors?.some((e) => e.extensions?.code === "RATELIMITED");
       if (options?.teamSetup) {
         const redact = (value: string) => {
@@ -538,13 +558,15 @@ export async function gql(query: string, variables: Record<string, unknown> = {}
       }
       const failure: Failure = rated ? "rate" : response.status >= 500 ? "server" : "final";
       const retryAfter = typeof response.headers?.get === "function" ? response.headers.get("retry-after") : null;
-      const error = new LinearError(rated ? `Linear rate limit: ${detail}` : options?.manageAccess ? "Linear request failed" : `Linear: ${detail}`, rated ? 429 : 502,
+      const prefix = rated ? "Linear rate limit" : "Linear";
+      const error = new LinearError(options?.manageAccess && !rated ? "Linear request failed" : `${prefix}: ${detail}`, rated ? 429 : 502,
         linearCode(body?.errors?.[0]?.extensions?.code, response.status));
       error.reason = body?.errors?.[0]?.message;
+      if (safe && !options?.manageAccess) error.detail = `${prefix}: ${safe}`;
       if (rated) {
-        const ids = credentialIds(sentCredential);
+        const ids = scopeIds(sentCredential);
         await holdReads(cache, ids, query, response.headers);
-        if (!mutation && boardRead.getStore()) throw readLimit(ids, error.message);
+        if (!mutation && boardRead.getStore()) throw Object.assign(readLimit(ids, error.message), { detail: error.detail });
       }
       if (rated && retryAfter) error.retryAfter = retryAfter;
       return { failure, error, retryAfter };

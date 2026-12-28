@@ -42,13 +42,13 @@ import { isAutonomy } from "../src/lib/autonomy.ts";
 import { validateAgents } from "../src/lib/agents.ts";
 import { HOLD_EVERY_DEFAULT } from "../src/lib/hold.ts";
 import { isReviewEffort } from "../src/lib/review.ts";
-import { boardRead, NeedsLinearAccess, sharedLinear, LinearReadLimited, LinearError, LinearKeyRequired, LinearReconnectRequired, addComment, gql, linearBudget, linearCache, createLinearCache, changedProjects, changedSince, closeProject, listComments, listProjects, waitingIssues, loadGraph, markAnswered, readProject, readLinearTeams, setAutonomy, setHold, setPaused, setPlanReview, setReviewEffort, setShared, updateIssue } from "./linear.ts";
+import { boardRead, NeedsLinearAccess, sharedLinear, LinearReadLimited, LinearError, LinearKeyRequired, LinearReconnectRequired, addComment, gql, linearBudget, linearCache, createLinearCache, accountSlots, ownerText, changedProjects, changedSince, closeProject, listComments, listProjects, waitingIssues, loadGraph, markAnswered, readProject, readLinearTeams, setAutonomy, setHold, setPaused, setPlanReview, setReviewEffort, setShared, updateIssue } from "./linear.ts";
 import { type Connection, type LinkMember, LinkHub, LinkRoomFull, QUEUE_MAX, RECONNECT_GRACE_MS, RESTART_CODE, realTimers as realLinkTimers, reportLinkError, type Timers } from "./link.ts";
 import type { LinkBus } from "./linkbus.ts";
 import { redisLinkBus } from "./linkbus-redis.ts";
 import { redisLinkState } from "./linkstate-redis.ts";
 import { redisCooldowns } from "./linearcooldown.ts";
-import { connectRedis, LINK_PREFIX, RedisCommandFailed, RedisUnavailable, type RedisTiming } from "./redis.ts";
+import { connectRedis, LINK_PREFIX, RedisCommandFailed, RedisUnavailable, spendReadBudget, withReadBudget, type RedisTiming } from "./redis.ts";
 import { checkLinkTenant, memoryLinkState, roomAccount, roomAccounts, roomKey, type LinkRoomState, type RoomRef } from "./linkstate.ts";
 import { fileStore, isInside, type Store } from "./store.ts";
 import { linearWorkspace, type Workspace } from "./workspaces.ts";
@@ -318,6 +318,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   const started = clock();
   const contract = contractHash(contractFile);
   const app = new Hono();
+  app.use((_c, next) => withReadBudget(next));
   // A refused upgrade keeps the `Retry-After` of its answer (`injectRetryAfter`).
   app.use(async (c, next) => {
     await next();
@@ -459,12 +460,13 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   const newList = (): CachedList => ({ at: 0, list: null });
   // Tenant contexts on this host may use the same credential.
   const readDeadlines = new Map<string, number>();
+  const slots = accountSlots();
   const newState = (tenant: Tenant) => ({
     site: siteOf(tenant),
     waiting: new Map<string, ReturnType<typeof createGraphCache>>(),
     viewerWaiting: new Map<string, ReturnType<typeof createGraphCache>>(),
     graphs: new Map<string, ReturnType<typeof createGraphCache>>(),
-    linear: createLinearCache(readDeadlines, cooldowns),
+    linear: createLinearCache(readDeadlines, cooldowns, slots(tenant.id)),
     names: newList(), sharedNames: newList(),
     lists: { started: 0, stored: 0, pending: new Map<boolean, Promise<ProjectList>>() },
     sharedRefresh: undefined as Promise<ProjectList> | undefined,
@@ -631,14 +633,8 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (clock() >= session.expiresAt || (ended.get(session.id) ?? 0) > clock()) return false;
     if (!redis || !allowOffline) return !await lookupSession(session);
     const unavailable = Symbol();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<typeof unavailable>((resolve) => { timer = setTimeout(() => resolve(unavailable), 500); });
-    try {
-      const result = await Promise.race([linkRead<boolean | typeof unavailable>(() => lookupSession(session), unavailable), deadline]);
-      return result === unavailable ? (ended.get(session.id) ?? 0) <= clock() : !result;
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    const result = await linkRead<boolean | typeof unavailable>(() => spendReadBudget(() => lookupSession(session)), unavailable);
+    return result === unavailable ? (ended.get(session.id) ?? 0) <= clock() : !result;
   };
   const signOut = async (session: Session) => {
     rememberEnded(session.id, session.expiresAt);
@@ -1007,7 +1003,11 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     app.post("/api/projects/:id/members/:member/access", missing);
   }
   const creationEnabled = process.env.WG_CREATE_PROJECTS === "1";
-  const api = new Hono<{ Variables: { viewer: boolean; creationActor?: string; caller?: string } }>();
+  const api = new Hono<{ Variables: {
+    viewer: boolean; creationActor?: string; caller?: string;
+    /** The reader owns the Linear connections of this request, so an error can show Linear's text. */
+    ownLinear?: boolean;
+  } }>();
   // HEAD runs the GET route, so it is a board read too: it honors the Linear cooldown of the credential.
   api.use((c, next) => boardRead.run((c.req.method === "GET" || c.req.method === "HEAD") && /^\/api\/(?:projects|overview|projects\/[^/]+\/(?:graph|confirm)|issues\/[^/]+\/comments)$/.test(c.req.path), next));
   // The API can change Linear with the user's key. Accept only this page as the caller.
@@ -1089,6 +1089,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       return c.json({ error: `workspace ${id ?? "default"} is not configured` }, 400);
     }
     c.set("viewer", tenants && tokenTenant ? readOnly : viewer);
+    c.set("ownLinear", !viewer && !view);
     await dropIdle(tenant.id);
     await runInTenant(tenant, () => workspace ? linearWorkspace.run(workspace, next) : next(), lookupRevision);
   });
@@ -1316,7 +1317,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
         } catch (error) {
           if (error instanceof LinearReadLimited) recordLimit(p.workspace, error.globalRetryAfter);
           summaries.push({ workspace: p.workspace, id: p.id, planned: 0, done: 0, counts: [], you: [], running: 0, review: 0, ready: 0,
-            effort: null, freshness: null, updatedAt: null, error: (error as Error).message });
+            effort: null, freshness: null, updatedAt: null, error: c.var.ownLinear && !entry ? ownerText(error) : (error as Error).message });
         }
       }
     };
@@ -1386,7 +1387,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     // The viewer gets the error of the refresh in its place: an issue of the older graph can be in another project
     // now. A graph in memory can still have an issue that left the project, until its full reload (`FULL_MS`):
     // the check for changes does not see an issue that is in the project no more.
-    const { data, version: graphVersion, stale, error, loadedAt, retryAfter, endpointOnly, globalRetryAfter } = await graphs().get(c.req.param("id"), { fresh: viewer || !!shared });
+    const { data, version: graphVersion, stale, error, ownerError, loadedAt, retryAfter, endpointOnly, globalRetryAfter } = await graphs().get(c.req.param("id"), { fresh: viewer || !!shared });
     const waitNames = await waitNamesFor(scope().tenant, linearWorkspace.getStore()!, c.req.param("id"));
     const version = waitNames ? `${graphVersion}:${createHash("sha256").update(JSON.stringify(waitNames)).digest("hex")}` : graphVersion;
     if (endpointOnly) {
@@ -1395,7 +1396,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     }
     if (retryAfter !== undefined) c.header("Retry-After", String(retryAfter));
     if (!stale && c.req.query("have") === version) return c.body(null, 204);
-    return c.json({ ...shown(data, viewer || !!shared), ...(waitNames && { waitNames }), version, workspace: shared?.id ?? linearWorkspace.getStore()!.id, ...(stale ? { stale, error, loadedAt } : {}) });
+    return c.json({ ...shown(data, viewer || !!shared), ...(waitNames && { waitNames }), version, workspace: shared?.id ?? linearWorkspace.getStore()!.id, ...(stale ? { stale, error: (c.var.ownLinear && ownerError) || error, loadedAt } : {}) });
   });
   api.post("/projects/:id/agents/:agent/reply", async (c) => {
     const input = await json(c.req.json<{ body?: unknown } | null>());
@@ -1842,7 +1843,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       runInTenant(tenant, () => sharedLinear.exit(() => linearWorkspace.run(workspace, run)));
 
     app.route("/api/account", accountRoutes({
-      runLinear,
+      runLinear, runInAccount: (tenant, run) => runInTenant(tenant, () => sharedLinear.exit(run)),
       now: clock, redis: redis ?? undefined, prefix: linkPrefix ?? LINK_PREFIX,
       telemetry, pageUrl, access, oauthAttach: !!(linearAuth?.attachWorkspaces && tenants?.attach),
       async endSession(c, session) {
@@ -2011,7 +2012,8 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     }
     if (error instanceof LinearError && error.retryAfter) c.header("Retry-After",
       error instanceof LinearReadLimited ? error.remaining() : error.retryAfter);
-    return c.json({ error: error.message }, status);
+    const ownLinear = c.get("ownLinear" as never) as boolean | undefined;
+    return c.json({ error: ownLinear ? ownerText(error) : error.message }, status);
   });
   // Linear edits that did not come through this page: for each project with a connected coordinator,
   // the cached graph (its cheap check) shows which issues changed since the last look.

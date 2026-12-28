@@ -1,5 +1,5 @@
 use super::{
-    mailbox::{self, FIRST_PROMPT, Kind, Mailbox, Worker, canonical},
+    mailbox::{self, FIRST_PROMPT, Kind, Mailbox, Unsettled, Worker, canonical},
     nudge,
 };
 use crate::{
@@ -8,7 +8,7 @@ use crate::{
 };
 use chrono::Utc;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -256,6 +256,10 @@ pub(crate) fn finish_receipt(ctx: &Context<'_>, key: &str, command: &str) -> Res
         &format!("Claimed: dispatch {dispatch}, worktree {path}, job {job}"),
         marker_id,
     )?;
+    // Before the last step, so that a retry of the receipt also repeats this.
+    if let Some(mail) = row["mail_claim"].as_str() {
+        Mailbox::at(ctx.dir).finish_claim(mail)?;
+    }
     set_step(ctx, key, command, "receipt-done")?;
     ctx.refresh_card(key);
     println!("started {key} dispatch={dispatch} job={job}");
@@ -310,40 +314,48 @@ fn restart_if_dead(
         return Ok(false);
     }
     let retry = row["step"] == "restart-agent";
+    let dispatch = field(row, "dispatch")?;
     let lease = || match (command, spec) {
         ("dispatch", None) => ctx.lease(&ctx.km()?, key),
         _ => Ok(()),
     };
-    // The worker can finish a job before its start is recorded. Record the start
-    // now so that `wg done` can settle that result. A replacement that still runs
-    // goes through the restart below, which saves its new pane in the binding.
-    if mailbox::pending_completion(ctx.dir, row)?.is_some()
-        && !(retry && host::herdr_worker_named(row)?)
+    let unsettled = || mailbox::unsettled_completion(ctx.dir, row);
+    // A finished job never starts again. Record what an interrupted command left open, so
+    // that `wg done` can settle the result.
+    let recorded = |done: &Unsettled| -> Result<bool> {
+        if done.pending {
+            lease()?;
+            let binding = if retry {
+                host::herdr_worker_restarted(row, &done.job, true)?
+            } else {
+                None
+            };
+            settle_start(ctx, key, command, dispatch, binding, Some(&done.job))?;
+        } else if row["step"] == "receipt" {
+            lease()?;
+            finish_receipt(ctx, key, command)?;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    };
+    if let Some(done) = unsettled()?
+        && recorded(&done)?
     {
-        lease()?;
-        let job = field(row, "mail_pending")?;
-        settle_start(ctx, key, command, field(row, "dispatch")?, None, Some(job))?;
         return Ok(true);
     }
-    if !retry && host::herdr_worker_live(row)? {
+    let restarted = if retry {
+        host::herdr_worker_restarted(row, field(row, "mail_pending")?, false)?
+    } else if host::herdr_worker_live(row)? {
         return Ok(false);
-    }
-    if !retry && let Some(id) = mailbox::unsettled_completion(ctx.dir, row)? {
-        return Err(format!(
-            "the worker of {key} sent worker_done --mail {id} before it exited: run wg next, then wg done for it"
-        ));
-    }
-    lease()?;
+    } else {
+        None
+    };
     let effort = canonical(ctx.dir)?;
     let dir = canonical(Path::new(field(row, "path")?))?;
-    let dispatch = field(row, "dispatch")?;
+    crate::workflow::settings::safe_target(&dir, ".wg/").map_err(|error| error.to_string())?;
     let inbox = Mailbox::at(&dir);
-    let (id, spec) = if retry {
-        (
-            field(row, "mail_pending")?.to_owned(),
-            field(row, "restart_spec")?.into(),
-        )
-    } else {
+    let reserve = || -> Result<(String, PathBuf)> {
         let pending = row["mail_pending"].as_str();
         let replay = if row["state"] == "running" {
             row["mail_job"].as_str()
@@ -384,15 +396,39 @@ fn restart_if_dead(
             row["restart_spec"] = json!(source);
             Ok(())
         })?;
-        (id, source)
+        Ok((id, source))
     };
-    crate::workflow::settings::safe_target(&dir, ".wg/").map_err(|error| error.to_string())?;
-    {
-        let _lock = inbox.lock()?;
-        bound_worker(host, &dir, &effort, key, dispatch)?;
-        let message = mailbox::write_job(&dir, &spec, &id, dispatch, Kind::Job)?;
-        inbox.receive(&message)?;
-        inbox.record_nudge(Utc::now().timestamp())?;
+    lease()?;
+    // The worker can finish between the first check and its exit. It writes its result under
+    // this lock, so none can arrive between the second check and the new job ID.
+    let lock = inbox.lock()?;
+    if let Some(done) = unsettled()? {
+        drop(lock);
+        return if recorded(&done)? {
+            Ok(true)
+        } else {
+            Err(format!(
+                "the worker of {key} sent worker_done --mail {} before it exited: run wg next, then wg done for it",
+                done.id
+            ))
+        };
+    }
+    let (id, spec) = if retry {
+        (
+            field(row, "mail_pending")?.to_owned(),
+            field(row, "restart_spec")?.into(),
+        )
+    } else {
+        reserve()?
+    };
+    bound_worker(host, &dir, &effort, key, dispatch)?;
+    let message = mailbox::write_job(&dir, &spec, &id, dispatch, Kind::Job)?;
+    inbox.receive(&message)?;
+    inbox.record_nudge(Utc::now().timestamp())?;
+    drop(lock);
+    if let Some(binding) = restarted {
+        settle_start(ctx, key, command, dispatch, Some(binding), Some(&id))?;
+        return Ok(true);
     }
     let entry = &ctx.km()?["nodes"][key];
     let title = format!(

@@ -53,7 +53,7 @@ pub(super) fn start(request: &Value) -> Result<Value> {
     let config = crate::state::Config::discover().map_err(Error::unavailable)?;
     let prepare_access = || trust::arguments(kind, &path, ssh_alias).map_err(Error::Refused);
     let (label, location) = if let Some(job) = request["restart_job"].as_str() {
-        let label = format!("{}-{job}", binding.name);
+        let label = restart_label(&binding, job);
         let location = recovery_location(&target, &binding, &workspace, cwd, &label)?;
         binding.tab = None;
         binding.pane = None;
@@ -298,6 +298,33 @@ fn repeat_claude_interrupt(
         target.invoke(&["agent", "send-keys", &binding.name, "ctrl+c"])?;
     }
     Ok(())
+}
+
+fn restart_label(binding: &Binding, job: &str) -> String {
+    format!("{}-{job}", binding.name)
+}
+
+pub(super) fn restarted(row: &Value, job: &str, finished: bool) -> Result<Option<Value>> {
+    let mut binding = Binding::read(&row["binding"])?;
+    let target = binding.target();
+    let Some(agent) = target.agent(&binding.name)? else {
+        return Ok(None);
+    };
+    let workspace = binding
+        .workspace
+        .as_deref()
+        .ok_or_else(|| Error::Refused("herdr binding has no workspace".into()))?;
+    let label = restart_label(&binding, job);
+    let location = recovery_location(&target, &binding, workspace, field(row, "path")?, &label)?;
+    let Some((tab, pane)) = location.filter(|(_, pane)| agent["pane_id"] == *pane) else {
+        return Ok(None);
+    };
+    binding.tab = Some(tab);
+    binding.pane = Some(pane);
+    if finished {
+        return Ok(Some(binding.value()));
+    }
+    existing(&target, &binding, &agent).map(Some)
 }
 
 fn recovery_location(

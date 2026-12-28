@@ -570,7 +570,7 @@ impl Actions {
                 if let Some(found) = unsettled_done {
                     let reason = found.map_or_else(
                         |error| error,
-                        |id| format!("the worker exited after worker_done --mail {id}: run its wg done first"),
+                        |done| format!("the worker exited after worker_done --mail {}: run its wg done first", done.id),
                     );
                     ("wait", "worker", format!("{detail}; {reason}"))
                 } else if exited {

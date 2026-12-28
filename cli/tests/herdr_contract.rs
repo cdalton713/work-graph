@@ -12,13 +12,13 @@ use wg::{
     host::{HOSTS, Outcome, Scope, WorkspaceParent, WorkspaceRequest, for_row},
 };
 
-#[test]
-fn herdr_recovers_worker_jobs_after_a_session_restart() {
+fn herdr_workers(part: &str) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/cli-parity/herdr_workers.py");
     let output = Command::new("python3")
         .args(["-IB"])
         .arg(script)
         .arg(env!("CARGO_BIN_EXE_wg"))
+        .arg(part)
         .output()
         .unwrap();
     assert!(
@@ -27,6 +27,46 @@ fn herdr_recovers_worker_jobs_after_a_session_restart() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn herdr_recovers_worker_jobs_after_a_session_restart() {
+    herdr_workers("session_restart");
+}
+
+#[test]
+fn herdr_adopts_a_job_that_finished_before_its_start_was_saved() {
+    herdr_workers("adopted_jobs");
+}
+
+#[test]
+fn herdr_adopts_a_job_that_finishes_while_a_resume_looks_for_its_agent() {
+    herdr_workers("finish_during_claim");
+}
+
+#[test]
+fn herdr_keeps_the_agent_of_an_interrupted_restart() {
+    herdr_workers("interrupted_restart_lives");
+}
+
+#[test]
+fn herdr_does_not_start_a_finished_restart_again() {
+    herdr_workers("finished_restart");
+}
+
+#[test]
+fn herdr_refuses_the_result_of_a_replaced_job() {
+    herdr_workers("replaced_result");
+}
+
+#[test]
+fn herdr_finishes_the_message_that_prompted_an_adopted_claim() {
+    herdr_workers("prompted_claim");
+}
+
+#[test]
+fn herdr_finishes_the_receipt_of_a_finished_job() {
+    herdr_workers("claim_receipt");
 }
 
 #[test]

@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 
@@ -17,6 +18,16 @@ with (home / "worker-calls.jsonl").open("a") as log:
 cwd = os.environ["FIXTURE_WORKTREE"]
 agent = state.get("agent")
 tabs = state["tabs"]
+
+# A test can make the worker act while a command looks up its agent.
+if noun == "agent" and verb in ("list", "get") and "during_lookup" in state:
+    action = state.pop("during_lookup")
+    state.pop("agent")
+    path.write_text(json.dumps(state))
+    if action == "finish":
+        subprocess.run(["wg", "mail", "done", "Completed."], cwd=cwd, check=True,
+                       stdout=subprocess.DEVNULL, timeout=20)
+        agent = None
 
 
 def result(**fields):

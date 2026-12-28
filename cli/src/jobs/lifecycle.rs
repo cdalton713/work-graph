@@ -471,6 +471,10 @@ fn finish_job(
             row["dispatch"].as_str().unwrap_or("not recorded")
         ));
     }
+    // The result can arrive before an interrupted start wrote its claim comment.
+    if effect.is_some() && row["state"] == "running" && row["step"] == "receipt" {
+        crate::host::finish_receipt(ctx, k, "done")?;
+    }
     if !labels.is_empty() {
         ctx.labels(
             id,

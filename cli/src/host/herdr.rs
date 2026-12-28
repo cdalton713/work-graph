@@ -255,25 +255,24 @@ impl Binding {
 }
 
 pub(crate) fn worker_live(row: &Value) -> std::result::Result<bool, String> {
-    worker_listed(row, Binding::matches)
-}
-
-/// Whether the worker's agent runs in any pane. An interrupted restart can leave
-/// a replacement in a pane that the saved binding does not name.
-pub(crate) fn worker_named(row: &Value) -> std::result::Result<bool, String> {
-    worker_listed(row, |binding, agent| agent["name"] == binding.name)
-}
-
-fn worker_listed(
-    row: &Value,
-    expected: impl Fn(&Binding, &Value) -> bool,
-) -> std::result::Result<bool, String> {
     let result = (|| {
         let binding = Binding::read(&row["binding"])?;
         let agents = binding.target().agent_list()?;
-        Ok(agents.iter().any(|agent| expected(&binding, agent)))
+        Ok(agents.iter().any(|agent| binding.matches(agent)))
     })();
     Error::outcome(result)
+        .into_result()
+        .map_err(|error| error.to_string())
+}
+
+/// The binding of the agent that an interrupted restart left running. The lookup changes
+/// nothing in herdr. An agent whose job is `finished` does not have to be ready for work.
+pub(crate) fn worker_restarted(
+    row: &Value,
+    job: &str,
+    finished: bool,
+) -> std::result::Result<Option<Value>, String> {
+    Error::outcome(startup::restarted(row, job, finished))
         .into_result()
         .map_err(|error| error.to_string())
 }

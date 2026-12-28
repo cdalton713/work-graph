@@ -96,28 +96,44 @@ impl Message {
             .map(|(_, key, row)| (key, row))
     }
 
+    /// The state of the job that this result is from. Every command that accepts, offers,
+    /// or replaces a result uses this decision.
     pub(crate) fn completion(&self, row: &Value) -> Completion {
         let job = &self.body["job"];
-        if job.is_string() && *job == row["mail_job"] {
-            if *job == row["mail_settled"] {
-                return Completion::Settled("job already settled");
-            }
-            return Completion::Current;
+        if job.is_string() && *job == row["mail_job"] && *job == row["mail_settled"] {
+            return Completion::Settled("job already settled");
         }
-        // A worker can finish after the follow-up leaves the outbox but
-        // before the claim publishes that job as current in the run row.
-        if row["state"] == "starting" && job.is_string() && *job == row["mail_pending"] {
-            return Completion::Pending;
+        // From the reservation of a job until its start is recorded, only that job counts.
+        let reserved = row["state"] == "starting" && row["mail_pending"].is_string();
+        let current = &row[if reserved { "mail_pending" } else { "mail_job" }];
+        if !job.is_string() || job != current {
+            Completion::Superseded("from an earlier job")
+        } else if reserved {
+            Completion::Pending
+        } else {
+            Completion::Adopted
         }
-        Completion::Stale("from an earlier job")
     }
 }
 
 pub(crate) enum Completion {
-    Current,
+    /// The start of the job is not recorded. A resume adopts the job, and then `wg done`
+    /// can settle it.
     Pending,
+    /// The run row names the job as current.
+    Adopted,
+    /// A later job replaced this one.
+    Superseded(&'static str),
+    /// `wg done` settled the job.
     Settled(&'static str),
-    Stale(&'static str),
+}
+
+/// A `worker_done` that `wg done` has not settled.
+pub(crate) struct Unsettled {
+    pub id: String,
+    pub job: String,
+    /// The start of its job is not recorded.
+    pub pending: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -298,7 +314,7 @@ impl Mailbox {
                 .map_or(&Value::Null, |(_, row)| row);
             let state = match message.completion(row) {
                 Completion::Settled(_) if entry.is_some() => EffectState::Done,
-                Completion::Settled(_) | Completion::Stale(_) => EffectState::Stale,
+                Completion::Settled(_) | Completion::Superseded(_) => EffectState::Stale,
                 _ => continue,
             };
             handled.insert(
@@ -379,9 +395,9 @@ impl Mailbox {
         Ok(())
     }
 
-    /// The ID of a `worker_done` from the row's worker for its current job that
+    /// The `worker_done` from the row's worker for its pending or adopted job that
     /// `wg done` has not settled yet. A restart first would make it stale.
-    fn unsettled_done(&self, row: &Value) -> Result<Option<String>> {
+    fn unsettled_done(&self, row: &Value) -> Result<Option<Unsettled>> {
         let handled = self.handled()?;
         Ok(current_done(self.inbox()?, row, |id| {
             handled.get(id).is_none_or(|entry| {
@@ -411,6 +427,17 @@ impl Mailbox {
         let mut handled = self.handled()?;
         handled.insert(id.into(), Handled { effect, state });
         save(&self.0.join("handled.json"), &handled)
+    }
+
+    /// Finish the claim that a message prompted, if that claim is still acting.
+    pub(super) fn finish_claim(&self, id: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        if self.handled()?.get(id).is_some_and(|entry| {
+            entry.effect == Effect::Claim && entry.state == EffectState::Acting
+        }) {
+            self.mark(id, Effect::Claim, EffectState::Done)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn receipt(&self, message: &Message) -> Result<()> {
@@ -541,9 +568,9 @@ pub(super) fn write_job(
     ))
 }
 
-/// The ID of a `worker_done` for the row's current job that the worker has
+/// The `worker_done` for the row's pending or adopted job that the worker has
 /// queued or the coordinator has not settled with `wg done`.
-pub(crate) fn unsettled_completion(effort: &Path, row: &Value) -> Result<Option<String>> {
+pub(crate) fn unsettled_completion(effort: &Path, row: &Value) -> Result<Option<Unsettled>> {
     // Delivery copies the message to the coordinator inbox before it moves it
     // out of the worker outbox, so this order cannot miss a moving message.
     let queued = match row["path"].as_str() {
@@ -551,36 +578,34 @@ pub(crate) fn unsettled_completion(effort: &Path, row: &Value) -> Result<Option<
         None => None,
     };
     match queued {
-        Some(id) => Ok(Some(id)),
+        Some(done) => Ok(Some(done)),
         None => Mailbox::at(effort).unsettled_done(row),
     }
-}
-
-/// The ID of a `worker_done` for a job whose start is not recorded yet. A resume
-/// takes over that job, because a restart would reissue it under a new ID.
-pub(super) fn pending_completion(effort: &Path, row: &Value) -> Result<Option<String>> {
-    if row["state"] != "starting" || !row["mail_pending"].is_string() {
-        return Ok(None);
-    }
-    let mut row = row.clone();
-    row["mail_job"] = row["mail_pending"].clone();
-    unsettled_completion(effort, &row)
 }
 
 fn current_done(
     messages: Vec<Message>,
     row: &Value,
     unsettled: impl Fn(&str) -> bool,
-) -> Option<String> {
-    messages
-        .into_iter()
-        .find(|message| {
-            message.kind == Kind::WorkerDone
-                && message.from == row["dispatch"]
-                && matches!(message.completion(row), Completion::Current)
-                && unsettled(&message.id)
+) -> Option<Unsettled> {
+    messages.into_iter().find_map(|message| {
+        if message.kind != Kind::WorkerDone
+            || message.from != row["dispatch"]
+            || !unsettled(&message.id)
+        {
+            return None;
+        }
+        let pending = match message.completion(row) {
+            Completion::Pending => true,
+            Completion::Adopted => false,
+            Completion::Superseded(_) | Completion::Settled(_) => return None,
+        };
+        Some(Unsettled {
+            job: message.body["job"].as_str()?.into(),
+            id: message.id,
+            pending,
         })
-        .map(|message| message.id)
+    })
 }
 
 #[cfg(test)]
@@ -596,7 +621,7 @@ mod tests {
             Message::new(id.into(), kind, from, false, json!({"job":job}))
         };
         let row = json!({"state":"running","dispatch":dispatch,"mail_job":"bbbbbbbbbbbb"});
-        assert_eq!(mailbox.unsettled_done(&row).unwrap(), None);
+        assert!(mailbox.unsettled_done(&row).unwrap().is_none());
         for message in [
             done("dddddddddddd", dispatch, Kind::WorkerDone, "aaaaaaaaaaaa"),
             done("eeeeeeeeeeee", dispatch, Kind::Question, "bbbbbbbbbbbb"),
@@ -609,7 +634,7 @@ mod tests {
         ] {
             mailbox.receive(&message).unwrap();
         }
-        assert_eq!(mailbox.unsettled_done(&row).unwrap(), None);
+        assert!(mailbox.unsettled_done(&row).unwrap().is_none());
         let id = "cccccccccccc";
         let current = done(id, dispatch, Kind::WorkerDone, "bbbbbbbbbbbb");
         mailbox.receive(&current).unwrap();
@@ -633,11 +658,12 @@ mod tests {
         let worker = tempfile::tempdir().unwrap();
         let mut row = row;
         row["path"] = json!(worker.path());
-        assert_eq!(unsettled_completion(effort.path(), &row).unwrap(), None);
+        assert!(unsettled_completion(effort.path(), &row).unwrap().is_none());
         Mailbox::at(worker.path()).enqueue(&current).unwrap();
         assert_eq!(
             unsettled_completion(effort.path(), &row)
                 .unwrap()
+                .map(|done| done.id)
                 .as_deref(),
             Some(id)
         );

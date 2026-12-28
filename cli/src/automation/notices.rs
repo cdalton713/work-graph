@@ -145,7 +145,7 @@ pub(super) fn hosted_mail(e: &Effort, host: &dyn crate::host::Host) -> Result<Ho
                 format!("escalation {key} {issue} --mail {id}{replay}: {body}")
             }
             Kind::WorkerDone => match message.completion(row) {
-                Completion::Current
+                Completion::Adopted
                     if entry.is_none_or(|entry| entry.state != EffectState::Stale) =>
                 {
                     format!(
@@ -153,7 +153,11 @@ pub(super) fn hosted_mail(e: &Effort, host: &dyn crate::host::Host) -> Result<Ho
                         quote(key)
                     )
                 }
-                Completion::Settled(reason) | Completion::Stale(reason) => {
+                Completion::Pending => format!(
+                    "worker_done {key} {issue} --mail {id}: the start of its job is not recorded; {body} -> wg dispatch {plan} {} --run, then wg next",
+                    quote(key)
+                ),
+                Completion::Settled(reason) | Completion::Superseded(reason) => {
                     result.lines.push((
                         "note".into(),
                         format!("stale {key} {issue} --mail {id}: worker_done {reason}"),

@@ -355,14 +355,14 @@ pub(crate) fn begin(
         .is_some_and(|entry| entry.state == EffectState::Done);
     if effect == Effect::Done && !done {
         match message.completion(row) {
-            Completion::Current
+            Completion::Adopted
                 if saved
                     .as_ref()
                     .is_some_and(|entry| entry.state == EffectState::Stale) =>
             {
                 return Err(format!("{key}: mail {id}: job already settled"));
             }
-            Completion::Current => (),
+            Completion::Adopted => (),
             Completion::Pending => {
                 return Err(format!(
                     "{key}: mail {id}: the start of this job is not recorded; run the same wg claim --send again or wg dispatch --run, then wg done"
@@ -376,7 +376,7 @@ pub(crate) fn begin(
                 mailbox.mark(id, effect, EffectState::Done)?;
                 done = true;
             }
-            Completion::Settled(reason) | Completion::Stale(reason) => {
+            Completion::Settled(reason) | Completion::Superseded(reason) => {
                 if saved
                     .as_ref()
                     .is_none_or(|entry| entry.state != EffectState::Stale)

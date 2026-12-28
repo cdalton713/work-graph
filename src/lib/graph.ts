@@ -58,7 +58,7 @@ export function kindOf(issue: Issue, card: Card | null): Kind {
   return (issue.labels.find(isKindLabel)?.name as Kind | undefined) ?? "task";
 }
 
-/** One name for each status across teams, the same table as wg.py `norm`. */
+/** One name for each status across teams. `statusName` gives the `status_cases` of contract.json, as `wg` does. */
 const ALIAS: Record<string, string> = { "Ready for Deploy": "Merged", "External QA": "In Review", "In Dev": "In Progress", "Ready for Eng": "Todo" };
 export function statusName(state: State, labels: Label[] = [], settings = currentSite()): string {
   // A canceled or duplicate issue is closed for good: a wait label left on it asks for nothing.

@@ -226,25 +226,11 @@ fn answers(e: &Effort) -> Result<Vec<(String, String)>> {
     let mut lines = vec![];
     let human = text(&e.install.config.settings()["human"]);
     let waiting = format!("Needs {human}");
-    let label = format!(
-        "needs-{}",
-        human
-            .to_lowercase()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join("-")
-    );
     for issue in result["issues"]["nodes"]
         .as_array()
         .ok_or("missing answered issues")?
     {
-        if issue["state"]["name"] != waiting
-            && !issue["labels"]["nodes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|l| l["name"] == label)
-        {
+        if workflow::status(issue, human)? != waiting {
             continue;
         }
         if let Some((key, _)) = e.km["nodes"]

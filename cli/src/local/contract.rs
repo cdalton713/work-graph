@@ -190,6 +190,29 @@ fn setup() -> Value {
     })
 }
 
+/// The status of an issue from its Linear state and labels.
+fn status_cases() -> Vec<Value> {
+    [
+        ("Canceled", "canceled", &[][..]),
+        ("Canceled", "canceled", &["needs-human"]),
+        ("Duplicate", "duplicate", &["needs-human"]),
+        ("Done", "completed", &[]),
+        ("Done", "completed", &["needs-human"]),
+        ("Todo", "unstarted", &["needs-human"]),
+        ("In Review", "started", &["ready-to-merge"]),
+        ("In Review", "started", &["ready-to-merge", "needs-human"]),
+    ]
+    .into_iter()
+    .map(|(name, kind, labels)| {
+        let state = json!({"name":name,"type":kind});
+        let nodes: Vec<_> = labels.iter().map(|name| json!({"name":name})).collect();
+        let issue = json!({"state":state,"labels":{"nodes":nodes}});
+        let status = crate::workflow::status(&issue, "Human").expect("a complete issue");
+        json!({"state":state,"labels":labels,"status":status})
+    })
+    .collect()
+}
+
 pub(super) fn generate() -> String {
     let fields: Vec<_> = card::PLAN_FIELDS
         .into_iter()
@@ -225,7 +248,7 @@ pub(super) fn generate() -> String {
             "note_verbs":{"metrics":super::metrics::NOTE_FIELDS,"plan-review":["on","off"]},
             "plan_review_verbs":["plan-review","graph-review","readiness-review","plan-reviewer","plan-finding","plan-review-retry","plan-review-fallback"]
         },
-        "statuses":STATUSES,"satisfied":edges(),
+        "statuses":STATUSES,"status_cases":status_cases(),"satisfied":edges(),
         "link":{
             "version":1, "path":"/api/link","to_coordinator":["changed","answer","reply","command","agent-reply"],
             "from_coordinator":["hello","state","asks","progress","ack","wrote","agents","agent-reply-result"],

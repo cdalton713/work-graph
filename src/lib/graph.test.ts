@@ -227,6 +227,7 @@ interface Contract {
   kinds: string[]; status_aliases: Record<string, string>; statuses: string[];
   labels: { needs_human: string; ready_to_merge: string; reviewed: string; claim_prefix: string };
   card: { prefix: string; footers: string[]; fields: string[]; samples: { data: Record<string, unknown>; body: string }[] };
+  status_cases: { state: { name: string; type: State["type"] }; labels: string[]; status: string }[];
   status_doc: { note_verbs: Record<string, string[]> };
   satisfied: { name: string; blocker: Record<string, string>; node: Record<string, string>; clear: string[]; clear_without_code_done: string[] }[];
 }
@@ -245,8 +246,9 @@ describe("the contract with wg", () => {
   it("reads each status alias and each marker label as wg does", () => {
     for (const [name, cd] of Object.entries(contract.status_aliases)) expect(statusName(state(name, "started"))).toBe(cd);
     const mark = (name: string) => ({ id: name, name, color: "", group: null });
-    expect(statusName(state("In Review", "started"), [mark(contract.labels.ready_to_merge)])).toBe("Ready to Merge");
-    expect(statusName(state("Todo"), [mark(contract.labels.needs_human)])).toBe("Needs Human");
+    for (const { state: { name, type }, labels, status } of contract.status_cases) {
+      expect(statusName(state(name, type), labels.map(mark)), `${name} ${type} ${labels.join(" ")}`).toBe(status);
+    }
     expect(isClaim(mark(`${contract.labels.claim_prefix}codex`))).toBe(true);
   });
   it("reads every field of each sample card, and shows no footer", () => {

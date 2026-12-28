@@ -14,7 +14,13 @@ pub struct Snapshot {
     pub statuses: BTreeMap<String, String>,
 }
 
-fn status(issue: &Value, human: &str) -> Result<String, String> {
+pub(crate) fn status(issue: &Value, human: &str) -> Result<String, String> {
+    let state = &issue["state"];
+    let kind = state["type"].as_str().ok_or("missing issue state type")?;
+    // A canceled or duplicate issue is closed for good: a wait label left on it asks for nothing.
+    if matches!(kind, "canceled" | "duplicate") {
+        return Ok("Canceled".into());
+    }
     let labels = issue["labels"]["nodes"]
         .as_array()
         .ok_or("missing issue labels")?;
@@ -28,10 +34,8 @@ fn status(issue: &Value, human: &str) -> Result<String, String> {
     if has(&format!("needs-{slug}")) {
         return Ok(format!("Needs {human}"));
     }
-    let state = &issue["state"];
-    let name = match state["type"].as_str().ok_or("missing issue state type")? {
+    let name = match kind {
         "completed" => "Done",
-        "canceled" | "duplicate" => "Canceled",
         _ => match state["name"].as_str().ok_or("missing issue state name")? {
             "Ready for Deploy" => "Merged",
             "External QA" | "In Review" if has("ready-to-merge") => "Ready to Merge",

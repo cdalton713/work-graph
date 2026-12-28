@@ -347,14 +347,17 @@ def issue_labels(issue):
     return issue.get("labels", {}).get("nodes", [])
 
 
-def norm(state, labels=()):
-    names = {label["name"] for label in labels}
-    if WAIT_LABEL in names:
-        return WAIT_STATUS
-    if state["type"] == "completed":
-        return "Done"
+def norm(state, labels=(), human=None):
+    """The plan's status name of an issue. `human` replaces the config's human (the contract uses the default)."""
+    # A canceled or duplicate issue is closed for good: a wait label left on it asks for nothing.
     if state["type"] in ("canceled", "duplicate"):
         return "Canceled"
+    names = {label["name"] for label in labels}
+    wait_label, wait_status = (f"needs-{human_slug(human)}", f"Needs {human}") if human else (WAIT_LABEL, WAIT_STATUS)
+    if wait_label in names:
+        return wait_status
+    if state["type"] == "completed":
+        return "Done"
     name = ALIAS.get(state["name"], state["name"])
     return "Ready to Merge" if MERGE_LABEL in names and name == "In Review" else name
 
@@ -3483,6 +3486,17 @@ CONTRACT_EDGES = (
     ("a ship point before the next phase", {"kind": "ship-point", "phase": "1"}, {"kind": "task", "lane": "x", "phase": "2"}),
     ("a decision before a task", {"kind": "decision", "phase": "1"}, {"kind": "task", "lane": "x", "phase": "1"}),
 )
+# The status of an issue from its Linear state and labels: (state name, state type, labels).
+CONTRACT_STATUS_CASES = (
+    ("Canceled", "canceled", ()),
+    ("Canceled", "canceled", ("needs-human",)),
+    ("Duplicate", "duplicate", ("needs-human",)),
+    ("Done", "completed", ()),
+    ("Done", "completed", ("needs-human",)),
+    ("Todo", "unstarted", ("needs-human",)),
+    ("In Review", "started", ("ready-to-merge",)),
+    ("In Review", "started", ("ready-to-merge", "needs-human")),
+)
 CONTRACT_SAMPLE_ROW = {"branch": "wg/xy-write-00-a", "pr": "7", "review": "clean", "merge_review": "requested",
                        "state": "running", "job": "review", "started_at": "2025-12-31T23:00:00Z",
                        "soak_until": "2026-01-01T00:00:00Z", "code_done_head": "abc"}
@@ -3535,6 +3549,9 @@ def contract():
                        "plan_review_verbs": ["plan-review", "graph-review", "readiness-review", "plan-reviewer",
                                              "plan-finding", "plan-review-retry", "plan-review-fallback"]},
         "statuses": list(CONTRACT_STATUSES),
+        "status_cases": [{"state": {"name": name, "type": kind}, "labels": list(labels),
+                          "status": norm({"name": name, "type": kind}, [{"name": label} for label in labels], CONTRACT_HUMAN)}
+                         for name, kind, labels in CONTRACT_STATUS_CASES],
         "satisfied": edges,
         "link": {"version": LINK_VERSION, "path": "/api/link", "to_coordinator": list(LINK_TO_COORDINATOR),
                  "from_coordinator": list(LINK_FROM_COORDINATOR), "commands": list(LINK_COMMANDS),

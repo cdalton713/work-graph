@@ -312,6 +312,85 @@
     "Done",
     "Canceled"
   ],
+  "status_cases": [
+    {
+      "state": {
+        "name": "Canceled",
+        "type": "canceled"
+      },
+      "labels": [],
+      "status": "Canceled"
+    },
+    {
+      "state": {
+        "name": "Canceled",
+        "type": "canceled"
+      },
+      "labels": [
+        "needs-human"
+      ],
+      "status": "Canceled"
+    },
+    {
+      "state": {
+        "name": "Duplicate",
+        "type": "duplicate"
+      },
+      "labels": [
+        "needs-human"
+      ],
+      "status": "Canceled"
+    },
+    {
+      "state": {
+        "name": "Done",
+        "type": "completed"
+      },
+      "labels": [],
+      "status": "Done"
+    },
+    {
+      "state": {
+        "name": "Done",
+        "type": "completed"
+      },
+      "labels": [
+        "needs-human"
+      ],
+      "status": "Needs Human"
+    },
+    {
+      "state": {
+        "name": "Todo",
+        "type": "unstarted"
+      },
+      "labels": [
+        "needs-human"
+      ],
+      "status": "Needs Human"
+    },
+    {
+      "state": {
+        "name": "In Review",
+        "type": "started"
+      },
+      "labels": [
+        "ready-to-merge"
+      ],
+      "status": "Ready to Merge"
+    },
+    {
+      "state": {
+        "name": "In Review",
+        "type": "started"
+      },
+      "labels": [
+        "ready-to-merge",
+        "needs-human"
+      ],
+      "status": "Needs Human"
+    }
+  ],
   "satisfied": [
     {
       "name": "a task of the same lane",

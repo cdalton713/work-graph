@@ -232,7 +232,10 @@ class Services:
         if "issues(first:25" in query:
             result = {"issues": page(self.live[k] for k in v["ids"])}
         elif "labels:{some:" in query:
-            result = {"issues": page([])}
+            result = {"issues": page(
+                issue | {"comments": page([{"body": "old answer", "createdAt": "2026-01-01T00:00:00Z"}])}
+                for issue in self.live.values() if any(l["name"] == v["n"] for l in issue["labels"]["nodes"])
+            )}
         elif "project(id:" in query and "issues(first:" in query:
             if self.triage_error:
                 return h.reply({"errors": [{"message": "fixture triage unavailable"}]})
@@ -742,6 +745,17 @@ def plan_review_decisions(f):
     assert "wait worker older EX-older: job=dispatch dispatch=old-worker" in actual.stdout
 
 
+def answers_of_open_waits_only(f):
+    f.reset()
+    f.node("ship", "Todo", "ship-point")
+    f.node("live", "Todo", labels=["needs-operator", "answered"])
+    for key, kind in (("dropped", "canceled"), ("copy", "duplicate")):
+        f.node(key, "Closed", labels=["needs-operator", "answered"])
+        f.live[key]["state"]["type"] = kind
+    actual, _ = f.compare(expected=["do answer live EX-live: old answer"])
+    assert actual.stdout.count("do answer") == 1, actual.stdout
+
+
 def tick_keeps_the_coordinator_level_change(f):
     f.reset()
     f.node("ship", "Todo", "ship-point")
@@ -777,4 +791,5 @@ with (
     publication(f)
     collaboration(f)
     plan_review_decisions(f)
+    answers_of_open_waits_only(f)
     tick_keeps_the_coordinator_level_change(f)

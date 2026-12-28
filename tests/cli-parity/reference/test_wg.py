@@ -640,7 +640,8 @@ class LinearTests(DirTests):
                               ("duplicate", "Canceled"), ("started", "Scoping")]:
             state = {"name": "Scoping", "type": typ}
             self.assertEqual(wg.norm(state), expected)
-            self.assertEqual(wg.norm(state, [{"name": "needs-human"}]), "Needs Human")
+            waiting = "Canceled" if expected == "Canceled" else "Needs Human"
+            self.assertEqual(wg.norm(state, [{"name": "needs-human"}]), waiting)
         review = {"name": "In Review", "type": "started"}
         self.assertEqual(wg.norm(review, [{"name": "ready-to-merge"}]), "Ready to Merge")
         self.assertEqual(wg.norm(review, [{"name": "ready-to-merge"}, {"name": "needs-human"}]), "Needs Human")

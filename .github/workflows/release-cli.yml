@@ -42,8 +42,6 @@ jobs:
           cargo +1.98.1 build --locked --release --target "$TARGET" --manifest-path cli/Cargo.toml --bin wg
           python3 -I packaging/releases/package.py build "$GITHUB_REF_NAME" "$TARGET" dist-release \
             --binary "cli/target/$TARGET/release/wg"
-      - name: Exercise managed upgrades with disposable signing keys
-        run: tests/cli-upgrade/run.sh "$TARGET"
       - name: Check tagged resources and run the extracted executable
         run: |
           python3 -I packaging/releases/package.py test "$GITHUB_REF_NAME" "$TARGET" dist-release \
@@ -55,8 +53,31 @@ jobs:
           path: dist-release/
           if-no-files-found: error
 
+  # In its own job: on Intel macOS the trial takes as long as the whole package job.
+  upgrade:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu}
+          - {runner: macos-15-intel, target: x86_64-apple-darwin}
+          - {runner: macos-15, target: aarch64-apple-darwin}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.5'
+      - name: Exercise managed upgrades with disposable signing keys
+        run: tests/cli-upgrade/run.sh "${{ matrix.target }}"
+
   publish:
-    needs: package
+    needs: [package, upgrade]
     environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 15

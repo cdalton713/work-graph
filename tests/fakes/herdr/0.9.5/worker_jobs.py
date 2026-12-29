@@ -75,6 +75,8 @@ elif (noun, verb) == ("pane", "process-info"):
 elif (noun, verb) == ("agent", "start"):
     assert agent is None
     assert args[1:4] == ["--kind", "codex", "--pane"]
+    # herdr drops the name when a first turn from the command line passes the start limit.
+    assert not args[-1].startswith("wg: "), args
     state["agent"] = dict(captures["codex-retry"]["output"]["result"]["agent"],
                           name=args[0], cwd=cwd, pane_id=args[4], workspace_id="w5")
     path.write_text(json.dumps(state))

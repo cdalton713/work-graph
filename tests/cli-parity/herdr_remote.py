@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -24,6 +25,7 @@ LABEL, ALIAS = "box-b", "boxb"
 PR_URL = "https://example.invalid/pr/7"
 ORIGIN = "git@example.invalid:owner/app.git"
 BRANCH = "wg/sample-local-00-a"
+PROMPT = "wg: new job (work-graph worker protocol). Run wg mail read."
 
 
 def herdr(root, *argv):
@@ -49,6 +51,11 @@ def herdr(root, *argv):
         del state["at"], state["during"]
         write(path, state)
         run_during(root, run)
+
+    if place == "remote" and [noun, verb] == state.get("slow"):
+        del state["slow"]
+        write(path, state)
+        time.sleep(6)
 
     def option(name):
         return args[args.index(name) + 1]
@@ -109,6 +116,8 @@ def herdr(root, *argv):
                                     "foreground_processes": [{"pid": 1, "cwd": tab["cwd"]}]})
     if op == ("agent", "start"):
         tab, = (tab for tab in side["tabs"] if tab["pane"] == option("--pane"))
+        # herdr drops the name when a first turn from the command line passes the start limit.
+        assert not args[-1].startswith("wg: "), args
         agent = {"name": args[0], "agent": option("--kind"), "agent_status": "idle", "interactive_ready": True,
                  "cwd": tab["cwd"], "pane_id": tab["pane"], "tab_id": tab["tab_id"],
                  "terminal_id": "term1", "workspace_id": tab["tab_id"].split(":")[0]}
@@ -125,7 +134,9 @@ def herdr(root, *argv):
     if op == ("agent", "prompt"):
         return result()
     if op == ("agent", "send-keys"):
-        side["agents"] = []
+        # Claude needs two keys, and a second call to another machine comes too late.
+        if side["agents"][0]["agent"] != "claude" or args[1:] == ["ctrl+c", "ctrl+c"]:
+            side["agents"] = []
         return result()
     raise AssertionError(argv)
 
@@ -394,7 +405,8 @@ class Machines:
         write(self.fixture.core / f".wg/mail/nudged_at-{self.row()['dispatch']}.json", 0)
 
     def prompts(self, place):
-        return len(self.herdr_calls(place, "agent", "prompt"))
+        """The wakes for new mail, without the first prompt of a start."""
+        return sum(call[4].startswith("wg: new mail") for call in self.herdr_calls(place, "agent", "prompt"))
 
     def coordinator(self):
         state = read(self.root / "herdr.json")
@@ -474,7 +486,9 @@ def check_start(box):
     assert (row["binding"]["herdr_machine"], row["binding"]["herdr_session"]) == (LABEL, "main")
     start, = box.herdr_calls("remote", "agent", "start")
     assert f'projects={{{json.dumps(row["path"])}={{trust_level="trusted"}}}}' in start
-    assert start[-1].startswith("wg: new job")
+    assert "--" in start, start
+    prompt, = box.herdr_calls("remote", "agent", "prompt")
+    assert prompt[3:] == [dispatched, PROMPT]
     assert not box.herdr_calls("local", "agent", "start") and not box.herdr_calls("local", "workspace", "create")
     assert box.git(box.path, "branch", "--show-current") == BRANCH
     assert not box.git(box.path, "status", "--porcelain")
@@ -847,6 +861,61 @@ def cancelled_jobs(box):
     box.pass_()
     assert box.prompts("remote") == before, "a closed job woke the worker"
     assert not box.messages("out", "follow_up")
+
+
+def dropped_name(box):
+    """herdr can drop the name of an agent that goes on. The worker still runs, so nothing starts another one."""
+    core = box.fixture.core
+    box.coordinator()
+    box.dispatch()
+    assert box.herdr_calls("remote", "agent", "prompt")[0][3:] == [box.row()["dispatch"], PROMPT]
+    state = read(box.root / "herdr.json")
+    agent, = state["remote"]["agents"]
+    agent["name"] = None
+    write(box.root / "herdr.json", state)
+    box.pass_()
+    steps = box.wg("next", core, "--no-publish")
+    assert "worker exited" not in steps and "wait worker" in steps, steps
+    box.dispatch()
+    assert box.starts() == 1
+    # Without the agent, the same command starts the job again. A new SSH connection of herdr can
+    # need more than 5 seconds.
+    box.exit_agent()
+    box.fake(slow=["agent", "list"])
+    box.pass_()
+    box.wg("next", core, "--no-publish", contains="the herdr worker exited: run wg dispatch")
+    assert "slow" not in read(box.root / "herdr.json")
+
+
+def stop_claude(box):
+    """`wg host stop` stops a Claude worker on another machine."""
+    box.coordinator()
+    box.dispatch()
+    state = read(box.root / "herdr.json")
+    state["remote"]["agents"][0]["agent"] = "claude"
+    write(box.root / "herdr.json", state)
+    box.wg("host", "stop", box.fixture.core, "a")
+    assert not read(box.root / "herdr.json")["remote"]["agents"]
+
+
+def close_without_coordinator(box):
+    """The machine confirms a close also when the coordinator finished its turn or is gone."""
+    box.coordinator()
+    box.dispatch()
+    for agents in ("done", None):
+        state = read(box.root / "herdr.json")
+        if agents:
+            state["local"]["agents"][0]["agent_status"] = agents
+        else:
+            state["local"]["agents"] = []
+        write(box.root / "herdr.json", state)
+        box.link(down=True)
+        box.settle()
+        refused = box.wg("mail", "send", box.fixture.core, "a", "--subject", "Request", "--body-file", __file__, code=2)
+        assert "has not confirmed that job" in refused
+        box.link()
+        box.pass_()
+        box.send("Request", "Read the new draft.")
 
 
 def closed_offline(box):
@@ -1330,7 +1399,8 @@ def missing_worktree(box):
 SEQUENCE = (check_refusals, check_start, check_mail, check_restart, check_done, check_follow_up,
             check_interrupted, check_doctor, check_cleanup)
 PARTS = {part.__name__: (part,) for part in (
-    lost_start_reply, unreadable_outbox, cancelled_jobs, closed_offline, read_before_close, closed_unread, late_import,
+    lost_start_reply, unreadable_outbox, cancelled_jobs, closed_offline, read_before_close, closed_unread, late_import, dropped_name, stop_claude,
+    close_without_coordinator,
     restart_spec, base_checks, one_preparation, reserved_row, overlapping_dispatch, missing_worktree)} | {"sequence": SEQUENCE}
 
 

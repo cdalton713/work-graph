@@ -333,6 +333,7 @@ def check_herdr_duties(root, plan, cfg, env, run):
     assert row["role"] == "coordinator" and row["id"].endswith(":wgc-1234567890"), row
     launched = [args[:2] for args in calls()]
     assert launched.count(["server"]) == 1 and launched.count(["agent", "start"]) == 1
+    assert launched.count(["agent", "prompt"]) == 1
     assert launched.index(["server"]) < launched.index(["agent", "start"])
     row = json.loads(keymap.read_text())["run"]["effort"]
     assert row["health_started"] and row["health_worktree"] == str(health)

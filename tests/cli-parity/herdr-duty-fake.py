@@ -19,6 +19,7 @@ with (home / "herdr-duty-calls.jsonl").open("a") as output:
     print(json.dumps(args), file=output)
 running = home / "herdr-running"
 inventory = home / "herdr-inventory.json"
+started = home / "herdr-started.json"
 
 
 def respond(capture):
@@ -47,7 +48,10 @@ match args[:2]:
         agents = json.loads(inventory.read_text()) if running.exists() and inventory.is_file() else []
         print(json.dumps({"result": {"agents": agents}}))
     case ["agent", "get"]:
-        respond("codex-name-released")
+        if started.exists():
+            print(started.read_text())
+        else:
+            respond("codex-name-released")
     case ["agent", "read"]:
         print("")
     case ["tab", "list"]:
@@ -61,9 +65,15 @@ match args[:2]:
         print(json.dumps(record))
     case ["agent", "start"]:
         assert running.exists()
-        assert args[2].startswith("wgs-") and "--report <file>" in args[-1]
+        # The first prompt comes after readiness, with `agent prompt`.
+        assert args[2].startswith("wgs-") and "--report <file>" not in args[-1]
         record = captures["codex-retry"]["output"]
         record["result"]["agent"].update(name=args[2], cwd=str(health))
+        started.write_text(json.dumps(record))
         print(json.dumps(record))
+    case ["agent", "prompt"]:
+        assert args[2].startswith("wgs-") and "--report <file>" in args[3]
+        started.unlink()
+        print(json.dumps({"result": {}}))
     case _:
         raise SystemExit(f"unexpected herdr duty command {args!r}")

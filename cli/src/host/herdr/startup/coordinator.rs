@@ -429,7 +429,7 @@ impl<'a> Coordinator<'a> {
     }
 }
 
-fn reason(error: &Error) -> &str {
+pub(super) fn reason(error: &Error) -> &str {
     match error {
         Error::Refused(reason)
         | Error::Rejected { reason, .. }

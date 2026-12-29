@@ -38,6 +38,21 @@ fn a_remote_worker_gets_no_new_work_before_its_machine_confirms_the_close() {
 }
 
 #[test]
+fn a_remote_worker_whose_name_herdr_dropped_still_runs() {
+    herdr_remote("dropped_name");
+}
+
+#[test]
+fn a_claude_worker_on_another_machine_stops() {
+    herdr_remote("stop_claude");
+}
+
+#[test]
+fn a_remote_close_needs_no_active_coordinator() {
+    herdr_remote("close_without_coordinator");
+}
+
+#[test]
 fn a_close_says_that_the_remote_worker_had_read_the_job() {
     herdr_remote("read_before_close");
 }
@@ -492,7 +507,6 @@ fn herdr_starts_codex_with_trust_and_updates_disabled_in_a_plain_folder() {
             trust.as_str(),
             "-c",
             "check_for_update_on_startup=false",
-            "first prompt",
         ]
     );
 }
@@ -500,8 +514,8 @@ fn herdr_starts_codex_with_trust_and_updates_disabled_in_a_plain_folder() {
 #[test]
 fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
     for (scenario, launches, cancel, prompts) in [
-        ("lost", 1, 0, 0),
-        ("trust", 2, 1, 0),
+        ("lost", 1, 0, 1),
+        ("trust", 2, 1, 1),
         ("coordinator-name-lost", 3, 2, 1),
         ("coordinator-timeout", 3, 2, 1),
         ("coordinator-repeat-loss", 3, 2, 0),
@@ -514,13 +528,13 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
         ("coordinator-prompt-foreign", 2, 1, 0),
         ("coordinator-prompt-unknown", 4, 1, 1),
         ("coordinator-busy", 1, 0, 0),
-        ("trust-overwritten", 1, 0, 0),
+        ("trust-overwritten", 1, 0, 1),
         ("other-dialog", 1, 0, 0),
-        ("codex", 1, 0, 0),
-        ("codex-dialog", 2, 2, 0),
+        ("codex", 1, 0, 1),
+        ("codex-dialog", 2, 2, 1),
         ("malformed-config", 0, 0, 0),
-        ("trusted", 1, 0, 0),
-        ("remote", 1, 0, 0),
+        ("trusted", 1, 0, 1),
+        ("remote", 1, 0, 1),
         ("setup-failure", 0, 0, 0),
         ("malformed", 0, 0, 0),
         ("unknown-state", 0, 0, 0),
@@ -611,7 +625,6 @@ fn herdr_start_recovers_lost_replies_and_handles_startup_refusals() {
             if scenario == "codex" {
                 expected.extend(["--sandbox", "workspace-write"]);
             }
-            expected.push("first prompt");
             for call in calls.iter().filter(|args| args[2..4] == ["agent", "start"]) {
                 let separator = call.iter().position(|arg| arg == "--").unwrap();
                 assert_eq!(call[separator + 1..], expected, "{scenario}");

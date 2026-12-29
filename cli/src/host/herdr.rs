@@ -20,6 +20,8 @@ use std::{
 
 const NAME: &str = "herdr";
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// herdr reaches another machine through SSH, and a new connection can take more than 5 seconds.
+const REMOTE_READ_TIMEOUT: Duration = Duration::from_secs(20);
 mod sender;
 pub(crate) use sender::{RemoteWorker, diagnostics, remote_worker, run_sender, sender_health};
 pub(super) const ENTRY: HostEntry = HostEntry {
@@ -113,6 +115,13 @@ impl Target {
         command
     }
 
+    fn read_timeout(&self) -> Duration {
+        match self {
+            Self::Session(_) => READ_TIMEOUT,
+            Self::Machine(_) => REMOTE_READ_TIMEOUT,
+        }
+    }
+
     fn wire(&self, args: &[&str], timeout: Duration, mutation: bool) -> Result<String> {
         let output = machine::capture(self.command().args(args), timeout).map_err(|error| {
             let detail = format!("herdr {} {}: {error}", args[0], args[1]);
@@ -152,7 +161,7 @@ impl Target {
     }
 
     fn read(&self, args: &[&str]) -> Result<Value> {
-        let result = self.json(args, READ_TIMEOUT, false);
+        let result = self.json(args, self.read_timeout(), false);
         match result {
             Err(Error::Rejected { code, reason }) if code != "agent_not_found" => {
                 Err(Error::Unavailable(reason))
@@ -173,7 +182,7 @@ impl Target {
     }
 
     fn invoke(&self, args: &[&str]) -> Result<Value> {
-        self.json(args, READ_TIMEOUT, true)
+        self.json(args, self.read_timeout(), true)
     }
 
     fn agent(&self, name: &str) -> Result<Option<Value>> {
@@ -204,7 +213,7 @@ impl Target {
     fn tail(&self, agent: &str, source: &str) -> Result<String> {
         self.wire(
             &["agent", "read", agent, "--source", source, "--lines", "40"],
-            READ_TIMEOUT,
+            self.read_timeout(),
             false,
         )
     }
@@ -258,13 +267,19 @@ impl Binding {
     fn matches(&self, agent: &Value) -> bool {
         agent["name"] == self.name && agent["pane_id"].as_str() == self.pane.as_deref()
     }
+
+    /// Whether the worker can still run: herdr can drop the name of an agent that goes on.
+    fn occupied_by(&self, agent: &Value) -> bool {
+        (agent["name"].is_null() || agent["name"] == self.name)
+            && agent["pane_id"].as_str() == self.pane.as_deref()
+    }
 }
 
 pub(crate) fn worker_live(row: &Value) -> std::result::Result<bool, String> {
     let result = (|| {
         let binding = Binding::read(&row["binding"])?;
         let agents = binding.target().agent_list()?;
-        Ok(agents.iter().any(|agent| binding.matches(agent)))
+        Ok(agents.iter().any(|agent| binding.occupied_by(agent)))
     })();
     Error::outcome(result)
         .into_result()

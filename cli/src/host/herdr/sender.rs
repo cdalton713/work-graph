@@ -189,14 +189,15 @@ fn pass(
         let key = dir.to_str().ok_or("invalid plan directory")?;
         let entry = &mut state["plans"][key];
         let km = &effort.km;
-        if publishing(effort.dir, km, &sessions, session_count) != Some(true) {
-            continue;
-        }
+        // The other machine must learn that a job is closed also when no coordinator runs here.
         for (label, route) in remote_routes(dir, km) {
             machines.entry(label).or_default().push(route);
             if !remote_plans.contains(&dir) {
                 remote_plans.push(dir);
             }
+        }
+        if publishing(effort.dir, km, &sessions, session_count) != Some(true) {
+            continue;
         }
         // Run local mail and each due duty before any WebSocket exchanges.
         if let Err(error) = watch_local_mail(dir, km, now) {
@@ -426,10 +427,10 @@ pub(crate) fn remote_worker(row: &Value) -> Option<RemoteWorker> {
     } else if age.is_none_or(|age| age > 120) || contact < time(&row["started_at"]) {
         RemoteWorker::Unknown(format!("machine {label}: {seen}"))
     } else if entry["agents"].as_array().is_some_and(|agents| {
-        agents.contains(&json!([
-            row["binding"]["agent_name"],
-            row["binding"]["pane"]
-        ]))
+        // herdr can drop the name of an agent that goes on.
+        [&row["binding"]["agent_name"], &Value::Null]
+            .iter()
+            .any(|name| agents.contains(&json!([name, row["binding"]["pane"]])))
     }) {
         RemoteWorker::Running
     } else {

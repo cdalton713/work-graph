@@ -32,7 +32,7 @@ Use **prepare** by default. Use **finalize** only after the user says the prepar
 ### 1. Establish the exact review surface
 
 1. Read root and applicable nested instruction files before editing.
-2. Run `gh api user --jq .login` and confirm that the login complies with the repository instructions. Keep the repository remotes as they are.
+2. Run `gh api user --jq .login` and confirm that the login complies with the repository instructions. An installation can also require one login: `github_user` in the `wg` config, or the environment variable `GH_REVIEW_LOOP_LOGIN`, which has precedence. With one of them set, `pr_threads.py` stops before it reads or writes a thread when `gh` uses a different login. If it stops, report the two logins and make no GitHub write. Never rewrite repository remotes, unset the variable, or change the config to pass the check.
 3. Resolve the PR, base branch, remote head SHA, local HEAD, merge base, and dirty-worktree state.
 4. Fetch thread-aware review data:
 

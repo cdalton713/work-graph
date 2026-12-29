@@ -347,8 +347,18 @@ fn worker_in(row: &Value, agents: &[Value]) -> Result<WorkerState> {
             WorkerState::Exited
         });
     }
-    // An older release saved no identity, but the row gives the agent kind and the worktree.
-    let in_pane = |agent: &Value| agent["pane_id"].as_str() == binding.pane.as_deref();
+    // An older release saved no identity, but the row gives the agent kind and the worktree. The
+    // row of an interrupted start has no pane: then only the name shows the worker.
+    let target = binding.target();
+    let mut path = PathBuf::from(row["path"].as_str().unwrap_or_default());
+    if matches!(target, Target::Session(_)) {
+        path = path.canonicalize().unwrap_or(path);
+    }
+    let here = |agent: &Value| cwd_matches(&target, &agent["cwd"], &path);
+    let in_pane = |agent: &Value| match &binding.pane {
+        Some(pane) => agent["pane_id"] == pane.as_str(),
+        None => here(agent),
+    };
     let found: Vec<_> = agents
         .iter()
         .filter(|agent| in_pane(agent) || agent["name"] == binding.name)
@@ -356,15 +366,16 @@ fn worker_in(row: &Value, agents: &[Value]) -> Result<WorkerState> {
     if found.is_empty() {
         return Ok(WorkerState::Exited);
     }
-    let path = Path::new(row["path"].as_str().unwrap_or_default());
     if let [agent] = found[..]
         && in_pane(agent)
-        && (agent["name"].is_null() || agent["name"] == binding.name)
+        && (agent["name"] == binding.name || agent["name"].is_null() && binding.pane.is_some())
         && agent["agent"] == row["agent"]
-        && cwd_matches(&binding.target(), &agent["cwd"], path)
+        && here(agent)
         && let Ok(identity) = Identity::deserialize(agent)
     {
-        return Ok(WorkerState::Running(Some(json!(identity))));
+        return Ok(WorkerState::Running(
+            binding.pane.is_some().then(|| json!(identity)),
+        ));
     }
     Ok(WorkerState::Unknown(format!(
         "herdr pane {} has an agent that is possibly not the worker: look at it, and close it if it is not",
@@ -768,15 +779,17 @@ impl Host for Herdr {
         })())
     }
 
-    fn wake_binding(&self, row: &Value) -> Option<Value> {
+    fn worker_binding(&self, row: &Value) -> std::result::Result<Option<Value>, String> {
         let mut binding = row["binding"].clone();
         if binding["identity"].is_null() {
-            match worker_state(row) {
-                Ok(WorkerState::Running(Some(identity))) => binding["identity"] = identity,
-                _ => return None,
+            match worker_state(row)? {
+                WorkerState::Running(Some(identity)) => binding["identity"] = identity,
+                WorkerState::Running(None) => (),
+                WorkerState::Exited => return Ok(None),
+                WorkerState::Unknown(reason) => return Err(reason),
             }
         }
-        Some(binding)
+        Ok(Some(binding))
     }
 
     fn trust_worker(&self, kind: &str, path: &Path) -> std::result::Result<(), String> {

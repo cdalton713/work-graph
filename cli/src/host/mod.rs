@@ -3,7 +3,8 @@
 mod fill;
 pub(crate) use fill::mailbox;
 pub(crate) use fill::workers::{
-    finish_receipt, resume_herdr_worker, send_follow_up, wake_coordinator_for_mail, watch_mail,
+    check_older_worker, finish_receipt, resume_herdr_worker, send_follow_up, stop_worker,
+    wake_coordinator_for_mail, watch_mail,
 };
 pub(crate) use fill::{prepare, remote};
 mod commands;
@@ -298,9 +299,10 @@ pub trait Host {
     fn mail_coordinator(&self, _dir: &Path) -> Outcome<Option<Value>> {
         Outcome::Done(None)
     }
-    /// The binding for a prompt to the worker of a run row, or none while the worker is not clear.
-    fn wake_binding(&self, row: &Value) -> Option<Value> {
-        Some(row["binding"].clone())
+    /// The binding for a prompt to the worker of a run row, or for its stop. It is none when the
+    /// worker ended, and an error when it is not clear which agent is the worker.
+    fn worker_binding(&self, row: &Value) -> Result<Option<Value>, String> {
+        Ok(Some(row["binding"].clone()))
     }
     fn trust_worker(&self, _kind: &str, _path: &Path) -> Result<(), String> {
         Ok(())

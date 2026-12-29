@@ -1117,6 +1117,7 @@ pub(super) fn claim(
     }
     if !matches!(row["state"].as_str(), Some("starting" | "running")) {
         remote::check_new_work(ctx, k, selected, input.unconfirmed)?;
+        crate::host::check_older_worker(ctx, k, row)?;
     }
     let settings = agent.settings(ctx, row)?;
     if !takeover {

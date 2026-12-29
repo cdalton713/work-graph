@@ -374,11 +374,12 @@ def check_herdr_duties(root, plan, cfg, env, run):
     worker_name = "wg-abcdef012345"
     km = json.loads(keymap.read_text())
     km["run"]["hosted"]["herdr"]["nodes"] = {"a": {
-        "state": "running", "dispatch": worker_name, "path": str(worker_alias),
+        "state": "running", "dispatch": worker_name, "agent": "codex", "path": str(worker_alias),
         "binding": {"herdr_session": "duty", "agent_name": worker_name, "pane": "w1:p5"},
     }}
     keymap.write_text(json.dumps(km))
-    inventory.write_text(json.dumps([dict(coordinator, name=worker_name, cwd=str(worker), pane_id="w1:p5")]))
+    inventory.write_text(json.dumps([dict(
+        coordinator, name=worker_name, cwd=str(worker), pane_id="w1:p5", terminal_id="term5")]))
     worker_row, = json.loads(run("agents", "--once"))
     assert worker_row["id"].endswith(f":duty:{worker_name}"), worker_row
     assert (worker_row["role"], worker_row["key"], worker_row["issue"], worker_row["ready"]) == (

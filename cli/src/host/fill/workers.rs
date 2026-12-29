@@ -89,6 +89,17 @@ pub(in crate::host) fn start(
     Ok(0)
 }
 
+/// Stop the worker of a run row. This is an error until the worker certainly ended.
+pub(crate) fn stop_worker(host: &(impl Host + ?Sized), row: &Value) -> Result<()> {
+    match host.worker_binding(row)? {
+        Some(binding) => host
+            .stop_worker(&binding)
+            .into_result()
+            .map_err(|e| e.to_string()),
+        None => Ok(()),
+    }
+}
+
 /// Stop the worker that this start replaces, and save the ID of the new one before any effect.
 fn reserve_start(
     host: &(impl Host + ?Sized),
@@ -101,11 +112,9 @@ fn reserve_start(
 ) -> Result<Value> {
     if row["mail_start"].is_null()
         && row["fresh_worker"] == true
-        && row["binding"]["pane"].is_string()
+        && row["binding"]["agent_name"].is_string()
     {
-        host.stop_worker(&row["binding"])
-            .into_result()
-            .map_err(|e| e.to_string())?;
+        stop_worker(host, row).map_err(|error| format!("{key}: {error}"))?;
     }
     ctx.change_reserved(key, command, row, |row| {
         row["mail_start"] = json!(dispatch);
@@ -454,6 +463,34 @@ fn recover_start(ctx: &Context<'_>, key: &str, command: &str, row: &Value) -> Re
     Ok(true)
 }
 
+/// Whether the worker goes on. A row of an older release gets the identity of its worker.
+fn worker_live(ctx: &Context<'_>, key: &str, command: &str, row: &Value) -> Result<bool> {
+    match host::herdr_worker_state(row)? {
+        WorkerState::Running(identity) => {
+            if let Some(identity) = identity {
+                ctx.change_reserved(key, command, row, |row| {
+                    row["binding"]["identity"] = identity;
+                })?;
+            }
+            Ok(true)
+        }
+        WorkerState::Unknown(reason) => Err(format!("{key}: {reason}")),
+        WorkerState::Exited => Ok(false),
+    }
+}
+
+/// Call this before a claim changes the row: the agent kind there can identify a worker of an
+/// older release only until then.
+pub(crate) fn check_older_worker(ctx: &Context<'_>, key: &str, row: &Value) -> Result<()> {
+    if row["host"] == "herdr"
+        && row["binding"]["agent_name"].is_string()
+        && row["binding"]["identity"].is_null()
+    {
+        worker_live(ctx, key, "claim", row)?;
+    }
+    Ok(())
+}
+
 fn restart_if_dead(
     host: &(impl Host + ?Sized),
     ctx: &Context<'_>,
@@ -486,19 +523,10 @@ fn restart_if_dead(
     }
     let restarted = if retry {
         host::herdr_worker_restarted(row, current()?, false)?
+    } else if worker_live(ctx, key, command, row)? {
+        return Ok(false);
     } else {
-        match host::herdr_worker_state(row)? {
-            WorkerState::Running(identity) => {
-                if let Some(identity) = identity {
-                    ctx.change_reserved(key, command, row, |row| {
-                        row["binding"]["identity"] = identity;
-                    })?;
-                }
-                return Ok(false);
-            }
-            WorkerState::Unknown(reason) => return Err(format!("{key}: {reason}")),
-            WorkerState::Exited => None,
-        }
+        None
     };
     let dir = Path::new(field(row, "path")?);
     let dir = match &machine {

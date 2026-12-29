@@ -718,7 +718,9 @@ pub(in crate::host) fn nudge(host: &dyn Host, route: &Route, now: i64) -> Result
         row
     };
     let Some(binding) = host
-        .wake_binding(&row)
+        .worker_binding(&row)
+        .ok()
+        .flatten()
         .filter(|binding| host.ready_for_input(binding))
     else {
         return Ok(());

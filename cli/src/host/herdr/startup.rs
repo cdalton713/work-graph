@@ -672,6 +672,15 @@ pub(super) fn stop(mut binding: Binding) -> Result<()> {
         };
         thread::sleep(Duration::from_secs(2));
         let Some(current) = binding.find(&target)? else {
+            // An agent in the pane can still be this one, in a state that herdr shows differently.
+            let pane = binding.pane.as_deref().or(agent["pane_id"].as_str());
+            if target
+                .agent_list()?
+                .iter()
+                .any(|other| other["pane_id"].as_str() == pane)
+            {
+                break;
+            }
             return Ok(());
         };
         sent?;

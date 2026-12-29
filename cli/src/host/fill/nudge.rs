@@ -58,7 +58,7 @@ pub(in crate::host) fn nudge(
             continue;
         }
         let binding = match target {
-            Target::Worker(_, row) => host.wake_binding(row),
+            Target::Worker(_, row) => host.worker_binding(row).ok().flatten(),
             Target::Coordinator(binding) => Some(binding.clone()),
         };
         if let Some(binding) = binding.filter(|binding| host.ready_for_input(binding)) {

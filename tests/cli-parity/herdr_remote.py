@@ -162,7 +162,8 @@ def herdr(root, *argv):
         agent = addressed()
         assert agent, args
         # Claude needs two keys, and a second call to another machine comes too late.
-        if agent["agent"] != "claude" or args[1:] == ["ctrl+c", "ctrl+c"]:
+        keys = agent["keys"] = len(args[1:]) + (agent.get("keys", 0) if place == "local" else 0)
+        if agent["agent"] != "claude" or keys > 1:
             side["agents"].remove(agent)
         return result()
     raise AssertionError(argv)
@@ -1056,6 +1057,52 @@ def older_worker(box, place):
     assert box.starts(place) == 2
 
 
+def older_worker_stop(box, place):
+    """`wg host stop` and a claim with another model or agent end the worker that an older release
+    started, also after herdr dropped its name. When it is not clear, both refuse."""
+    core = box.fixture.core
+    work = box.root / "next-work"
+    work.write_text("Check the next change.")
+    stops = lambda: len(box.herdr_calls(place, "agent", "send-keys"))
+    workers = lambda: [agent for agent in read(box.root / "herdr.json")[place]["agents"]
+                       if agent["name"] != "wgc-0123456789"]
+
+    def older():
+        """The identity is not saved, and herdr dropped the name."""
+        km = read(box.keymap)
+        km["run"]["hosted"]["herdr"]["nodes"]["a"]["binding"].pop("identity", None)
+        write(box.keymap, km)
+        return box.change_worker(place, name=None, interactive_ready=None)
+
+    box.coordinator()
+    box.dispatch()
+    # The trust call of a Claude start on another machine holds a lock, which `check_locks` refuses.
+    for flags in (("--model", "other"), ("--agent", "claude"))[:2 if place == "local" else 1]:
+        own = older()
+        claim = ("claim", core, "a", "dispatch", "--send", *flags, "--work-file", work)
+        box.settle()
+        box.pass_()
+        # A sender pass saves the identity also after the job closed.
+        assert box.row()["binding"]["identity"]["terminal_id"] == own["terminal_id"], box.row()
+        for other in ({"agent": "gemini"}, {"cwd": str(box.home)}):
+            older()
+            before, sent, row = workers(), stops(), box.row()
+            box.change_worker(place, **other)
+            for command in (("host", "stop", core, "a"), claim):
+                box.wg(*command, code=2, contains="possibly not the worker")
+            assert (len(workers()), stops(), box.row()) == (len(before), sent, row), other
+            box.change_worker(place, **own)
+        # The claim itself stops the worker, and only then starts the other one.
+        sent = stops()
+        box.wg(*claim)
+        new, = workers()
+        assert stops() > sent and new["pane_id"] != own["pane_id"], (own, new)
+        assert box.row()["dispatch"] == new["name"] and box.row()["state"] == "running", box.row()
+    older()
+    box.wg("host", "stop", core, "a")
+    assert not workers()
+
+
 def lost_first_prompt(box, place):
     """A dispatch after a lost reply sends the first prompt when the agent had none, and only then."""
     box.coordinator()
@@ -1663,7 +1710,7 @@ PARTS = {part.__name__: (part,) for part in (
     lost_start_reply, unreadable_outbox, cancelled_jobs, closed_offline, read_before_close, closed_unread, late_import, dropped_name, stop_claude,
     close_without_coordinator,
     restart_spec, base_checks, one_preparation, reserved_row, overlapping_dispatch, missing_worktree)} | {"sequence": SEQUENCE}
-for part in (replaced_worker, older_worker, lost_first_prompt, stop_nameless):
+for part in (replaced_worker, older_worker, older_worker_stop, lost_first_prompt, stop_nameless):
     PARTS[part.__name__] = (partial(part, place="remote"),)
     PARTS[f"{part.__name__}_here"] = (Machines.localize, partial(part, place="local"))
 

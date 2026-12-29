@@ -298,8 +298,9 @@ fn pass(
 fn save_identities<'a>(effort: &Effort<'_>, agents: impl Fn(&Value) -> Option<&'a [Value]>) {
     for (host, key, row) in crate::host::rows(&effort.km) {
         if host == NAME
-            && row["state"] == "running"
+            && !matches!(row["state"].as_str(), Some("creating" | "starting"))
             && row["binding"]["identity"].is_null()
+            && std::ptr::eq(crate::host::selected_row(&effort.km, key).1, row)
             && let Some(agents) = agents(row)
             && let Ok(WorkerState::Running(Some(identity))) = worker_in(row, agents)
             && let Err(error) = crate::host::Context::new(effort.dir, effort.install, &effort.plan)
@@ -627,7 +628,8 @@ fn agent_rows(
                 continue;
             };
             let binding = json!({"host":NAME,"herdr_session":session,"agent_name":name,
-                "tab":agent["tab_id"], "pane":agent["pane_id"], "workspace":agent["workspace_id"]});
+                "tab":agent["tab_id"], "pane":agent["pane_id"], "workspace":agent["workspace_id"],
+                "identity":Identity::deserialize(agent).ok()});
             let (key, dispatch) = if path == plan {
                 if !single_coordinator || !is_coordinator(agent, &plan) {
                     continue;
@@ -645,6 +647,7 @@ fn agent_rows(
                                 .canonicalize()
                                 .is_ok_and(|candidate| candidate == path)
                         })
+                        && matches!(worker_in(row, &inventory.rows), Ok(WorkerState::Running(_)))
                 });
                 if let Some((_, key, row)) = expected {
                     let Some(dispatch) = row["dispatch"].as_str() else {

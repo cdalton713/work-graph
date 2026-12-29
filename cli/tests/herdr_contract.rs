@@ -55,6 +55,12 @@ fn a_worker_of_an_older_release_stays_the_only_worker() {
 }
 
 #[test]
+fn a_new_worker_starts_only_after_the_worker_of_an_older_release_ended() {
+    herdr_remote("older_worker_stop");
+    herdr_remote("older_worker_stop_here");
+}
+
+#[test]
 fn a_dispatch_after_a_lost_reply_sends_the_first_prompt_one_time() {
     herdr_remote("lost_first_prompt");
     herdr_remote("lost_first_prompt_here");

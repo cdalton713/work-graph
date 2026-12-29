@@ -1,14 +1,10 @@
 //! The commands that a coordinator on another machine runs here through SSH. Each one can run
 //! again after a lost reply: it reads the state of this machine first and repeats no effect.
 use super::mailbox::{
-    self, COORDINATOR, JobFiles, Kind, Mailbox, Message, PROTOCOL_VERSION, PlanCopy, Worker,
+    self, COORDINATOR, JobFiles, Kind, MACHINE_VERSION, Mailbox, Message, PlanCopy, Worker,
     canonical,
 };
-use crate::{
-    automation::machine,
-    host,
-    jobs::{git, worktree},
-};
+use crate::{automation::machine, host, jobs::worktree};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -61,6 +57,7 @@ pub(super) struct WorkerJob {
 pub(super) enum Reply {
     Ready(Receipt),
     Running,
+    Failed(String),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -68,6 +65,50 @@ pub(super) struct Receipt {
     pub path: PathBuf,
     pub head: String,
     pub setup: String,
+}
+
+/// What a git error means. The text of git can show a token in the address of origin, so only
+/// this reason leaves the machine or goes into its log.
+fn reason(error: &str) -> Option<&'static str> {
+    const REPOSITORY: &str = "the server does not show the repository";
+    [
+        ("could not read Username", "it asks for a login"),
+        ("could not read Password", "it asks for a login"),
+        ("Authentication failed", "the server refused the login"),
+        ("Permission denied", "the server refused the SSH key"),
+        ("Host key verification failed", "the host key is not known"),
+        ("epository not found", REPOSITORY),
+        ("' not found", REPOSITORY),
+        ("'origin' does not appear", "the clone has no remote origin"),
+        ("ould not resolve host", "the server name is not known"),
+        ("timed out", "the server did not answer in time"),
+        (
+            "cannot lock ref",
+            "cannot lock ref: another git command runs there or left its lock file",
+        ),
+    ]
+    .iter()
+    .find(|(text, _)| error.contains(text))
+    .map(|(_, reason)| *reason)
+}
+
+/// The coordinator and the worker machine give the same reason and the same repair.
+pub(super) fn no_origin_access(error: &str) -> String {
+    let reason = reason(error).unwrap_or("git ls-remote origin failed");
+    format!(
+        "git on that machine cannot read origin in an SSH session: {reason}. Give its clone access that needs no login, for example an SSH key or a read-only deploy key; a login in the macOS keychain does not work there"
+    )
+}
+
+fn failed(command: &str, dir: &Path, error: &str) -> String {
+    let reason = reason(error).unwrap_or("run it there to see the reason");
+    format!("`{command}` failed in {}: {reason}", dir.display())
+}
+
+/// Run git, and name the command in place of its error text.
+fn git(repo: &Path, args: &[&str]) -> Result<String> {
+    crate::jobs::git(repo, args)
+        .map_err(|error| failed(&format!("git {}", args.join(" ")), repo, &error))
 }
 
 /// The identity of the origin, without a user, a token, or a scheme.
@@ -93,7 +134,7 @@ fn identity(url: &str) -> Option<String> {
     };
     let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
     let host = host.split_once(':').map_or(host, |(host, _)| host);
-    let path = path.trim_matches('/');
+    let path = path.split(['?', '#']).next()?.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     (!host.is_empty() && !host.contains('/') && path.contains('/'))
         .then(|| format!("{host}/{path}").to_lowercase())
@@ -109,12 +150,21 @@ pub(in crate::host) fn command(work: bool) -> Result<()> {
     let version = serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())?["protocol"]
         .as_u64()
         .unwrap_or_default();
-    if version != u64::from(PROTOCOL_VERSION) {
+    if version != u64::from(MACHINE_VERSION) {
         return Err(format!(
-            "mail protocol {version} is not {PROTOCOL_VERSION}: install the same wg on both machines"
+            "machine version {version} is not {MACHINE_VERSION}: install the same wg on both machines"
         ));
     }
-    let envelope: Envelope = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let reply = answer(&text, work);
+    if work {
+        return reply.map(|_| ());
+    }
+    println!("{}", json!(reply.unwrap_or_else(Reply::Failed)));
+    Ok(())
+}
+
+fn answer(text: &str, work: bool) -> Result<Reply> {
+    let envelope: Envelope = serde_json::from_str(text).map_err(|e| e.to_string())?;
     if !envelope.path.is_absolute() || !envelope.job.effort.is_absolute() {
         return Err("the worktree and effort paths must be absolute".into());
     }
@@ -138,10 +188,10 @@ pub(in crate::host) fn command(work: bool) -> Result<()> {
             mailbox::stable_id(&["prepare", &path.to_string_lossy()])
         ));
     if work {
-        return prepare(&envelope, &path, &record);
+        prepare(&envelope, &path, &record)?;
+        return Ok(Reply::Running);
     }
-    println!("{}", json!(wait(&envelope, &text, &record)?));
-    Ok(())
+    wait(&envelope, text, &record)
 }
 
 /// The receipt of a complete preparation. A lost reply gets it again with no new effect.
@@ -168,13 +218,14 @@ fn wait(envelope: &Envelope, text: &str, record: &Path) -> Result<Reply> {
             if let Some(receipt) = ready(&saved, envelope) {
                 return Ok(Reply::Ready(receipt));
             }
-            // An error from before this command can be out of date.
+            // An error from before this command can be out of date, and one of another version
+            // can show text of git.
             if saved["dispatch"] == envelope.job.dispatch
                 && let Some(error) = saved["error"].as_str().map(str::to_owned)
             {
                 saved["error"] = Value::Null;
                 machine::save_state(record, &saved).map_err(|e| e.to_string())?;
-                if started {
+                if started && saved["version"] == MACHINE_VERSION {
                     return Err(error);
                 }
             }
@@ -228,6 +279,7 @@ fn prepare(envelope: &Envelope, path: &Path, record: &Path) -> Result<()> {
         };
         saved = json!({"path":path,"branch":envelope.branch,"dispatch":envelope.job.dispatch,"base":base});
     }
+    saved["version"] = json!(MACHINE_VERSION);
     let mut save = |saved: &Value| machine::save_state(record, saved).map_err(|e| e.to_string());
     match run(envelope, path, &mut saved, &mut save) {
         Ok(receipt) => saved["receipt"] = json!(receipt),
@@ -252,19 +304,19 @@ fn run(
         .filter(|host| host.name() != "orca")
         .ok_or_else(|| format!("unknown worker host {}", job.host))?;
     let repo = canonical(&envelope.repo)?;
-    let identity = origin(&repo)?;
-    if identity != envelope.origin {
+    if origin(&repo)? != envelope.origin {
         return Err(format!(
-            "{} is a clone of {identity}, not of {}",
-            repo.display(),
-            envelope.origin
+            "{} is a clone of another repository: correct its origin, or `repo` of the machine in `herdr_machines`",
+            repo.display()
         ));
     }
     checkout(&repo, envelope, path, saved, save)?;
     let path = canonical(path)?;
     crate::workflow::settings::safe_target(&path, ".wg/").map_err(|e| e.to_string())?;
     if let Some(parent) = &envelope.parent {
-        worktree::track(&path, &envelope.branch, parent)?;
+        worktree::track(&path, &envelope.branch, parent).map_err(|error| {
+            failed(&format!("st branch track --parent {parent}"), &path, &error)
+        })?;
     }
     if envelope.setup && !saved["setup"].is_string() {
         let ran = host.setup_worker(&path, &job.dispatch)?;
@@ -361,12 +413,12 @@ fn checkout(
         ],
     ) {
         return Err(
-            if git(repo, &["ls-remote", "origin", &pushed]).is_ok_and(|found| found.is_empty()) {
-                format!(
+            match crate::jobs::git(repo, &["ls-remote", "origin", &pushed]) {
+                Ok(found) if found.is_empty() => format!(
                     "origin/{base} is missing: push {base} before you place a node above it on another machine"
-                )
-            } else {
-                error
+                ),
+                Ok(_) => error,
+                Err(error) => no_origin_access(&error),
             },
         );
     }
@@ -377,10 +429,10 @@ fn checkout(
             .map_err(|_| format!("{} does not contain origin/{base}", envelope.branch))?;
     }
     if let Some(parent) = &envelope.parent {
-        worktree::fetch_shared_parent(repo, parent)?;
+        local_branch(repo, parent)?;
     }
     if envelope.local_base {
-        worktree::fetch_shared_parent(repo, base)?;
+        local_branch(repo, base)?;
         follow_parent(repo, base)?;
     }
     if existing.is_none() {
@@ -396,6 +448,11 @@ fn checkout(
     }
     saved["base"] = json!(commit);
     save(saved)
+}
+
+fn local_branch(repo: &Path, branch: &str) -> Result<()> {
+    worktree::fetch_shared_parent(repo, branch)
+        .map_err(|error| failed(&format!("git fetch origin {branch}:{branch}"), repo, &error))
 }
 
 /// The worker compares its work with this local branch, so it must be the pushed one.
@@ -583,6 +640,7 @@ mod tests {
             "https://user:token@example.invalid/owner/repo",
             "https://example.invalid/owner/repo.git/",
             "ssh://git@example.invalid:22/owner/repo.git",
+            "https://example.invalid/owner/repo.git?key=token",
         ] {
             assert_eq!(
                 identity(url).as_deref(),

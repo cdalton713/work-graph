@@ -10,8 +10,11 @@ use std::{
 };
 
 pub(crate) const COORDINATOR: &str = "coordinator";
-/// `wg mail version` prints this number. Two machines exchange mail only when it is the same.
+/// The format of a mail body. Mail of a worker that runs during an update keeps it.
 pub(crate) const PROTOCOL_VERSION: u8 = 1;
+/// `wg mail version` prints this number. A worker starts on another machine only when both have
+/// the same one. Change it with the input, the reply, or the errors of `wg host prepare-worker`.
+pub(crate) const MACHINE_VERSION: u8 = 2;
 pub(super) const PROTOCOL: &str =
     include_str!("../../../../skills/work-graph/references/worker-protocol.md");
 pub(super) const FIRST_PROMPT: &str = "wg: new job (work-graph worker protocol). Run wg mail read.";

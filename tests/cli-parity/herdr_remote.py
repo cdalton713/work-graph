@@ -23,6 +23,9 @@ GIT = "/usr/bin/git"
 LABEL, ALIAS = "box-b", "boxb"
 PR_URL = "https://example.invalid/pr/7"
 ORIGIN = "git@example.invalid:owner/app.git"
+NO_ACCESS = "git on that machine cannot read origin in an SSH session"
+SECRET = "SAMPLETOKEN"
+SECRET_ORIGIN = f"https://{SECRET}@example.invalid/owner/app.git?key={SECRET}"
 BRANCH = "wg/sample-local-00-a"
 
 
@@ -170,6 +173,9 @@ def ssh(root, *argv):
     data = sys.stdin.read()
     if command == "wg mail import":
         (root / "last-import").write_text(data)
+    if command == "wg host prepare-worker" and "raw_error" in mode:
+        print(mode["raw_error"], file=sys.stderr)
+        return 2
     if mode.get("cut") and command.startswith(mode["cut"]):
         # The connection breaks before the machine runs the command.
         write(root / "ssh.json", {})
@@ -320,9 +326,9 @@ class Machines:
         assert contains is None or contains in output, (args, contains, output)
         return output
 
-    def worker(self, *args, code=0, contains=None, stdin=None):
+    def worker(self, *args, code=0, contains=None, stdin=None, cwd=None):
         """A command of the worker, in its worktree on the other machine."""
-        result = subprocess.run(["wg", *args], env=self.remote_env, text=True, cwd=self.path,
+        result = subprocess.run(["wg", *args], env=self.remote_env, text=True, cwd=cwd or self.path,
                                 capture_output=True, timeout=30, input=stdin)
         output = result.stdout + result.stderr
         assert result.returncode == code, (args, result.returncode, output)
@@ -428,8 +434,10 @@ def check_refusals(box):
     box.wg(*dispatch, "--machine", "other", code=2, contains="other")
     box.link(down=True)
     box.wg(*dispatch, code=2, contains="wg mail version")
-    box.link(protocol="9")
-    box.wg(*dispatch, code=2, contains="install the same wg on both")
+    for version, repair in (("9", "update wg on this computer"), ("1", "update wg on that machine")):
+        box.link(protocol=version)
+        refused = box.wg(*dispatch, code=2, contains=repair)
+        assert f"machine {LABEL}" in refused, refused
     box.link()
     after = box.effort_files()
     assert after == before, sorted(map(str, after.keys() ^ before.keys()))
@@ -742,6 +750,21 @@ def check_doctor(box):
     box.link(herdr_host="box-c")
     assert "box-c" in doctor()
     box.link()
+    # git in an SSH session has no login for the origin. Nothing asks for one.
+    for address in ("ext::false", SECRET_ORIGIN):
+        box.git(box.repo, "remote", "set-url", "origin", address)
+        failed = doctor()
+        assert failed.startswith("FAIL") and NO_ACCESS in failed and "deploy key" in failed, failed
+        assert SECRET not in failed, failed
+    box.git(box.repo, "remote", "set-url", "origin", ORIGIN)
+    # Without the clone, a key is no repair.
+    moved = box.repo.with_name("moved")
+    box.repo.rename(moved)
+    failed = doctor()
+    assert failed.startswith("FAIL") and "is not a clone" in failed and "`repo`" in failed, failed
+    assert "deploy key" not in failed, failed
+    moved.rename(box.repo)
+    assert doctor().startswith("ok")
 
 
 def check_locks(box):
@@ -1133,6 +1156,29 @@ def restart_spec(box):
 def base_checks(box):
     """Only the base that origin has now can admit a new or an existing worktree."""
     origin = box.root / "origin.git"
+    # git there has the right address, but it cannot read it.
+    hidden = box.root / "hidden.git"
+    origin.rename(hidden)
+    refused = box.dispatch(code=2, contains=NO_ACCESS)
+    assert "deploy key" in refused and not box.path.exists() and not box.starts()
+    hidden.rename(origin)
+    # No output, record or log shows a token from the address of origin.
+    box.git(box.repo, "remote", "set-url", "origin", SECRET_ORIGIN)
+    refused = box.dispatch(code=2, contains=NO_ACCESS)
+    records = [path for path in (box.home / ".local/state/work-graph/prepare").iterdir() if path.is_file()]
+    assert any(NO_ACCESS in path.read_text() for path in records), records
+    assert not any(SECRET in text for text in (refused, *(path.read_text() for path in records)))
+    # The two addresses of a mismatch stay out too, also without a scheme.
+    other = f"https://example.invalid/owner/{SECRET}.git"
+    box.git(box.repo, "remote", "set-url", "origin", other)
+    refused = box.dispatch(code=2, contains="is a clone of another repository")
+    assert SECRET.lower() not in refused.lower() and "owner/app" not in refused, refused
+    assert not any(SECRET.lower() in path.read_text().lower() for path in records)
+    # The error text of a wg that failed in another way does not reach the output.
+    box.link(raw_error=f"fatal: could not read Password for 'https://{SECRET}@example.invalid'")
+    assert SECRET not in box.dispatch(code=2, contains="run wg doctor")
+    box.link()
+    box.git(box.repo, "remote", "set-url", "origin", ORIGIN)
     tip, old = (box.git(origin, "rev-parse", ref) for ref in ("main", "main~1"))
     # The branch exists one commit behind the base. A retry must not accept its worktree.
     box.git(box.repo, "branch", BRANCH, old)
@@ -1157,6 +1203,40 @@ def base_checks(box):
     assert box.git(box.path, "rev-parse", "HEAD") == tip
     assert box.git(box.repo, "rev-parse", "main") == old
     assert box.starts() == 1
+
+
+def other_version(box):
+    """Two versions of wg do no preparation together, in both directions, and a worker that runs keeps its mail."""
+    # The check of release 0.10.0 passes only for the number 1.
+    assert box.worker("mail", "version", cwd=box.home).strip() != "1"
+    prepare = "host", "prepare-worker"
+    refused = box.worker(*prepare, code=2, stdin=json.dumps({"protocol": 1}), cwd=box.home)
+    assert "install the same wg on both machines" in refused
+    records = box.home / ".local/state/work-graph/prepare"
+    assert not records.exists()
+
+    # An update between two tries of a dispatch.
+    box.link(cut="wg host prepare-worker")
+    box.dispatch(code=2)
+    box.ssh_calls()
+    box.link(protocol="1")
+    refused = box.dispatch(code=2, contains="update wg on that machine")
+    assert f"machine {LABEL}" in refused and "wg host prepare-worker" not in box.ssh_calls()
+    assert not records.exists() and not box.starts()
+    box.link()
+    box.dispatch()
+
+    # An update while the worker runs. Its mail goes on.
+    box.worker("mail", "read")
+    box.link(protocol="1")
+    box.pass_()
+    box.settle()
+    box.pass_()
+    job = box.send("Request", "Read the new draft.")
+    box.pass_()
+    box.worker("mail", "read", contains=f".wg/specs/{job}.md")
+    message = read(box.path / f".wg/mail/in/{job}.json")
+    assert message["body"]["protocol"] == 1, message
 
 
 def one_preparation(box):
@@ -1332,6 +1412,8 @@ SEQUENCE = (check_refusals, check_start, check_mail, check_restart, check_done, 
 PARTS = {part.__name__: (part,) for part in (
     lost_start_reply, unreadable_outbox, cancelled_jobs, closed_offline, read_before_close, closed_unread, late_import,
     restart_spec, base_checks, one_preparation, reserved_row, overlapping_dispatch, missing_worktree)} | {"sequence": SEQUENCE}
+
+PARTS["other_version"] = (other_version,)
 
 
 def check(root, binary, settings, part):

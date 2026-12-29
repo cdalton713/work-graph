@@ -4,7 +4,7 @@
 
 Load the `stax` skill for branches and PRs. Skip the Orca skills. Open the plan worktree in your herdr session and run `wg next <plan-dir>`. A replacement coordinator runs the same command to read the saved run rows. Use `run-use` for take-over only in Orca.
 
-When a worker is lost, run `wg host workers <plan-dir>` for the saved bindings. To stop a worker, use `wg host stop <plan-dir> <key>`. Wait for a confirmed stop before you reuse its worktree.
+When a worker is lost, run `wg host workers <plan-dir>` for the saved bindings. To stop a worker, use `wg host stop <plan-dir> <key>`. Wait for a confirmed stop before you reuse its worktree. The job stays open after a stop: close it with `wg done <plan-dir> <key> --failed "<reason>"`.
 
 ## Agent launch arguments
 

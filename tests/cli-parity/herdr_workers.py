@@ -612,6 +612,55 @@ def check(root, binary, settings, part):
             assert len(calls("agent", "start")) == len(starts) + 1
             assert show_job("Use the live agent.") != before["mail_job"]
 
+        def downgrade_steps():
+            """The steps of README "Before you go back to an old release" close all herdr work."""
+            def orca(command, *args):
+                env = {key: value for key, value in fixture.env.items() if not key.startswith("HERDR_")}
+                return subprocess.run([fixture.launcher, command, fixture.core, *args], env=env, text=True,
+                                      cwd=fixture.core, capture_output=True, timeout=20)
+
+            def refused(reason):
+                result = orca("next", "--no-publish")
+                assert result.returncode and "open work on herdr (" in result.stderr, result
+                assert reason in result.stderr, result
+
+            write(config, dict(read(config), tick_roots=[str(fixture.core.parent)]))
+            run("autostart", fixture.core, "--install")
+            # This replayer has no worktree list, which the health installation reads.
+            saved = read(keymap)
+            effort = saved["run"]["hosted"]["herdr"]["effort"]
+            effort["health_automation"] = dict(effort["autostart"], schedule="health")
+            write(keymap, saved)
+            run(*claim)
+            exit_agent()
+            run("host", "stop", fixture.core, "a")
+            assert current()["state"] == "running"
+            refused("row a")
+            run(*settle)
+            assert current()["state"] == "failed"
+            # A job with a result closes with the ID of that result.
+            run(*claim)
+            run(*next_cmd)
+            run("mail", "read", worker=True)
+            run("mail", "done", "Completed.", worker=True)
+            done, = (message["id"] for message in map(read, (fixture.core / ".wg/mail/in").glob("*.json"))
+                     if message["type"] == "worker_done")
+            exit_agent()
+            run("host", "stop", fixture.core, "a")
+            refused("row a")
+            # This fixture has no pull request checks and no attachments, so the receipt has failures.
+            run("done", fixture.core, "a", "--mail", done, code=1)
+            service.errors[:] = [error for error in service.errors if "attachment" not in error]
+            assert "state" not in current()
+            refused("schedule autostart")
+            assert "off" in run("autostart", fixture.core, "--uninstall")
+            refused("schedule health_automation")
+            assert "off" in run("health", fixture.core, "--uninstall")
+            result = orca("autostart", "--uninstall")
+            assert (result.returncode, result.stdout) == (0, "autostart off\n"), result
+            result = orca("next", "--no-publish")
+            assert "open work on herdr" not in result.stderr, result
+
         if part == "session_restart":
             session_restart()
         else:
@@ -620,7 +669,8 @@ def check(root, binary, settings, part):
             {scenario.__name__: scenario for scenario in (
                 adopted_jobs, finish_during_claim, interrupted_restart_lives, finished_restart,
                 replaced_result, prompted_claim, claim_receipt, done_without_mail, result_as_claim,
-                split_tab, repeated_claim, first_start, unreadable_result, closed_follow_up, changed_restart)}[part]()
+                split_tab, repeated_claim, first_start, unreadable_result, closed_follow_up,
+                changed_restart, downgrade_steps)}[part]()
 
     assert not service.errors, service.errors
 

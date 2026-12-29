@@ -641,13 +641,19 @@ limits are in [`host-herdr.md`](skills/work-graph/references/host-herdr.md) "Wor
 Releases before 0.6.0 do not know herdr. Such a release can start a second coordinator or remove a lane worktree
 that is in use. Before you install one, do these steps for each herdr effort:
 
-1. Finish the herdr jobs, or stop them with `wg host stop <plan-dir> <key>`.
-2. Stop the herdr coordinators.
-3. Remove the duties with `wg autostart <plan-dir> --uninstall` and `wg health <plan-dir> --uninstall`, and the
-   sender with `wg agents --uninstall`. Run the `launchctl` command that it prints. Run these commands in herdr.
-4. Remove each Orca autostart of the same efforts: run `wg autostart <plan-dir> --uninstall` in Orca.
+1. In herdr, close each open job:
+   - For a job with a result, run `wg done <plan-dir> <key> --mail <id>`. `wg next <plan-dir>` shows the ID.
+   - For another job, run `wg host stop <plan-dir> <key>`. When it succeeds, the agent has stopped, but the job is
+     still open. Close it with `wg done <plan-dir> <key> --failed "<reason>"`.
+2. In herdr, remove the schedules with `wg autostart <plan-dir> --uninstall` and `wg health <plan-dir> --uninstall`.
+3. Exit the coordinator agent in each herdr pane.
+4. Run `wg agents --uninstall` in herdr, and then the `launchctl` command that it prints. If `wg agents` runs in a
+   pane, stop it there.
+5. In Orca, remove the autostart of the same efforts with `wg autostart <plan-dir> --uninstall`. Orca refuses this
+   command while herdr has an open job or a schedule.
 
-`wg update rollback` refuses until this is done. `wg` cannot check a downgrade that you make in another way, for
+`wg update rollback` to such a release refuses while a job, a schedule, or a coordinator in herdr is open. It does not
+check steps 4 and 5, so do them yourself. `wg` also cannot check a downgrade that you make in another way, for
 example with `WG_UPDATE_PIN` or an older installer.
 
 ## Run the page on this machine

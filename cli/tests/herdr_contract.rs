@@ -101,6 +101,11 @@ fn a_row_changed_during_a_local_restart_lookup_stays_and_stops_the_restart() {
     herdr_workers("changed_restart");
 }
 
+#[test]
+fn the_documented_downgrade_steps_close_all_herdr_work() {
+    herdr_workers("downgrade_steps");
+}
+
 fn herdr_workers(part: &str) {
     run_fixture("herdr_workers.py", &[part]);
 }
@@ -1336,8 +1341,6 @@ fn doctor_reports_herdr_agent_args() {
             .command_for(Path::new(env!("CARGO_BIN_EXE_wg")), "doctor", &dir)
             .arg("doctor")
             .env("WG_UI_URL", "http://127.0.0.1:1")
-            // The name that wg uses when it finds no Orca.
-            .env("ORCA_CLI_COMMAND", "orca")
             .env_remove("LINEAR_API_KEY")
             .env_remove("LINEAR_DEFAULT_API_KEY")
             .output()
@@ -1350,7 +1353,6 @@ fn doctor_reports_herdr_agent_args() {
     )
     .unwrap();
     let output = doctor();
-    assert!(!output.contains("FAIL orca"), "{output}");
     let warning = "warn herdr Codex workers stop at the first git commit in a linked worktree; set agent_args.codex (README Config)";
     assert!(output.lines().any(|line| line == warning), "{output}");
     assert!(
@@ -1377,6 +1379,39 @@ fn doctor_reports_herdr_agent_args() {
         output
             .lines()
             .any(|line| line == "ok herdr agent_args.claude: []"),
+        "{output}"
+    );
+}
+
+#[test]
+fn doctor_needs_orca_only_outside_herdr() {
+    let fixture = Fixture::new();
+    let home = fixture.home.path();
+    let dir = plan(home, "example-core");
+    // This PATH and this home have no Orca, so wg uses the bare name.
+    let tools = home.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let doctor = |in_herdr: bool| {
+        let mut command = fixture.command_for(Path::new(env!("CARGO_BIN_EXE_wg")), "doctor", &dir);
+        command
+            .arg("doctor")
+            .env("WG_UI_URL", "http://127.0.0.1:1")
+            .env("PATH", &tools)
+            .env("ORCA_CLI_COMMAND", "orca")
+            .env_remove("LINEAR_API_KEY")
+            .env_remove("LINEAR_DEFAULT_API_KEY");
+        if in_herdr {
+            command.env("HERDR_ENV", "1");
+        }
+        String::from_utf8(command.output().unwrap().stdout).unwrap()
+    };
+    fs::write(home.join("config.json"), r#"{"tick_roots":[]}"#).unwrap();
+    let output = doctor(false);
+    assert!(output.contains("FAIL orca: orca: "), "{output}");
+    let output = doctor(true);
+    assert!(output.contains("FAIL st: "), "{output}");
+    assert!(
+        !output.lines().any(|line| line.contains(" orca:")),
         "{output}"
     );
 }

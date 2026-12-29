@@ -1052,6 +1052,7 @@ export class LinkHub {
         console.log(`link: ignored a message of unknown type ${logField(text(message.type, 100))} from ${logField(session ?? "(no hello yet)")}`);
         return;
       }
+      // `wg agents` compares this text to know a server without receipts. Do not change it.
       if (!session) return fail("send hello first");
       const sessionId = session;
       if (!this.shared.renew) await edit((room) => {

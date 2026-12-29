@@ -188,28 +188,30 @@ impl Link {
             })
         };
         send(&mut socket, self.frame("agents", &payload))?;
-        // A page that confirms saves says so in its 101 answer and in its first message. That message comes before the
-        // pong, so a pong without it is an older page. No answer at all tells nothing: the rows then go out again.
-        send(&mut socket, Message::Ping(Default::default()))?;
         let poll = payload["replies"] == true;
+        // A page that confirms saves says so in its 101 answer or in its first message. Each other page is known by an
+        // answer after the save: to the reply poll, or to a `state` without `hello`, which each page refuses. A pong
+        // tells nothing, because a proxy can make it.
+        let mut asked = receipts;
+        // The refusal closes the connection, so first give the offer or the reply of the page time to arrive.
+        let ask_at = tokio::time::Instant::now() + Duration::from_secs(if poll { 2 } else { 1 });
         let mut sent = Sent {
             confirmed: false,
             replies: !poll,
         };
-        let mut older = false;
         let mut reply = Value::Null;
-        // An older page can also have no replies. Do not wait long for one.
-        let reply_end = end.min(tokio::time::Instant::now() + Duration::from_secs(2));
-        while !sent.replies || !(sent.confirmed || older) {
-            let until = if older { reply_end } else { end };
+        while !(sent.confirmed && sent.replies) {
+            let until = if asked { end } else { ask_at };
             let frame = self
                 .runtime
                 .block_on(async { tokio::time::timeout_at(until, socket.next()).await });
             let Ok(frame) = frame else {
-                if older {
-                    break;
+                if asked {
+                    return Err("the page did not confirm the agents".into());
                 }
-                return Err("the page did not confirm the agents".into());
+                send(&mut socket, self.frame("state", &json!({})))?;
+                asked = true;
+                continue;
             };
             match frame
                 .ok_or("agents connection closed")?
@@ -222,13 +224,17 @@ impl Link {
                         continue;
                     }
                     match msg["type"].as_str() {
-                        Some("receipts") => receipts = true,
+                        Some("receipts") => {
+                            receipts = true;
+                            asked = true;
+                        }
                         Some("agents-saved") => sent.confirmed = true,
                         Some("agent-reply") => {
                             sent.replies = true;
                             reply = msg["payload"].take();
-                            // An older page answers the poll after the save.
-                            older = !receipts;
+                            if !receipts {
+                                break;
+                            }
                         }
                         _ => (),
                     }
@@ -237,7 +243,7 @@ impl Link {
                     .runtime
                     .block_on(socket.flush())
                     .map_err(|_| "agents pong failed")?,
-                Message::Pong(_) => older = !receipts,
+                Message::Close { reason, .. } if !receipts && reason == "send hello first" => break,
                 Message::Close { .. } => return Err("agents connection closed".into()),
                 _ => (),
             }

@@ -23,7 +23,6 @@ fn agents_connection_exchanges_a_reply_without_registering_a_coordinator() {
             json!({"agents":[],"replies":true,"sender":"s"})
         );
         socket.send(tungstenite::Message::text(json!({"v":1,"project":{"id":"p"},"type":"agent-reply","payload":{"id":"r","body":"fixture"}}).to_string())).unwrap();
-        assert!(socket.read().unwrap().is_ping());
         let second: Value =
             serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(second["type"], "agent-reply-result");
@@ -57,7 +56,23 @@ fn agents_connection_exchanges_a_reply_without_registering_a_coordinator() {
 }
 
 /// Send one empty snapshot to a page that answers with these message types. Each waits first. Then the page closes, or waits.
-/// A type `header` is the offer in the 101 answer. A page that waits answers the ping.
+/// Read to the end. As each page does, refuse a `state` without `hello`, after the messages before it.
+fn refuse_state(socket: &mut tungstenite::WebSocket<std::net::TcpStream>) {
+    while let Ok(message) = socket.read() {
+        if message
+            .to_text()
+            .is_ok_and(|text| text.contains(r#""type":"state""#))
+        {
+            let _ = socket.close(Some(tungstenite::protocol::CloseFrame {
+                code: tungstenite::protocol::frame::coding::CloseCode::Policy,
+                reason: "send hello first".into(),
+            }));
+        }
+    }
+}
+
+/// A type `header` is the offer in the 101 answer. A type `pong` is a pong that a proxy makes. With `close` false the
+/// page stays open: a type `old` at the end refuses the `state` of the sender, and without it the page is silent.
 fn send_to(
     answers: &'static [(u64, &str)],
     close: bool,
@@ -86,8 +101,14 @@ fn send_to(
         socket.read().unwrap();
         for (wait, kind) in answers {
             thread::sleep(Duration::from_millis(*wait));
-            if *kind == "header" {
-                continue;
+            match *kind {
+                "header" => continue,
+                "old" => refuse_state(&mut socket),
+                "pong" => {
+                    let _ = socket.send(tungstenite::Message::Pong(Default::default()));
+                    continue;
+                }
+                _ => (),
             }
             let payload = if *kind == "agent-reply" {
                 Value::Null
@@ -139,9 +160,14 @@ fn agents_are_sent_only_after_the_page_confirms_the_save() {
         thread::spawn(|| send_to(&[(2500, "receipts")], true, false)),
         thread::spawn(|| send_to(&[(0, "receipts")], false, false)),
         thread::spawn(|| send_to(&[(0, "header")], false, false)),
-        // An older page answers only the ping.
-        thread::spawn(|| send_to(&[], false, false)),
-        thread::spawn(|| send_to(&[], false, true)),
+        // An older page saves the rows, and then refuses the `state`.
+        thread::spawn(|| send_to(&[(0, "old")], false, false)),
+        thread::spawn(|| send_to(&[(0, "old")], false, true)),
+        // A proxy answers a ping before the offer of the page arrives. The page then closes without a save.
+        thread::spawn(|| send_to(&[(0, "pong"), (25, "receipts")], true, false)),
+        thread::spawn(|| send_to(&[(0, "pong")], false, false)),
+        // The page refuses the `state` also when it could not save the rows. It said before that it confirms saves.
+        thread::spawn(|| send_to(&[(1300, "receipts"), (0, "old")], false, false)),
     ]
     .map(|case| case.join().unwrap());
     let silent = || Err("the page did not confirm the agents".into());
@@ -152,11 +178,15 @@ fn agents_are_sent_only_after_the_page_confirms_the_save() {
     assert_eq!(cases[4].0, silent());
     assert_eq!(cases[5].0, done(false, true));
     assert_eq!(cases[6].0, done(false, false));
+    assert_eq!(cases[7].0, Err("agents connection closed".into()));
+    assert_eq!(cases[8].0, silent());
+    assert_eq!(cases[9].0, Err("agents connection closed".into()));
     assert!(cases[5].1.ends_with("&receipts=1"));
     assert!(cases[5].2 < Duration::from_secs(2));
 }
 
-/// The default sender (no replies): the page is slow to offer receipts, and does not save the first snapshot.
+/// The default sender (no replies): a proxy answers for the page, the page is slow to offer receipts, and it does not
+/// save the first snapshot.
 #[test]
 fn public_sender_sends_unsaved_rows_again_at_the_next_poll() {
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
@@ -212,6 +242,9 @@ printf '{"result":{"agents":[{"orcaSessionId":"fixture","agent":"codex","state":
                 )
             };
             if offer {
+                socket
+                    .send(tungstenite::Message::Pong(Default::default()))
+                    .unwrap();
                 thread::sleep(Duration::from_millis(2500));
                 socket.send(answer("receipts")).unwrap();
             }
@@ -222,7 +255,7 @@ printf '{"result":{"agents":[{"orcaSessionId":"fixture","agent":"codex","state":
             }
             tx.send(frame["payload"]["agents"][0]["id"].clone())
                 .unwrap();
-            while socket.read().is_ok() {}
+            refuse_state(&mut socket);
         }
     });
     let first = rx.recv_timeout(Duration::from_secs(20));
@@ -307,7 +340,6 @@ esac
         assert_eq!(first["payload"]["agents"][0]["id"], "fixture");
         assert_eq!(first["payload"]["replies"], true);
         socket.send(tungstenite::Message::text(json!({"v":1,"project":{"id":"project"},"type":"agent-reply","payload":{"id":"r","body":"hello","agent":"fixture"}}).to_string())).unwrap();
-        assert!(socket.read().unwrap().is_ping());
         let ack = read(&mut socket);
         assert_eq!(ack["type"], "agent-reply-result");
         assert_eq!(

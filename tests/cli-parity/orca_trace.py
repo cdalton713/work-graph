@@ -314,15 +314,13 @@ class Service:
             reply["type"] = "noop"
         ws_send(h.wfile, reply)
         if SESSION in ids:
-            assert h.rfile.read(6)[:2] == b"\x89\x80"
             self.messages.append(ws_read(h.rfile)["payload"])
-        else:
-            # A page answers the ping and keeps the connection open. If it drops first, wg must send the agents again.
-            with suppress(OSError):
-                if h.rfile.read(1) == b"\x89":
-                    h.wfile.write(b"\x8a\x00")
-                    h.wfile.flush()
-                    h.rfile.read()
+        elif h.rfile.peek(1):
+            # A page refuses a `state` without `hello`. If it only drops the connection, wg must send the agents again.
+            assert ws_read(h.rfile)["type"] == "state"
+            reason = struct.pack("!H", 1008) + b"send hello first"
+            h.wfile.write(bytes([0x88, len(reason)]) + reason)
+            h.wfile.flush()
 
     def post(self, h):
         req = json.loads(h.rfile.read(int(h.headers["Content-Length"])))

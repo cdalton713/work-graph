@@ -1541,12 +1541,10 @@ describe("/api/link over a real socket", () => {
     const sender = async (query = "&receipts=1") => {
       const ws = new WebSocket(`ws://127.0.0.1:${port}/api/link?role=coordinator&workspace=work&project=${A.id}${query}`);
       const inbox: string[] = [];
-      const closed = new Promise((resolve) => ws.once("close", resolve));
+      const closed = new Promise((resolve) => ws.once("close", (code, reason) => { inbox.push(String(reason)); resolve(code); }));
       ws.on("message", (data) => inbox.push((JSON.parse(String(data)) as Envelope).type));
       let offer: unknown;
       ws.once("upgrade", (response) => { offer = response.headers["x-wg-receipts"]; });
-      // The offer comes before the first pong, so a sender does not need a time limit to know an older server.
-      ws.once("pong", () => inbox.push("pong"));
       await new Promise((ok, fail) => { ws.once("open", ok); ws.once("error", fail); });
       expect(offer).toBe(query ? "1" : undefined);
       closers.push(() => ws.close());
@@ -1564,19 +1562,21 @@ describe("/api/link over a real socket", () => {
       save = "later";
       const slow = await sender();
       slow.ws.send(msg("agents", { agents: [{ id: "two" }] }));
-      slow.ws.ping();
-      await vi.waitFor(() => expect(slow.inbox).toEqual(["receipts", "pong"]));
+      // `wg` knows an older server by this refusal without an offer before it. A refusal never comes before the save.
+      slow.ws.send(msg("state", {}));
+      await vi.waitFor(() => expect(slow.inbox).toEqual(["receipts"]));
       save = "now";
       release();
-      await vi.waitFor(() => expect(slow.inbox).toEqual(["receipts", "pong", "agents-saved"]));
+      expect(await slow.closed).toBe(1008);
+      expect(slow.inbox).toEqual(["receipts", "agents-saved", "send hello first"]);
       expect(await rows()).toEqual(["two"]);
 
       const lost = await sender();
-      await vi.waitFor(async () => expect((await state.read(A))?.sockets.size).toBe(3));
+      await vi.waitFor(async () => expect((await state.read(A))?.sockets.size).toBe(2));
       save = "never";
       lost.ws.send(msg("agents", { agents: [] }));
       expect(await lost.closed).toBe(RESTART_CODE);
-      expect(lost.inbox).toEqual(["receipts"]);
+      expect(lost.inbox).toEqual(["receipts", "link unavailable"]);
       expect(await rows()).toEqual(["two"]);
 
       // wg 0.9.7 asks for no receipt. It reads the first message as the answer to its reply poll.

@@ -24,6 +24,8 @@ LABEL, ALIAS = "box-b", "boxb"
 PR_URL = "https://example.invalid/pr/7"
 ORIGIN = "git@example.invalid:owner/app.git"
 NO_ACCESS = "git on that machine cannot read origin in an SSH session"
+SECRET = "SAMPLETOKEN"
+SECRET_ORIGIN = f"https://{SECRET}@example.invalid/owner/app.git?key={SECRET}"
 BRANCH = "wg/sample-local-00-a"
 
 
@@ -744,10 +746,19 @@ def check_doctor(box):
     assert "box-c" in doctor()
     box.link()
     # git in an SSH session has no login for the origin. Nothing asks for one.
-    box.git(box.repo, "remote", "set-url", "origin", "ext::false")
-    failed = doctor()
-    assert failed.startswith("FAIL") and NO_ACCESS in failed and "deploy key" in failed, failed
+    for address in ("ext::false", SECRET_ORIGIN):
+        box.git(box.repo, "remote", "set-url", "origin", address)
+        failed = doctor()
+        assert failed.startswith("FAIL") and NO_ACCESS in failed and "deploy key" in failed, failed
+        assert SECRET not in failed, failed
     box.git(box.repo, "remote", "set-url", "origin", ORIGIN)
+    # Without the clone, a key is no repair.
+    moved = box.repo.with_name("moved")
+    box.repo.rename(moved)
+    failed = doctor()
+    assert failed.startswith("FAIL") and "is not a clone" in failed and "`repo`" in failed, failed
+    assert "deploy key" not in failed, failed
+    moved.rename(box.repo)
     assert doctor().startswith("ok")
 
 
@@ -1146,6 +1157,13 @@ def base_checks(box):
     refused = box.dispatch(code=2, contains=NO_ACCESS)
     assert "deploy key" in refused and not box.path.exists() and not box.starts()
     hidden.rename(origin)
+    # No output, record or log shows a token from the address of origin.
+    box.git(box.repo, "remote", "set-url", "origin", SECRET_ORIGIN)
+    refused = box.dispatch(code=2, contains=NO_ACCESS)
+    records = [path for path in (box.home / ".local/state/work-graph/prepare").iterdir() if path.is_file()]
+    assert any(NO_ACCESS in path.read_text() for path in records), records
+    assert not any(SECRET in text for text in (refused, *(path.read_text() for path in records)))
+    box.git(box.repo, "remote", "set-url", "origin", ORIGIN)
     tip, old = (box.git(origin, "rev-parse", ref) for ref in ("main", "main~1"))
     # The branch exists one commit behind the base. A retry must not accept its worktree.
     box.git(box.repo, "branch", BRANCH, old)

@@ -70,11 +70,45 @@ pub(super) struct Receipt {
     pub setup: String,
 }
 
-/// The coordinator and the worker machine give the same reason and the same repair.
+/// The coordinator and the worker machine give the same reason and the same repair. The text of
+/// git can show a token in the address of origin, so only a known reason leaves this function.
 pub(super) fn no_origin_access(error: &str) -> String {
+    let reason = [
+        ("could not read Username", "it asks for a login"),
+        ("could not read Password", "it asks for a login"),
+        ("Authentication failed", "the server refused the login"),
+        ("Permission denied", "the server refused the SSH key"),
+        ("Host key verification failed", "the host key is not known"),
+        (
+            "epository not found",
+            "the server does not show the repository",
+        ),
+        ("' not found", "the server does not show the repository"),
+        ("'origin' does not appear", "the clone has no remote origin"),
+        ("ould not resolve host", "the server name is not known"),
+        ("timed out", "the server did not answer in time"),
+    ]
+    .iter()
+    .find(|(text, _)| error.contains(text))
+    .map_or("git ls-remote origin failed", |(_, reason)| reason);
     format!(
-        "git on that machine cannot read origin in an SSH session ({error}). Give its clone access that needs no login, for example an SSH key or a read-only deploy key; a login in the macOS keychain does not work there"
+        "git on that machine cannot read origin in an SSH session: {reason}. Give its clone access that needs no login, for example an SSH key or a read-only deploy key; a login in the macOS keychain does not work there"
     )
+}
+
+/// Remove each URL from an error. Its user part or its query can contain a token.
+fn without_urls(error: &str) -> String {
+    error
+        .split_inclusive(char::is_whitespace)
+        .map(|word| {
+            if word.contains("://") {
+                let end = word.trim_end().len();
+                format!("<address>{}", &word[end..])
+            } else {
+                word.to_owned()
+            }
+        })
+        .collect()
 }
 
 /// The identity of the origin, without a user, a token, or a scheme.
@@ -100,7 +134,7 @@ fn identity(url: &str) -> Option<String> {
     };
     let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
     let host = host.split_once(':').map_or(host, |(host, _)| host);
-    let path = path.trim_matches('/');
+    let path = path.split(['?', '#']).next()?.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     (!host.is_empty() && !host.contains('/') && path.contains('/'))
         .then(|| format!("{host}/{path}").to_lowercase())
@@ -239,6 +273,7 @@ fn prepare(envelope: &Envelope, path: &Path, record: &Path) -> Result<()> {
     match run(envelope, path, &mut saved, &mut save) {
         Ok(receipt) => saved["receipt"] = json!(receipt),
         Err(error) => {
+            let error = without_urls(&error);
             eprintln!("{error}");
             saved["error"] = json!(error);
         }
@@ -588,6 +623,7 @@ mod tests {
             "https://user:token@example.invalid/owner/repo",
             "https://example.invalid/owner/repo.git/",
             "ssh://git@example.invalid:22/owner/repo.git",
+            "https://example.invalid/owner/repo.git?key=token",
         ] {
             assert_eq!(
                 identity(url).as_deref(),

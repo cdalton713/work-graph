@@ -208,16 +208,26 @@ pub(in crate::host) fn check_version(
 pub(in crate::host) fn check_origin(machine: &HerdrMachine) -> std::result::Result<(), Failure> {
     let stage = "git ls-remote origin";
     let command = format!(
-        "GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= SSH_ASKPASS_REQUIRE=never git -C {} ls-remote origin HEAD",
+        "LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= SSH_ASKPASS_REQUIRE=never git -C {} ls-remote origin HEAD",
         machine::quote(&machine.repo.to_string_lossy())
     );
     match call(machine, stage, &command, None, DOCTOR_LIMIT, false) {
         Ok(_) => Ok(()),
         Err(failure) if failure.unreachable => Err(failure),
-        Err(failure) => Err(Failure::new(
-            stage,
-            prepare::no_origin_access(&failure.error),
-        )),
+        Err(failure) => {
+            let no_clone = ["cannot change to", "not a git repository"]
+                .iter()
+                .any(|text| failure.error.contains(text));
+            let error = if no_clone {
+                format!(
+                    "{} is not a clone on that machine. Clone the repository there, or correct `repo` of the machine in `herdr_machines`",
+                    machine.repo.display()
+                )
+            } else {
+                prepare::no_origin_access(&failure.error)
+            };
+            Err(Failure::new(stage, error))
+        }
     }
 }
 

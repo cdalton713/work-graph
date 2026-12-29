@@ -50,6 +50,12 @@ export const AGENT_REPLY_NOT_CONFIRMED = "Orca mail delivery was not confirmed";
 export type AgentReplyOutcome = { status: "delivered"; messageId: string } | { status: Exclude<(typeof AGENT_REPLY_STATUSES)[number], "delivered">; reason: string };
 export type AgentReplyResult = Pick<AgentReply, "id" | "agent"> & AgentReplyOutcome;
 export interface ToCoordinator { "agent-reply": AgentReply | null; changed: Changed; answer: Answer; reply: Reply; command: Command }
+export interface ToSender {
+  /** The first message for a sender that asked for receipts (`?receipts=1`): this server sends `agents-saved`. */
+  receipts: Record<string, never>;
+  /** The page has the snapshot. `accepted` false: a newer snapshot or another owner replaced it. */
+  "agents-saved": { accepted: boolean };
+}
 
 // Coordinator → server.
 export interface Hello { plan: string; session: string; host: string; wg: string }

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import type { Envelope } from "../src/lib/link.ts";
 import { emptyRoom, expireRoomAgentReplies, expireReconnectGrace, pruneRoom, roomAccounts, QUEUE_MAX, roomKey as refKey, type RoomRef, type Coordinator, type MemberAccount, type LinkRoom, type LinkRoomState, type PrunedRoom } from "./linkstate.ts";
-import { LINK_PREFIX, type RedisLink } from "./redis.ts";
+import { keepLater, LINK_PREFIX, LinkRoomBusy, RedisCommandFailed, RedisUnavailable, type RedisLink } from "./redis.ts";
 import { ASKS_MAX } from "./store.ts";
 
 // Compare the snapshot before changing it so concurrent acknowledgments preserve other messages.
@@ -30,8 +30,10 @@ local renewed = {}
 for i = 1, #KEYS do
   local page = ARGV[3 + i]
   if page ~= "" then
-    local expiry = redis.call("ZSCORE", KEYS[i], page)
-    if expiry and tonumber(expiry) > now then
+    -- A key of the wrong type breaks only its own room. Each other error ends the renewal.
+    local expiry = redis.pcall("ZSCORE", KEYS[i], page)
+    if type(expiry) == "table" and not string.find(expiry.err, "WRONGTYPE", 1, true) then return expiry end
+    if type(expiry) == "string" and tonumber(expiry) > now then
       redis.call("ZADD", KEYS[i], now + tonumber(ARGV[2]), page)
       redis.call("PEXPIRE", KEYS[i], ARGV[2])
       renewed[#renewed + 1] = i
@@ -43,12 +45,10 @@ for i = 1, #KEYS do
 end
 return renewed
 `;
-const endSession = `
-local expiry = redis.call("GET", KEYS[1])
-if not expiry or tonumber(expiry) < tonumber(ARGV[1]) then
-  redis.call("SET", KEYS[1], ARGV[1], "PX", ARGV[2])
-end
-`;
+
+const BUSY_MS = 2_000;
+/** The most time that one attempt takes from the budget. A longer attempt means that the host suspended the process. */
+const ATTEMPT_MS = 250;
 
 type SavedAccount = Omit<MemberAccount, "coordinators"> & { coordinators: [string, Coordinator][] };
 
@@ -73,6 +73,18 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
   const pageKey = (ref: RoomRef) => pagePrefix + refKey(ref);
   const leaseKey = (roomKey: string, socket: string) => prefix + "socket:" + JSON.stringify([roomKey, socket]);
   const malformed = new Set<string>();
+  const skipMalformed = (item: string) => {
+    if (!malformed.has(item)) console.warn("Redis skipped malformed room", item);
+    malformed.add(item);
+  };
+  /** Null for a key of the wrong type, so that one broken room does not stop a read of all rooms. Each other failure throws. */
+  const unlessWrongType = async <T>(item: string, read: () => Promise<T>): Promise<T | null> => {
+    try { return await read(); } catch (error) {
+      if (!(error instanceof RedisCommandFailed) || error.code !== "WRONGTYPE") throw error;
+      skipMalformed(item);
+      return null;
+    }
+  };
   const load = async (roomKey: string) => {
     const raw = await redis.run((client) => client.get(roomKey));
     if (raw === null) return { raw: "", json: "", room: null, expired: false };
@@ -96,8 +108,7 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
       notifyPresence = notify;
       malformed.delete(roomKey);
     } catch {
-      if (!malformed.has(roomKey)) console.warn("Redis skipped malformed room", roomKey);
-      malformed.add(roomKey);
+      skipMalformed(roomKey);
       return { raw, json, room: null, expired: false, corrupt: true };
     }
     const ids = [...socketIds(room)];
@@ -145,12 +156,27 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
     } while (cursor !== "0");
     return [...keys];
   };
-  const update = async <T>(
+  const turns = new Map<string, Promise<unknown>>();
+  /** The edits of one room take turns in this process, so that only other instances can make an edit try again. */
+  const update = <T>(...args: Parameters<typeof attempt<T>>): Promise<T | null> => {
+    const [roomKey] = args;
+    const turn = (turns.get(roomKey) ?? Promise.resolve()).then(() => attempt(...args), (error) => {
+      // Redis did not answer the edit before this one. Do not add its wait to each edit in the line.
+      if (error instanceof RedisUnavailable && !(error instanceof LinkRoomBusy)) throw error;
+      return attempt(...args);
+    });
+    turns.set(roomKey, turn);
+    const leave = () => { if (turns.get(roomKey) === turn) turns.delete(roomKey); };
+    turn.then(leave, leave);
+    return turn;
+  };
+  async function attempt<T>(
     roomKey: string, ref: RoomRef | null, change: (room: LinkRoom, expired: boolean) => T,
     { prune = false }: { prune?: boolean } = {},
-  ): Promise<T | null> => {
-    const until = performance.now() + 2_000;
+  ): Promise<T | null> {
+    let left = BUSY_MS;
     do {
+      const startedAt = performance.now();
       const { raw, json, room: loaded, expired, storedSeen, corrupt } = await load(roomKey);
       const room = loaded ?? (ref && emptyRoom(ref));
       if (!room) return null;
@@ -180,9 +206,10 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
         return result;
       }
       await new Promise((resolve) => setTimeout(resolve, 5 + Math.random() * 20));
-    } while (performance.now() < until);
-    throw new Error("Redis link room is busy");
-  };
+      left -= Math.min(performance.now() - startedAt, ATTEMPT_MS);
+    } while (left > 0);
+    throw new LinkRoomBusy();
+  }
   const edit = <T>(ref: RoomRef, change: (room: LinkRoom) => T) => update(key(ref), ref, change) as Promise<T>;
   const append = (ref: RoomRef, message: Envelope, answeredAsk?: string) => edit(ref, (room) => {
     if (room.queue.some(({ id }) => id === message.id)) return room;
@@ -221,17 +248,22 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
   };
   return {
     async read(ref) { return withPages(ref, (await load(key(ref))).room); },
-    async rooms() {
-      const [keys, pageKeys] = await Promise.all([roomKeys(), roomKeys(pagePrefix)]);
+    async rooms(of) {
+      const wanted = (id: string) => {
+        if (!of) return true;
+        try { return JSON.parse(id)[2] === of.tenant; } catch { return false; }
+      };
+      const [keys, pageKeys] = await Promise.all([roomPrefix, pagePrefix].map(async (keyPrefix) =>
+        (await roomKeys(keyPrefix)).filter((item) => wanted(item.slice(keyPrefix.length)))));
       const rooms = new Map<string, LinkRoom>();
       await Promise.all(keys.map(async (roomKey) => {
-        const { room } = await load(roomKey);
+        const room = (await unlessWrongType(roomKey, () => load(roomKey)))?.room;
         if (room) rooms.set(refKey(room.ref), room);
       }));
       const ids = new Set([...rooms.keys(), ...pageKeys.map((page) => page.slice(pagePrefix.length))]);
       const cutoff = ids.size ? await pageCutoff() : undefined;
       const snapshots = await Promise.all([...ids].map(async (id) => {
-        const room = rooms.get(id);
+        const room = rooms.get(id) ?? null;
         let ref: RoomRef;
         try {
           const [workspace, project, tenant] = JSON.parse(id);
@@ -239,7 +271,7 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
           if (tenant !== undefined && typeof tenant !== "string") return null;
           ref = { workspace, id: project, ...(tenant !== undefined && { tenant }) };
         } catch { return null; }
-        return withPages(ref, room ?? null, cutoff);
+        return await unlessWrongType(pagePrefix + id, () => withPages(ref, room, cutoff)) ?? room;
       }));
       return snapshots.filter((room) => room !== null);
     },
@@ -282,23 +314,26 @@ export function redisLinkState(redis: RedisLink, prefix = LINK_PREFIX, leaseMs =
       const min = keys.length ? await pageCutoff() : "+inf";
       for (const roomKey of keys) {
         const pageKey = pagePrefix + roomKey.slice(roomPrefix.length);
-        const pages = await redis.run((client) => client.zcount(pageKey, min, "+inf"));
-        const result = await update(roomKey, null, (room, expired) => {
+        // Unknown pages keep the room.
+        const pages = await unlessWrongType(pageKey, () => redis.run((client) => client.zcount(pageKey, min, "+inf")));
+        const result = await unlessWrongType(roomKey, () => update(roomKey, null, (room, expired) => {
           if (!pruneRoom(room, cutoff) && pages === 0) return false;
           const graceExpired = now !== undefined && expireReconnectGrace(room, now);
           const agentReplyExpirations = now === undefined ? [] : expireRoomAgentReplies(room, now);
           if (expired || graceExpired || agentReplyExpirations.length) return { room, agentReplyExpirations };
           return true;
-        }, { prune: true });
+        }, { prune: true }));
         if (result && result !== true) changed.push({ ...result.room, agentReplyExpirations: result.agentReplyExpirations });
       }
       return changed;
     },
     async endSession(id, expiresAt, now) {
-      if (expiresAt > now) await redis.write((client) => client.eval(endSession, 1, prefix + "ended:" + id, expiresAt, expiresAt - now), false);
+      if (expiresAt > now) await redis.write((client) => client.eval(keepLater, 1, prefix + "ended:" + id, expiresAt, expiresAt - now), false);
     },
     sessionExpiry,
     async sessionEnded(id, now) { return (await sessionExpiry(id) ?? 0) > now; },
     async flush() { return true; },
+    // `writeRoom` also counts with this key. A gap in the sequence of the rooms does no harm.
+    nextOrder: () => redis.write((client) => client.incr(prefix + "sequence")),
   };
 }

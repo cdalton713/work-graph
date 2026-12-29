@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { createAccounts } from "./db/accounts.ts";
-import { LinearAccessRefused, LinearError, readLinearTeams } from "./linear.ts";
+import { holdCredential, inSlot, LinearAccessRefused, LinearError, readLinearTeams } from "./linear.ts";
 import { RedisCommandFailed, RedisUnavailable, type RedisLink } from "./redis.ts";
 import { defaultTeamLabels, LinearSignInRequired, revokeLinearToken } from "./linearauth.ts";
+import { DatabaseError } from "./db/sql.ts";
 import type { Session } from "./auth.ts";
 import type { Telemetry, UsageScope } from "./telemetry.ts";
 import type { Tenant } from "./tenants.ts";
@@ -28,6 +29,8 @@ export function accountUsage(account: Account, selected?: Pick<Connection, "work
 type Scope = { accounts: Accounts; tenant: Tenant; session: Session; view?: boolean };
 type Options = {
   runLinear: (tenant: Tenant, workspace: Workspace) => InWorkspace;
+  /** Like `runLinear`, for a credential that is not in a workspace yet. */
+  runInAccount: <T>(tenant: Tenant, run: () => Promise<T>) => Promise<T>;
   access: (c: Context) => Scope | Response | Promise<Scope | Response>;
   redis?: RedisLink;
   prefix: string;
@@ -35,6 +38,10 @@ type Options = {
   pageUrl: string;
   telemetry?: Telemetry | null;
   endSession: (c: Context, session: Session) => Promise<void>;
+  /** The limit of the usage events of one caller: 0, or the ms until the next one. */
+  usageLimit: (caller: string, events?: number) => Promise<number>;
+  /** Record an error that the answer does not explain. */
+  report: (error: Error, c: Context) => void;
   /** Linear OAuth can attach more workspaces (`WG_LINEAR_ATTACH_OAUTH`). Off: the page offers only personal API keys. */
   oauthAttach?: boolean;
 };
@@ -48,23 +55,26 @@ const redisAttempt = `
   local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
   local window = tonumber(ARGV[1])
   redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - window)
-  if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[2]) then
-    local first = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
-    return tonumber(first[2]) + window - now
+  local count = tonumber(ARGV[4])
+  local over = redis.call('ZCARD', KEYS[1]) + count - tonumber(ARGV[2])
+  if over > 0 then
+    local last = redis.call('ZRANGE', KEYS[1], over - 1, over - 1, 'WITHSCORES')
+    return tonumber(last[2]) + window - now
   end
-  redis.call('ZADD', KEYS[1], now, ARGV[3])
+  for i = 1, count do redis.call('ZADD', KEYS[1], now, ARGV[3] .. i) end
   redis.call('PEXPIRE', KEYS[1], window)
   return 0
 `;
 
+/** The ms until the attempts fit in the window, or 0 when it counted them. `count` attempts count together or not at all. */
 export function attemptLimit({ redis, prefix, now }: Pick<Options, "redis" | "prefix" | "now">,
   namespace = "account-key-attempts:", window = windowMs, limit = maxAttempts) {
   const attempts = new Map<string, number[]>();
   let nextPrune = 0;
-  return async (account: string) => {
+  return async (account: string, count = 1) => {
     if (redis) {
       return Number(await redis.write((client) =>
-        client.eval(redisAttempt, 1, prefix + namespace + account, window, limit, randomUUID()), false));
+        client.eval(redisAttempt, 1, prefix + namespace + account, window, limit, randomUUID(), count), false));
     }
     const time = now(), cutoff = time - window;
     if (time >= nextPrune) {
@@ -72,8 +82,9 @@ export function attemptLimit({ redis, prefix, now }: Pick<Options, "redis" | "pr
       nextPrune = time + window;
     }
     const recent = attempts.get(account)?.filter((at) => at > cutoff) ?? [];
-    if (recent.length >= limit) return recent[0] + window - time;
-    attempts.set(account, [...recent, time]);
+    const over = recent.length + count - limit;
+    if (over > 0) return recent[over - 1] + window - time;
+    attempts.set(account, [...recent, ...Array<number>(count).fill(time)]);
     return 0;
   };
 }
@@ -104,19 +115,20 @@ function findConnection(rows: Connection[], id: string) {
   return row;
 }
 
-async function currentTeams(tenant: Tenant, row: Connection) {
+async function currentTeams(tenant: Tenant, row: Connection, runLinear: Options["runLinear"]) {
   const workspace = tenant.workspaces.find(({ id }) => id === row.workspaceId);
   if (!workspace?.key || workspace.needsKey || row.status !== "ok") {
     throw new LinearError("This workspace needs a new credential", 409);
   }
+  const inTenant = runLinear(tenant, workspace);
   let key = workspace.oauthKey ? await workspace.oauthKey() : workspace.key;
   try {
-    return { ...await readLinearTeams(key, row.kind), key };
+    return { ...await inTenant(() => readLinearTeams(key, row.kind, false, row.id)), key };
   } catch (error) {
     if (!(error instanceof LinearError) || error.status !== 401) throw error;
     if (workspace.oauthKey) {
       key = await workspace.oauthKey(key);
-      return { ...await readLinearTeams(key, row.kind), key };
+      return { ...await inTenant(() => readLinearTeams(key, row.kind, false, row.id)), key };
     }
     await workspace.rejectApiKey?.();
     throw new LinearError("Linear refused the workspace key. Replace it in your account.", 409);
@@ -151,17 +163,17 @@ export function accountRoutes(options: Options) {
   routes.use(bodyLimit({ maxSize: 16_384, onError: (c) => c.json({ error: "Request body too large" }, 413) }));
 
   routes.onError((error, c) => {
-    if (error instanceof RedisUnavailable || error instanceof RedisCommandFailed) {
+    if (error instanceof RedisUnavailable || error instanceof RedisCommandFailed || (error instanceof DatabaseError && error.unavailable)) {
       c.header("Retry-After", "1");
       return c.json({ error: "The account service is temporarily unavailable" }, 503);
     }
     if (error instanceof LinearSignInRequired) return c.json({ error: "Sign in with Linear to restore this workspace" }, 409);
     if (error instanceof LinearError) {
       const status = error.status;
-      if (status === 429 && error.retryAfter) c.header("Retry-After", error.retryAfter);
+      if ((status === 429 || status === 503) && error.retryAfter) c.header("Retry-After", error.retryAfter);
       switch (status) {
         case 502: return c.json({ error: error.message }, 502);
-        case 400: case 403: case 404: case 409: case 429: return c.json({ error: error.message }, status);
+        case 400: case 403: case 404: case 409: case 429: case 503: return c.json({ error: error.message }, status);
         case 401: return c.json({ error: "Linear refused the workspace key" }, 400);
       }
     }
@@ -176,18 +188,24 @@ export function accountRoutes(options: Options) {
       case "The workspace credential changed. Try again.": return c.json({ error: error.message }, 409);
       case "The replacement key must belong to the same Linear organization": return c.json({ error: error.message }, 400);
     }
+    options.report(error, c);
     return c.json({ error: "The account request could not be completed" }, 500);
   });
 
-  async function verify(c: Context, account: string) {
+  /** Read the plan of the workspace, within the request limit of the account. */
+  const teamLabels = (tenant: Tenant, key: string, kind: Connection["kind"], connectionId?: string) =>
+    options.runInAccount(tenant, () => inSlot(() => defaultTeamLabels(kind === "oauth" ? `Bearer ${key}` : key,
+      (query, headers) => holdCredential(key, kind, connectionId, query, headers))));
+
+  async function verify(c: Context, tenant: Tenant) {
     const { key } = await body(c);
     if (typeof key !== "string" || !personalKey.test(key)) throw new LinearError("Enter a Linear personal API key", 400);
-    const retry = await attempt(account);
+    const retry = await attempt(tenant.id);
     if (retry > 0) {
       c.header("Retry-After", String(Math.ceil(retry / 1000)));
       throw new LinearError("Too many workspace key attempts. Try again later.", 429);
     }
-    const result = await readLinearTeams(key, "api_key", true);
+    const result = await options.runInAccount(tenant, () => readLinearTeams(key, "api_key", true));
     if (!result.teams.length) throw new LinearError("This key cannot read any Linear teams", 400);
     return { ...result, credential: { kind: "api_key" as const, key } };
   }
@@ -254,23 +272,29 @@ export function accountRoutes(options: Options) {
     }
     const { account, accounts } = c.var;
     const resolve = () => accountUsage(account);
+    // Usage data has one queue for all accounts. One account must not fill it, and it must not fail the request.
+    const emit = async (events: number, send: (usage: Telemetry) => void) => {
+      if (telemetry && await options.usageLimit(account.id, events).catch(() => 1) === 0) send(telemetry);
+    };
     if (name !== undefined || skipped !== undefined) {
       await accounts.setOnboarding(account.id, name, skipped);
-      if (name && !account.nameConfirmed) telemetry?.emit("onboarding_step", { step: "name" }, resolve, account.id);
-      if (skipped && !account.onboardingSkipped) telemetry?.emit("onboarding_skipped", {}, resolve, account.id);
+      if (name && !account.nameConfirmed) await emit(1, (usage) => usage.emit("onboarding_step", { step: "name" }, resolve, account.id));
+      if (skipped && !account.onboardingSkipped) await emit(1, (usage) => usage.emit("onboarding_skipped", {}, resolve, account.id));
     }
     if (telemetry && (step === "workspaces" ||
         (step === "teams" && account.connections.every(({ team }) => !!team)) ||
         (step === "setup" && (await accounts.tokenSummary(account.id)).tokens.length > 0))) {
-      telemetry.emit("onboarding_step", { step }, resolve, account.id);
+      await emit(1, (usage) => usage.emit("onboarding_step", { step }, resolve, account.id));
     }
     if (complete && telemetry && account.nameConfirmed && account.connections.every(({ team }) => !!team)) {
       const { tokens, connected } = await accounts.tokenSummary(account.id);
       if (connected && tokens.length) {
         let claimed: Promise<boolean> | undefined;
         const once = () => claimed ??= accounts.claimOnboardingComplete(account.id);
-        telemetry.emit("onboarding_step", { step: "connect" }, resolve, account.id, once);
-        telemetry.emit("onboarding_complete", {}, resolve, account.id, once);
+        await emit(2, (usage) => {
+          usage.emit("onboarding_step", { step: "connect" }, resolve, account.id, once);
+          usage.emit("onboarding_complete", {}, resolve, account.id, once);
+        });
       }
     }
     return c.json({ ok: true });
@@ -298,12 +322,12 @@ export function accountRoutes(options: Options) {
   });
 
   routes.post("/workspaces", async (c) => {
-    const { accounts, account } = c.var;
-    const { credential, identity, teams } = await verify(c, account.id);
+    const { accounts, account, tenant } = c.var;
+    const { credential, identity, teams } = await verify(c, tenant);
     const { workspaceId, organization, name, ownerName } = identity;
     const id = await accounts.addConnection(account.id, {
       workspaceId, linearOrgId: organization, name, ownerName, credential,
-      team: "", teamLabels: await defaultTeamLabels(credential.key),
+      team: "", teamLabels: await teamLabels(tenant, credential.key, credential.kind),
     });
     const saved = await accounts.readTenant(account.id);
     const connection = findConnection(saved?.connections ?? [], id);
@@ -312,10 +336,10 @@ export function accountRoutes(options: Options) {
   });
 
   routes.put("/workspaces/:id/key", async (c) => {
-    const { accounts, account } = c.var;
+    const { accounts, account, tenant } = c.var;
     const row = findConnection(account.connections, c.req.param("id"));
     if (!row.attached) throw new LinearError("The sign-in workspace uses Linear sign-in", 403);
-    const { credential, identity, teams } = await verify(c, account.id);
+    const { credential, identity, teams } = await verify(c, tenant);
     const displaced = await accounts.replaceCredential(account.id, row.id, credential, {
       ownerName: identity.ownerName, organization: identity.organization, teams: teams.map(({ key }) => key),
     });
@@ -337,11 +361,11 @@ export function accountRoutes(options: Options) {
     }
     let checkedKey: string | undefined;
     if (team !== undefined) {
-      const { teams, key } = await currentTeams(tenant, row);
+      const { teams, key } = await currentTeams(tenant, row, options.runLinear);
       const chosen = teams.find((entry) => entry.key === team);
       if (!chosen) throw new LinearError("The workspace credential cannot read that team", 400);
       // A top-level team holds the projects of a whole group: loading them all exceeds Linear's rate limits.
-      if (!chosen.parent && await defaultTeamLabels(row.kind === "oauth" ? `Bearer ${key}` : key)) {
+      if (!chosen.parent && await teamLabels(tenant, key, row.kind, row.id)) {
         throw new LinearError("Select a sub-team. A top-level team holds too many projects for work-graph.", 400);
       }
       checkedKey = key;
@@ -410,7 +434,7 @@ export function accountRoutes(options: Options) {
 
   routes.get("/workspaces/:id/teams", async (c) => {
     const { tenant, account } = c.var;
-    const { teams } = await currentTeams(tenant, findConnection(account.connections, c.req.param("id")));
+    const { teams } = await currentTeams(tenant, findConnection(account.connections, c.req.param("id")), options.runLinear);
     return c.json({ teams });
   });
 

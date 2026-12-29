@@ -1,7 +1,7 @@
 // One graph for each project, for all tabs. Without it, each open tab loads the full graph from
 // Linear at each poll, with the key that wg and the workers also use (5,000 requests each hour).
 import { createHash } from "node:crypto";
-import { LinearKeyRequired, LinearReadLimited } from "./linear.ts";
+import { LinearKeyRequired, LinearReadLimited, ownerText } from "./linear.ts";
 import { LinearSignInRequired } from "./linearauth.ts";
 import type { GraphData } from "../src/lib/types.ts";
 
@@ -35,6 +35,8 @@ export interface Versioned {
   data: GraphData; version: string;
   /** The refresh failed: this is the last graph that loaded, and `error` says why the refresh failed. */
   stale?: boolean; error?: string;
+  /** The text for the owner of the Linear connection (`ownerText`), when it says more than `error`. */
+  ownerError?: string;
   /** When the stale graph loaded (epoch ms). Set only with `stale`. */
   loadedAt?: number;
   retryAfter?: number;
@@ -124,6 +126,7 @@ export function createGraphCache({ load, changed, changedMany, now = Date.now }:
     const old = last.get(projectId);
     if (!old || now() - old.loadedAt > STALE_MS) throw error;
     const answer: Versioned = { data: old.data, version: old.version, stale: true, error: (error as Error).message, loadedAt: old.loadedAt };
+    if (ownerText(error) !== answer.error) answer.ownerError = ownerText(error);
     if (error instanceof LinearReadLimited) {
       answer.retryAfter = Number(error.remaining());
       answer.endpointOnly = error.endpointOnly;

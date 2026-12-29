@@ -106,16 +106,20 @@ export function usesTeamProjectLabels(plan?: string): boolean {
 }
 
 /** A Business or Enterprise plan: team project labels and sub-teams. False when Linear does not answer. */
-export async function defaultTeamLabels(authorization: string): Promise<boolean> {
+export async function defaultTeamLabels(authorization: string, limited?: (query: string, headers: Headers) => Promise<void>): Promise<boolean> {
+  const query = "query { organization { subscription { type } } }";
   try {
     const response = await fetch("https://api.linear.app/graphql", {
       method: "POST", headers: { Authorization: authorization, "Content-Type": "application/json" },
-      body: JSON.stringify({ query: "query { organization { subscription { type } } }" }),
+      body: JSON.stringify({ query }),
       signal: AbortSignal.timeout(2_000), redirect: "error",
     });
-    if (!response.ok) return false;
-    const { data, errors } = await response.json();
-    return !errors && usesTeamProjectLabels(data?.organization?.subscription?.type);
+    // The body can stop or be no JSON. The status then says enough.
+    const body = await response.json().catch(() => null);
+    if (response.status === 429 || body?.errors?.some?.((e: { extensions?: { code?: string } } | null) => e?.extensions?.code === "RATELIMITED")) {
+      await limited?.(query, response.headers);
+    }
+    return response.ok && !body?.errors && usesTeamProjectLabels(body?.data?.organization?.subscription?.type);
   } catch {
     return false;
   }

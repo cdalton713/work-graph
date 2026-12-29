@@ -234,6 +234,125 @@ databaseSuites((open) => {
     } finally { await t.close(); }
   });
 
+  it("limits the setup steps that one account can put in the shared usage queue", async () => {
+    const t = await setup({
+      DD_API_KEY: "test-key", WG_SESSION_SECRET: auth.secret, WG_TELEMETRY_WORKSPACES: "work",
+    });
+    try {
+      const { cookie } = await t.owner("owner");
+      for (let i = 0; i < 61; i++) {
+        expect((await t.request(root + "/onboarding", cookie, "POST", { step: "workspaces" })).status).toBe(200);
+      }
+      const other = await t.owner("other");
+      expect((await t.request(root + "/onboarding", other.cookie, "POST", { step: "workspaces" })).status).toBe(200);
+      await Promise.all(t.jobs);
+      const sent = t.intake.flatMap((entry) => Array.isArray(entry) ? entry as { message: string; tenant: string }[] : []);
+      const counts = new Map<string, number>();
+      for (const { tenant } of sent) counts.set(tenant, (counts.get(tenant) ?? 0) + 1);
+      expect([...counts.values()]).toEqual([60, 1]);
+    } finally { await t.close(); }
+  });
+
+  it("limits the skip and completion events of one account, and still saves its setup state", async () => {
+    const t = await setup({
+      DD_API_KEY: "test-key", WG_SESSION_SECRET: auth.secret, WG_TELEMETRY_WORKSPACES: "work",
+    });
+    try {
+      const post = async (cookie: string, body: object) =>
+        expect((await t.request(root + "/onboarding", cookie, "POST", body)).status).toBe(200);
+      const events = () => t.intake.flatMap((entry) => Array.isArray(entry) ? entry as { message: string; tenant: string }[] : []);
+      const skips = await t.owner("skips");
+      for (let i = 0; i < 59; i++) await post(skips.cookie, { step: "workspaces" });
+      for (let i = 0; i < 3; i++) {
+        await post(skips.cookie, { skipped: true });
+        expect((await (await t.request(root, skips.cookie)).json()).onboarding.skipped).toBe(true);
+        await post(skips.cookie, { skipped: false });
+      }
+      await post(skips.cookie, { name: true });
+      expect((await (await t.request(root, skips.cookie)).json()).onboarding.name).toBe(true);
+      await Promise.all(t.jobs);
+      expect(events().filter(({ message }) => message === "onboarding_skipped")).toHaveLength(1);
+      expect(events()).toHaveLength(60);
+
+      // One place is left, and a completion needs two: neither of its events goes out, and it is not claimed.
+      const done = await t.owner("done");
+      expect((await t.request(root + "/tokens", done.cookie, "POST", { name: "Coordinator" })).status).toBe(201);
+      await t.sql.query("UPDATE tenants SET name_confirmed = true WHERE id = $1", [done.accountId]);
+      await t.sql.query("UPDATE linear_connections SET team = 'WG' WHERE tenant_id = $1", [done.accountId]);
+      vi.spyOn(t.tenants.accounts, "tokenSummary").mockResolvedValue({ tokens: [{}], connected: true } as never);
+      const claim = vi.spyOn(t.tenants.accounts, "claimOnboardingComplete");
+      for (let i = 0; i < 59; i++) await post(done.cookie, { step: "workspaces" });
+      await post(done.cookie, { complete: true });
+      await Promise.all(t.jobs);
+      expect(claim).not.toHaveBeenCalled();
+      expect(events().filter(({ message }) => message === "onboarding_complete")).toHaveLength(0);
+
+      // With room for both, they go out together, and repeats stop at the limit.
+      const full = await t.owner("full");
+      await t.sql.query("UPDATE tenants SET name_confirmed = true WHERE id = $1", [full.accountId]);
+      await t.sql.query("UPDATE linear_connections SET team = 'WG' WHERE tenant_id = $1", [full.accountId]);
+      for (let i = 0; i < 61; i++) await post(full.cookie, { complete: true });
+      await Promise.all(t.jobs);
+      expect(claim).toHaveBeenCalledTimes(30);
+      expect(events().filter(({ message }) => message === "onboarding_complete")).toHaveLength(1);
+    } finally { await t.close(); }
+  });
+
+  it("says that Linear is away, and keeps the stored key, when a key check gets no answer", async () => {
+    const t = await setup();
+    try {
+      const { cookie } = await t.owner("owner");
+      const first = key(), next = key();
+      t.identities.set(first, { org: "extra", teams: ["WG"] });
+      const added = (await (await t.request(attach, cookie, "POST", { key: first })).json()).connection;
+      const answer = t.fetch.getMockImplementation()!;
+      const checks: [string, string, object?][] = [["POST", attach, { key: next }], ["PUT", `${attach}/${added.id}/key`, { key: next }], ["GET", `${attach}/${added.id}/teams`]];
+      for (const [fail, status, retry] of [
+        [async () => new Response("<html>", { status: 502, headers: { "retry-after": "7" } }), 503, "7"],
+        [async () => { throw new TypeError("fetch failed"); }, 503, "30"],
+        [async () => Response.json({ errors: [{ message: "Slow down", extensions: { code: "RATELIMITED" } }] }, { status: 400, headers: { "retry-after": "9" } }), 429, "9"],
+      ] as const) {
+        t.fetch.mockImplementation(fail);
+        for (const [method, path, body] of checks) {
+          const response = await t.request(path, cookie, method, body);
+          expect([response.status, response.headers.get("retry-after")]).toEqual([status, retry]);
+          expect((await response.json()).error).toMatch(/^Linear (is not available now|limits the requests)/);
+        }
+      }
+      t.fetch.mockImplementation(answer);
+      const { connections } = await (await t.request(root, cookie)).json();
+      expect(connections).toMatchObject([{ status: "ok" }, { id: added.id, status: "ok" }]);
+    } finally { await t.close(); }
+  });
+
+  it("refuses a workspace key from another origin, with no origin, or from a form", async () => {
+    const t = await setup();
+    try {
+      const { cookie } = await t.owner("owner");
+      for (const [name, value] of [["origin", "https://other.example.com"], ["origin", ""], ["content-type", "application/x-www-form-urlencoded"]]) {
+        expect((await t.request(attach, cookie, "POST", { key: key() }, { [name]: value })).status).toBe(403);
+      }
+      expect(t.fetch).not.toHaveBeenCalled();
+    } finally { await t.close(); }
+  });
+
+  it("explains a request for a workspace whose key Linear refused", async () => {
+    const t = await setup();
+    try {
+      const { cookie } = await t.owner("owner");
+      const extra = key();
+      t.identities.set(extra, { org: "extra", teams: ["WG"] });
+      const { connection } = await (await t.request(attach, cookie, "POST", { key: extra })).json();
+      expect((await t.request(`${attach}/${connection.id}`, cookie, "PATCH", { team: "WG" })).status).toBe(200);
+      t.revoked.add(extra);
+      const read = () => t.request("/api/projects/p1/graph", cookie, "GET", undefined, { "x-workspace": "extra" });
+      expect((await read()).status).toBe(401);
+      const next = await read();
+      expect(next.status).toBe(400);
+      expect((await next.json()).error).toBe("Workspace extra is not connected, or Linear refused its key. Check it in Settings.");
+    } finally { await t.close(); }
+  });
+
   it("counts a sign-up once and uses the sign-in workspace for account events", async () => {
     const t = await setup({
       DD_API_KEY: "test-key", WG_SESSION_SECRET: auth.secret, WG_TELEMETRY_WORKSPACES: "work",

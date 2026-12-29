@@ -60,7 +60,8 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
     const sql = { query: count(on.query), transaction: ((run) => on.transaction((tx) => run({ query: count(tx.query) }))) as Database["transaction"] };
     const redis: RedisLink = connectRedis(server.url, prefix + "accounts:");
     await redis.waitReady();
-    const tenants = dbTenants(sql, credentialCrypto(env), { redis, prefix: prefix + "accounts:", linearAuth, cacheScope });
+    // One late answer of Redis turns the cache off for ten seconds. On a busy computer that is a full test, so wait longer.
+    const tenants = dbTenants(sql, credentialCrypto(env), { redis, prefix: prefix + "accounts:", linearAuth, cacheScope, answerMs: 30_000 });
     cleanup.push(() => { tenants.close(); redis.close(); });
     return { tenants, redis };
   }
@@ -68,9 +69,9 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
   /** The instance with its HTTP server and its real timers, on the test's clock. */
   async function page() {
     const { tenants } = await instance();
-    const jobs: Promise<void>[] = [];
+    const jobs = new Set<Promise<void>>();
     const app = createApp({ port: 443, tailnet: null, hosted: { host } }, {
-      team: "", dist: "/unused/", workspaces: [], readOnly: false, linearAuth, tenants, waitUntil: (job) => { jobs.push(job); },
+      team: "", dist: "/unused/", workspaces: [], readOnly: false, linearAuth, tenants, waitUntil: (job) => { jobs.add(job); void job.finally(() => jobs.delete(job)); },
       redisUrl: server.url, redisPrefix: prefix, linkMaxAgeMs: 270_000,
       telemetryEnv: { ADMINS: "ada@example.com", DD_API_KEY: "key", WG_SESSION_SECRET: secret, WG_TELEMETRY_WORKSPACES: "ada" },
     });
@@ -113,7 +114,8 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
       vi.advanceTimersByTime(ms);
       expect(heartbeat.mock.calls.length).toBeGreaterThan(beats);
       await Promise.all([...pings, ...heartbeat.mock.results, ...check.mock.results].map((item) => "value" in item ? item.value : item));
-      await Promise.all(jobs);
+      // The job of a socket ends after its close. Each other job ends now.
+      while (jobs.size > [...sockets].filter((ws) => ws.readyState === WebSocket.OPEN).length) await new Promise((resolve) => setTimeout(resolve, 1));
     };
     return { tenants, app, connect, advance, heartbeat, check };
   }
@@ -457,5 +459,35 @@ describe.skipIf(!testRedis)("Postgres with idle clients", () => {
     await cache.set("schema", "999");
     await migrateOnce(sql, cache);
     expect(sql.transaction).toHaveBeenCalledTimes(2);
+  });
+
+  test("a cold start on the schema of the next release keeps its version in Redis, and accounts work", async () => {
+    const { redis } = await instance();
+    const cache = redisCache(redis, prefix, scope());
+    const sql = { query: db.query, transaction: vi.fn(db.transaction) as Database["transaction"] };
+    await migrateOnce(sql, cache);
+    expect(await cache.get("schema")).toBe("15");
+    const before = await (await instance()).tenants.accounts.signIn(person("ada"), oauth("ada"));
+    await db.query("ALTER TABLE tenants DROP COLUMN send_usage_data");
+    await db.query("INSERT INTO schema_migrations (version) VALUES (16)");
+    // The next release wrote its version, or Redis has no entry, or an entry of an earlier check.
+    for (const [entry, checks] of [["16", 0], ["", 1], ["14", 1]] as const) {
+      vi.mocked(sql.transaction).mockClear();
+      await cache.set("schema", entry);
+      await migrateOnce(sql, cache);
+      expect(sql.transaction).toHaveBeenCalledTimes(checks);
+      expect(await cache.get("schema")).toBe("16");
+    }
+    const { accounts, byId } = (await instance()).tenants;
+    expect((await byId(before))?.id).toBe(before);
+    const grace = await accounts.signIn(person("grace"), oauth("grace"));
+    await accounts.setOnboarding(grace, true, undefined);
+    expect(await db.query("SELECT name_confirmed FROM tenants WHERE id = $1", [grace])).toEqual([{ name_confirmed: true }]);
+    await db.query("INSERT INTO schema_migrations (version) VALUES (17)");
+    for (const entry of ["17", "16.5", "x"]) {
+      await cache.set("schema", entry);
+      await expect(migrateOnce(sql, cache)).rejects.toThrow("Database schema is newer than this server");
+      expect(await cache.get("schema")).toBe(entry);
+    }
   });
 });

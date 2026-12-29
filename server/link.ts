@@ -4,7 +4,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   agentAcceptsReply, agentHostName, agentsFresh, HERDR_AGENT_ID, HOSTED_AGENTS, type AgentReply, type AgentReplyOutcome, type AgentReplyResult, type AgentRow, type AgentsReceipt, type CoordinatorPresence, type Envelope, type FromCoordinator, type Hello, LINK_VERSION,
-  type Presence, type ProjectRef, type ToCoordinator, type ToPage, projectKey, RECYCLE_CODE, RECONNECT_GRACE_MS, RESTART_CODE,
+  type Presence, type ProjectRef, type ToCoordinator, type ToSender, type ToPage, projectKey, RECYCLE_CODE, RECONNECT_GRACE_MS, RESTART_CODE,
 } from "../src/lib/link.ts";
 import type { Site } from "../src/lib/site.ts";
 import type { RoomCounts } from "../src/lib/types.ts";
@@ -13,7 +13,7 @@ import {
   acceptAgentSnapshot, addRoomAccount, appendMessage, expireAgentReplies, replyDeadline, checkLinkTenant, expireReconnectGrace, memoryLinkState, roomAccount, roomAccounts,
   roomKey, type LinkRoom, type LinkRoomState, type RoomRef,
 } from "./linkstate.ts";
-import { RedisCommandFailed, RedisUnavailable } from "./redis.ts";
+import { LinkRoomBusy, RedisCommandFailed, RedisUnavailable } from "./redis.ts";
 import { requestSite } from "./site.ts";
 import { ASKS_MAX, type LinkState as SavedState, type Store } from "./store.ts";
 
@@ -30,6 +30,9 @@ export interface Peer {
 }
 /** The transport waits for each receive to finish before it calls receive again. A pong answers a ping. */
 export interface Connection { receive: (text: string) => Promise<void>; closed: () => Promise<void>; pong: () => void }
+
+/** `receipts`: tell the sender when the page has its snapshot. `order`: the number that this connection got before it opened. */
+export interface SenderOptions { receipts?: boolean; order?: number }
 
 /** How long the page still shows a coordinator that went away. */
 export const GONE_MS = 24 * 60 * 60_000;
@@ -128,7 +131,7 @@ export function stopOnSignals(shutdown: () => Promise<boolean | void>, on: (sign
 }
 
 export const reportLinkError = (error: unknown) => {
-  if (!(error instanceof RedisUnavailable || error instanceof RedisCommandFailed)) console.error("link:", error);
+  if (error instanceof LinkRoomBusy || !(error instanceof RedisUnavailable || error instanceof RedisCommandFailed)) console.error("link:", error);
 };
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -396,6 +399,14 @@ export class LinkHub {
     }
   }
 
+  /** See `LinkRoomState.nextOrder`. */
+  nextOrder(): Promise<number> { return this.shared.nextOrder(); }
+
+  /** The text that tells a sender that this server sends `agents-saved`. */
+  offerReceipts(ref: RoomRef): string {
+    return JSON.stringify(this.envelope<"receipts", ToSender["receipts"]>(ref, "receipts", {}));
+  }
+
   get hasSockets(): boolean { return this.sockets.size > 0; }
 
   hasTenantSockets(tenant?: string) {
@@ -488,11 +499,12 @@ export class LinkHub {
   /**
    * Keep track of an open socket. While the heartbeat runs, a peer with `ping` has a deadline of `DEAD_MS`; each pong
    * sets it again. At the deadline the hub terminates the socket. With the heartbeat stopped, no socket has a deadline.
-   * `closed` runs once, from the transport or from the deadline.
+   * The release runs once, from the transport or from the deadline.
    */
   private track(socket: Socket, closed: (lost: boolean) => Promise<void>): Connection {
     const { peer } = socket;
     let done = false;
+    let release: Promise<void> | undefined;
     const cancelRecycle = Number.isFinite(socket.recycleAt)
       ? this.timers.after(() => this.forSocket(socket, () => this.recycle(socket)), socket.recycleAt - this.now().getTime())
       : undefined;
@@ -508,8 +520,8 @@ export class LinkHub {
         void socket.closed(true).catch(reportLinkError);
       }), this.pongMs);
     };
-    socket.closed = (lost = false) => this.forSocket(socket, async () => {
-      if (done) return;
+    // Each caller waits for the one release, so the transport knows when the last write ended.
+    socket.closed = (lost = false) => release ??= this.forSocket(socket, async () => {
       done = true;
       cancelRecycle?.();
       socket.deadline?.();
@@ -635,7 +647,7 @@ export class LinkHub {
   }
 
   async counts(tenant?: string): Promise<RoomCounts[]> {
-    return (await this.shared.rooms()).filter((room) => room.ref.tenant === tenant).map((r) => ({
+    return (await this.shared.rooms({ tenant })).map((r) => ({
       workspace: r.ref.workspace, project: r.ref.id,
       coordinators: roomAccounts(r).reduce((count, [, account]) => count + [...account.coordinators.values()].filter((c) => c.socket).length, 0),
       pages: [...r.sockets.values()].filter((role) => role === "page").length,
@@ -693,6 +705,13 @@ export class LinkHub {
       const reconnecting = includeGrace && coordinators.some((c) => (c.reconnectUntil ?? 0) > now);
       return reconnecting ? [room.ref] : [];
     });
+  }
+
+  /** Does the first connected coordinator of this project have its socket here? It reads one room. */
+  async owns(ref: RoomRef): Promise<boolean> {
+    const room = await this.shared.read(ref);
+    const first = room && roomAccounts(room).flatMap(([, account]) => [...account.coordinators.values()]).find(({ socket }) => socket)?.socket;
+    return !!first && this.sockets.has(first);
   }
 
   /**
@@ -826,7 +845,7 @@ export class LinkHub {
       });
     });
     try {
-      const rooms = !ref ? (await this.shared.rooms()).filter((room) => room.ref.tenant === tenant) : this.shared.openPage && !member ? [await this.shared.openPage(ref, socket.id)] : await this.shared.edit(ref, (room) => {
+      const rooms = !ref ? await this.shared.rooms({ tenant }) : this.shared.openPage && !member ? [await this.shared.openPage(ref, socket.id)] : await this.shared.edit(ref, (room) => {
         room.sockets.set(socket.id, "page");
         if (member) (room.memberSockets ??= new Map()).set(socket.id, { account: member.account, viewer: !!allows });
         return [room];
@@ -865,7 +884,7 @@ export class LinkHub {
    * `agents` may come before it: a wg command that changed Linear, or `wg agents`, sends them on a short
    * connection that is no coordinator.
    */
-  async joinCoordinator(peer: Peer, ref: RoomRef, member?: LinkMember): Promise<Connection> {
+  async joinCoordinator(peer: Peer, ref: RoomRef, member?: LinkMember, { receipts = false, order }: SenderOptions = {}): Promise<Connection> {
     if (this.closing) return this.refuse(peer);
     const socket = this.socket(peer, ref, "coordinator");
     socket.member = member;
@@ -959,9 +978,11 @@ export class LinkHub {
         const sender = payload.replies === true && (!hosted || payload.release !== true) ? text(payload.sender, 200) : "";
         const now = Date.parse(at);
         const agents = { at, agents: rows, ...(sender && { replies: true as const }) };
+        const snapshotOrder = order ?? await this.shared.nextOrder();
+        order = undefined;
         const updated = await edit((room) => {
           const state = stateOf(room)!;
-          if (!acceptAgentSnapshot(state, payload, now)) return { accepted: false as const, ownerEpoch: state.ownerEpoch ?? 0 };
+          if (!acceptAgentSnapshot(state, payload, now, snapshotOrder)) return { accepted: false as const, ownerEpoch: state.ownerEpoch ?? 0 };
           state.agents = agents;
           state.agentSender = sender;
           const ownerEpoch = state.ownerEpoch ?? 0;
@@ -978,6 +999,7 @@ export class LinkHub {
           return { accepted: true as const, room, reply, expired, ownerEpoch };
         });
         if (!updated) return;
+        if (receipts) this.sendTo(socket, this.envelope<"agents-saved", ToSender["agents-saved"]>(ref, "agents-saved", { accepted: updated.accepted }));
         if (hosted) this.sendTo(socket, this.envelope<typeof HOSTED_AGENTS.receipt, AgentsReceipt>(ref, HOSTED_AGENTS.receipt, {
           ownerEpoch: updated.ownerEpoch, reply: updated.accepted ? updated.reply : null,
         }));
@@ -1037,6 +1059,7 @@ export class LinkHub {
         console.log(`link: ignored a message of unknown type ${logField(text(message.type, 100))} from ${logField(session ?? "(no hello yet)")}`);
         return;
       }
+      // `wg agents` compares this text to know a server without receipts. Do not change it.
       if (!session) return fail("send hello first");
       const sessionId = session;
       if (!this.shared.renew) await edit((room) => {

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { performance } from "node:perf_hooks";
 import type { Redis } from "ioredis";
 
@@ -10,13 +11,65 @@ const PING_WAIT_MS = 500;
 
 export const LINK_PREFIX = "wg:link:";
 
+/** Set each key to a time (ARGV: the time, and the ms until the key expires), but keep a later time that is there. */
+export const keepLater = `
+for _, key in ipairs(KEYS) do
+  local kept = redis.call("GET", key)
+  if not kept or tonumber(kept) < tonumber(ARGV[1]) then
+    redis.call("SET", key, ARGV[1], "PX", ARGV[2])
+  end
+end
+`;
+
 export class RedisUnavailable extends Error {
-  constructor() { super("Redis link unavailable"); }
+  constructor(message = "Redis link unavailable") { super(message); }
+}
+
+/** Other instances changed the room at each attempt. The caller can try again. */
+export class LinkRoomBusy extends RedisUnavailable {
+  constructor() { super("Redis link room is busy"); }
 }
 
 export class RedisCommandFailed extends Error {
-  constructor() { super("Redis command failed"); }
+  /** The error code of Redis, for example `WRONGTYPE`. */
+  readonly code: string;
+  constructor(code = "ReplyError") {
+    super("Redis command failed");
+    this.code = code;
+  }
 }
+
+/** The most time that the reads of one request wait for Redis in all. Then the request uses what this instance knows. */
+const READ_WAIT_MS = 500;
+
+/** The time that a request still has for Redis. Waits at the same time count once. */
+class ReadBudget {
+  private left = READ_WAIT_MS;
+  private active = 0;
+  private since = 0;
+
+  async spend<T>(run: () => Promise<T>): Promise<T> {
+    const now = performance.now();
+    if (!this.active) this.since = now;
+    const left = this.left - (now - this.since);
+    if (left <= 0) throw new RedisUnavailable();
+    this.active++;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([run(), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new RedisUnavailable()), left);
+      })]);
+    } finally {
+      clearTimeout(timer);
+      if (!--this.active) this.left -= performance.now() - this.since;
+    }
+  }
+}
+const readBudget = new AsyncLocalStorage<ReadBudget>();
+/** Give the Redis waits of a request one time budget. */
+export const withReadBudget = <T>(run: () => T): T => readBudget.run(new ReadBudget(), run);
+/** Wait for Redis only while the request has time for it. Outside a request, each wait has the full time. */
+export const spendReadBudget = <T>(run: () => Promise<T>): Promise<T> => (readBudget.getStore() ?? new ReadBudget()).spend(run);
 
 /** How long the link waits for Redis. Tests shorten it. */
 export interface RedisTiming {
@@ -116,11 +169,12 @@ export function connectRedis(url: string, prefix = LINK_PREFIX, changed: (ready:
   const failure = async (client: Redis, error: unknown, sentAt: number, write = false) => {
     if (error instanceof Error && error.name === "ReplyError") {
       const code = /^(?:OOM|READONLY|MOVED|ASK|CROSSSLOT|NOAUTH|NOPERM|WRONGTYPE|LOADING|BUSY)\b/.exec(error.message)?.[0] ?? "ReplyError";
-      if (write) {
+      // A key of the wrong type breaks only its own room. Redis still accepts the other writes.
+      if (write && code !== "WRONGTYPE") {
         refusesWrites = true;
         update("refuses writes", code);
       } else if (!refusesWrites) console.warn("Redis command failed", code);
-      return new RedisCommandFailed();
+      return new RedisCommandFailed(code);
     }
     observePause(performance.now());
     if (sentAt < resumedAt && client.status === "ready" && !stopped) {
@@ -249,6 +303,8 @@ export function connectRedis(url: string, prefix = LINK_PREFIX, changed: (ready:
   };
   return {
     get ready() { return state === "ready"; },
+    /** The connection failed or refuses writes. False for a lazy connection that did not start yet: the first use starts it. */
+    get down() { return stopped || (state !== null && state !== "ready"); },
     get refusesWrites() { return refusesWrites; },
     waitReady,
     run<T>(call: (connection: Redis) => Promise<T>) { return run(call); },

@@ -315,6 +315,12 @@ class Service:
         ws_send(h.wfile, reply)
         if SESSION in ids:
             self.messages.append(ws_read(h.rfile)["payload"])
+        elif h.rfile.peek(1):
+            # A page refuses a `state` without `hello`. If it only drops the connection, wg must send the agents again.
+            assert ws_read(h.rfile)["type"] == "state"
+            reason = struct.pack("!H", 1008) + b"send hello first"
+            h.wfile.write(bytes([0x88, len(reason)]) + reason)
+            h.wfile.flush()
 
     def post(self, h):
         req = json.loads(h.rfile.read(int(h.headers["Content-Length"])))

@@ -12,7 +12,7 @@ import { memoryLinkState } from "./linkstate.ts";
 import { memoryLinkBus, type LinkBus } from "./linkbus.ts";
 import { redisLinkBus } from "./linkbus-redis.ts";
 import { redisLinkState } from "./linkstate-redis.ts";
-import { connectRedis } from "./redis.ts";
+import { connectRedis, LinkRoomBusy } from "./redis.ts";
 import { startLocalRedis, startTestRedis, localRedis, testRedis } from "./testing/redis.ts";
 import { AGENTS_MAX, DEAD_MS, GONE_MS, LinkHub, PING_MS, QUEUE_MAX, RESTART_CODE, SHUTDOWN_MS, type Peer, stopOnSignals, type Timers } from "./link.ts";
 
@@ -1058,7 +1058,7 @@ describe("/api/link over a real socket", () => {
     return { comments, marks, touch: (at: string) => { updatedAt = at; }, writeCard: (body: string) => { card = body; } };
   }
 
-  async function start(clock = { at: Date.now() }, linkTimers?: Timers, shared?: Pick<AppOptions, "linkState" | "linkBus" | "redisUrl" | "redisPrefix" | "redisTiming" | "linkMaxAgeMs">) {
+  async function start(clock = { at: Date.now() }, linkTimers?: Timers, shared?: Pick<AppOptions, "linkState" | "linkBus" | "redisUrl" | "redisPrefix" | "redisTiming" | "linkMaxAgeMs" | "waitUntil">) {
     const rules: Rules = { port: 0, tailnet: null };
     const app = createApp(rules, { team: "CD", dist: "/nonexistent/", workspaces: [{ id: "work", name: "Work", team: "CD", key: process.env.LINEAR_API_KEY ?? "", teamLabels: true }], watchMs: 0, now: () => clock.at, linkTimers, ...shared });
     const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
@@ -1480,6 +1480,112 @@ describe("/api/link over a real socket", () => {
     } finally {
       log.mockRestore();
     }
+  });
+
+  it("keeps the function awake until the write of the last close ends", async () => {
+    fakeLinear("WG");
+    const state = memoryLinkState();
+    const jobs: { ended: boolean }[] = [];
+    let closing = false, write = () => {};
+    const { app, port } = await start(undefined, undefined, {
+      waitUntil: (work) => { const job = { ended: false }; jobs.push(job); void work.then(() => { job.ended = true; }); },
+      linkState: { ...state, async edit(ref, change) {
+        if (closing) await new Promise<void>((resolve) => { write = resolve; });
+        return state.edit(ref, change);
+      } },
+    });
+    const { ws } = await coordinator(port, A.id);
+    await vi.waitFor(async () => expect((await app.link.hub.presence(A)).coordinators).toMatchObject([{ connected: true }]));
+    // The job is registered while the request is open: a job of the close event could come too late for the host.
+    expect(jobs).toEqual([{ ended: false }]);
+    closing = true;
+    ws.close();
+    await vi.waitFor(() => expect(app.link.hub.hasSockets).toBe(false));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(jobs).toEqual([{ ended: false }]);
+    write();
+    await vi.waitFor(() => expect(jobs).toEqual([{ ended: true }]));
+    expect((await app.link.hub.presence(A)).coordinators).toMatchObject([{ connected: false }]);
+  });
+
+  it("closes a socket for a reconnect when the room does not take its message", async () => {
+    fakeLinear("WG");
+    const state = memoryLinkState();
+    let busy = false;
+    const { app, port } = await start(undefined, undefined, {
+      linkState: { ...state, setAsks: async (...args) => { if (busy) throw new LinkRoomBusy(); return state.setAsks(...args); } },
+    });
+    const { ws } = await coordinator(port, A.id);
+    await vi.waitFor(async () => expect((await app.link.hub.presence(A)).coordinators).toMatchObject([{ connected: true }]));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      busy = true;
+      const closed = new Promise((resolve) => ws.once("close", resolve));
+      ws.send(msg("asks", { asks: [] }));
+      expect(await closed).toBe(RESTART_CODE);
+      expect(error).toHaveBeenCalledWith("link:", expect.any(LinkRoomBusy));
+    } finally { error.mockRestore(); }
+  });
+
+  it("confirms agents only after the save, and only to a sender that asks for it", async () => {
+    fakeLinear("WG");
+    const state = memoryLinkState();
+    let save: "now" | "later" | "never" = "now", release = () => {};
+    const edit: typeof state.edit = async (ref, change) => {
+      if (save === "never") throw new LinkRoomBusy();
+      if (save === "later") await new Promise<void>((resolve) => { release = resolve; });
+      return state.edit(ref, change);
+    };
+    const { port } = await start(undefined, undefined, { linkState: { ...state, edit,
+      editExisting: async (ref, change) => { if (save === "never") throw new LinkRoomBusy(); return state.editExisting(ref, change); } } });
+    const sender = async (query = "&receipts=1") => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/link?role=coordinator&workspace=work&project=${A.id}${query}`);
+      const inbox: string[] = [];
+      const closed = new Promise((resolve) => ws.once("close", (code, reason) => { inbox.push(String(reason)); resolve(code); }));
+      ws.on("message", (data) => inbox.push((JSON.parse(String(data)) as Envelope).type));
+      let offer: unknown;
+      ws.once("upgrade", (response) => { offer = response.headers["x-wg-receipts"]; });
+      await new Promise((ok, fail) => { ws.once("open", ok); ws.once("error", fail); });
+      expect(offer).toBe(query ? "1" : undefined);
+      closers.push(() => ws.close());
+      return { ws, inbox, closed };
+    };
+    const rows = async () => (await state.read(A))?.agents?.agents.map(({ id }) => id);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const first = await sender();
+      first.ws.send(msg("agents", { agents: [{ id: "one" }] }));
+      await vi.waitFor(() => expect(first.inbox).toEqual(["receipts", "agents-saved"]));
+      expect(await rows()).toEqual(["one"]);
+
+      // The room is busy from the join on: the offer comes at once, and the receipt only after the save.
+      save = "later";
+      const slow = await sender();
+      slow.ws.send(msg("agents", { agents: [{ id: "two" }] }));
+      // `wg` knows an older server by this refusal without an offer before it. A refusal never comes before the save.
+      slow.ws.send(msg("state", {}));
+      await vi.waitFor(() => expect(slow.inbox).toEqual(["receipts"]));
+      save = "now";
+      release();
+      expect(await slow.closed).toBe(1008);
+      expect(slow.inbox).toEqual(["receipts", "agents-saved", "send hello first"]);
+      expect(await rows()).toEqual(["two"]);
+
+      const lost = await sender();
+      await vi.waitFor(async () => expect((await state.read(A))?.sockets.size).toBe(2));
+      save = "never";
+      lost.ws.send(msg("agents", { agents: [] }));
+      expect(await lost.closed).toBe(RESTART_CODE);
+      expect(lost.inbox).toEqual(["receipts", "link unavailable"]);
+      expect(await rows()).toEqual(["two"]);
+
+      // wg 0.9.7 asks for no receipt. It reads the first message as the answer to its reply poll.
+      save = "now";
+      const old = await sender("");
+      old.ws.send(msg("agents", { agents: [{ id: "three" }], replies: true, sender: "s" }));
+      await vi.waitFor(() => expect(old.inbox).toEqual(["agent-reply"]));
+      expect(await rows()).toEqual(["three"]);
+    } finally { save = "now"; release(); error.mockRestore(); }
   });
 
   it("accepts a queued command when its delivery fails and the coordinator reads the queue again", async () => {

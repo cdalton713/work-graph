@@ -98,6 +98,16 @@ export function linkStateContract(factory: () => StatePair | Promise<StatePair>)
     expect(await b.read(ref)).toMatchObject({ sockets: new Map([["waiting", "coordinator"]]) });
   });
 
+  it("lists only the rooms of one tenant, or of the config installation", async () => {
+    const { a, b } = pair;
+    const own = { ...ref, tenant: "ada" }, other = { ...ref, tenant: "grace" };
+    for (const room of [ref, own, other]) await a.append(room, message("queued"));
+    const refs = async (of?: { tenant?: string }) => (await b.rooms(of)).map((room) => room.ref);
+    expect(await refs({ tenant: "ada" })).toEqual([own]);
+    expect(await refs({ tenant: undefined })).toEqual([ref]);
+    expect(await refs()).toHaveLength(3);
+  });
+
   it("flushes successfully and leaves the queued messages available", async () => {
     const { a, b } = pair;
     expect(await a.flush()).toBe(true);

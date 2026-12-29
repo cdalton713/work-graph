@@ -369,9 +369,10 @@ pub(super) fn run(args: &Agents) -> Result<u8> {
                         if enabled {
                             payload["sender"] = json!(session);
                         }
-                        if !link
-                            .send_agents(payload, |reply| host.deliver_page_reply(&effort, reply))?
-                        {
+                        let sent = link.send_agents(payload, |reply| {
+                            host.deliver_page_reply(&effort, reply)
+                        })?;
+                        if !sent.replies {
                             unsupported.insert(endpoint);
                         }
                         activity::record_send(dir)?;
@@ -386,6 +387,7 @@ pub(super) fn run(args: &Agents) -> Result<u8> {
                             }
                         }
                         Err(e) => {
+                            beat.failed();
                             let (start, warned) =
                                 failures.entry(dir.into()).or_insert((now, false));
                             if args.once || (!*warned && start.elapsed() > Duration::from_secs(60))

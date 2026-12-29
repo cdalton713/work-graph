@@ -95,7 +95,8 @@ export const noCache: Cache = {
   set: async () => {},
 };
 
-export function redisCache(redis: RedisLink, prefix: string, { database, environment, name }: CacheScope, now: () => number = Date.now): Cache {
+export function redisCache(redis: RedisLink, prefix: string, { database, environment, name }: CacheScope,
+  now: () => number = Date.now, answerMs = ANSWER_MS): Cache {
   // Change the number when the form of a stored answer changes: two releases can run at the same time.
   const answer = (key: string) => `${prefix}db:${database}:answer:1:${JSON.stringify([environment, name])}:${key}`;
   // Postgres accepts an account ID in any case.
@@ -110,7 +111,7 @@ export function redisCache(redis: RedisLink, prefix: string, { database, environ
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const result = await Promise.race([redis.run(call), new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("Redis did not answer in time")), ANSWER_MS);
+        timer = setTimeout(() => reject(new Error("Redis did not answer in time")), answerMs);
       })]);
       return { result };
     } catch {

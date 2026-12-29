@@ -61,7 +61,8 @@ it.skipIf(!localRedis).each([false, true])("reconnects a silent subscriber (proc
     await new Promise<void>((resolve) => proxy.close(() => resolve()));
     await server.close();
   }
-});
+  // The waits in this test can take more than the default 5 s together. Each one has its own limit.
+}, 20_000);
 
 it.skipIf(!localRedis)("keeps the link unavailable without reconnecting when Redis denies SUBSCRIBE", async () => {
   const server = await startLocalRedis();

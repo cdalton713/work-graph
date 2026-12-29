@@ -42,12 +42,13 @@ import { isAutonomy } from "../src/lib/autonomy.ts";
 import { validateAgents } from "../src/lib/agents.ts";
 import { HOLD_EVERY_DEFAULT } from "../src/lib/hold.ts";
 import { isReviewEffort } from "../src/lib/review.ts";
-import { boardRead, NeedsLinearAccess, sharedLinear, LinearReadLimited, LinearError, LinearKeyRequired, LinearReconnectRequired, addComment, gql, linearBudget, linearCache, createLinearCache, changedProjects, changedSince, closeProject, listComments, listProjects, waitingIssues, loadGraph, markAnswered, readProject, readLinearTeams, setAutonomy, setHold, setPaused, setPlanReview, setReviewEffort, setShared, updateIssue } from "./linear.ts";
+import { boardRead, NeedsLinearAccess, sharedLinear, LinearReadLimited, LinearError, LinearKeyRequired, LinearReconnectRequired, addComment, gql, linearBudget, linearCache, createLinearCache, accountSlots, ownerText, changedProjects, changedSince, closeProject, listComments, listProjects, waitingIssues, loadGraph, markAnswered, readProject, readLinearTeams, setAutonomy, setHold, setPaused, setPlanReview, setReviewEffort, setShared, updateIssue } from "./linear.ts";
 import { type Connection, type LinkMember, LinkHub, LinkRoomFull, QUEUE_MAX, RECONNECT_GRACE_MS, RESTART_CODE, realTimers as realLinkTimers, reportLinkError, type Timers } from "./link.ts";
 import type { LinkBus } from "./linkbus.ts";
 import { redisLinkBus } from "./linkbus-redis.ts";
 import { redisLinkState } from "./linkstate-redis.ts";
-import { connectRedis, LINK_PREFIX, RedisCommandFailed, RedisUnavailable, type RedisTiming } from "./redis.ts";
+import { redisCooldowns } from "./linearcooldown.ts";
+import { connectRedis, LINK_PREFIX, RedisCommandFailed, RedisUnavailable, spendReadBudget, withReadBudget, type RedisTiming } from "./redis.ts";
 import { checkLinkTenant, memoryLinkState, roomAccount, roomAccounts, roomKey, type LinkRoomState, type RoomRef } from "./linkstate.ts";
 import { fileStore, isInside, type Store } from "./store.ts";
 import { linearWorkspace, type Workspace } from "./workspaces.ts";
@@ -317,6 +318,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   const started = clock();
   const contract = contractHash(contractFile);
   const app = new Hono();
+  app.use((_c, next) => withReadBudget(next));
   // A refused upgrade keeps the `Retry-After` of its answer (`injectRetryAfter`).
   app.use(async (c, next) => {
     await next();
@@ -448,17 +450,23 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       return c.json(viewAnswer(admin.session, null));
     });
   }
-  const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
+  const { injectWebSocket, upgradeWebSocket, wss } = createNodeWebSocket({ app });
+  // The 101 answer tells a sender that this server confirms each save (`agents-saved`). A proxy can remove the header,
+  // so the first message of the socket tells it too.
+  wss.on("headers", (headers, request) => {
+    if (/[?&]receipts=1(?:&|$)/.test(request.url ?? "")) headers.push("X-WG-Receipts: 1");
+  });
   type CachedList = { at: number; list: ProjectList | null; limits?: Map<string, LinearReadLimited> };
   const newList = (): CachedList => ({ at: 0, list: null });
   // Tenant contexts on this host may use the same credential.
   const readDeadlines = new Map<string, number>();
+  const slots = accountSlots();
   const newState = (tenant: Tenant) => ({
     site: siteOf(tenant),
     waiting: new Map<string, ReturnType<typeof createGraphCache>>(),
     viewerWaiting: new Map<string, ReturnType<typeof createGraphCache>>(),
     graphs: new Map<string, ReturnType<typeof createGraphCache>>(),
-    linear: createLinearCache(readDeadlines),
+    linear: createLinearCache(readDeadlines, cooldowns, slots(tenant.id)),
     names: newList(), sharedNames: newList(),
     lists: { started: 0, stored: 0, pending: new Map<boolean, Promise<ProjectList>>() },
     sharedRefresh: undefined as Promise<ProjectList> | undefined,
@@ -529,6 +537,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       void requestSite.run(installationSite, flushLogouts);
     } else if (hub.hasSockets) hub.restartSockets();
   }, readOnly, () => hub.hasSockets, redisTiming) : null;
+  const cooldowns = redis ? redisCooldowns(redis, linkPrefix ?? LINK_PREFIX, clock) : undefined;
   const eventLimit = attemptLimit({ redis: redis ?? undefined, prefix: linkPrefix ?? LINK_PREFIX, now: clock }, "usage-events:", 60_000, 60);
   const projectDays = new Set<string>();
   let lastProjectDay = -1;
@@ -624,14 +633,8 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (clock() >= session.expiresAt || (ended.get(session.id) ?? 0) > clock()) return false;
     if (!redis || !allowOffline) return !await lookupSession(session);
     const unavailable = Symbol();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<typeof unavailable>((resolve) => { timer = setTimeout(() => resolve(unavailable), 500); });
-    try {
-      const result = await Promise.race([linkRead<boolean | typeof unavailable>(() => lookupSession(session), unavailable), deadline]);
-      return result === unavailable ? (ended.get(session.id) ?? 0) <= clock() : !result;
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    const result = await linkRead<boolean | typeof unavailable>(() => spendReadBudget(() => lookupSession(session)), unavailable);
+    return result === unavailable ? (ended.get(session.id) ?? 0) <= clock() : !result;
   };
   const signOut = async (session: Session) => {
     rememberEnded(session.id, session.expiresAt);
@@ -950,7 +953,9 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (!(await storage.list(account)).some(device => deviceId(device.endpoint) === id)) return c.json({ error: "Device not found" }, 404);
     return schedulePush(c, storage, account, { device: id });
   }));
-  const unknownWorkspace = (id: string) => ({ error: `workspace ${id} is not configured` });
+  // A workspace whose key Linear refused is not in the account's list, so the text names that cause too.
+  const unknownWorkspace = (id: string) => ({ error: tenants
+    ? `Workspace ${id} is not connected, or Linear refused its key. Check it in Settings.` : `workspace ${id} is not configured` });
   const isAgentReply = (path: string) => /^\/api\/projects\/[^/]+\/agents\/[^/]+\/reply\/?$/.test(path);
   app.use(async (c, next) => {
     const id = c.req.header("x-workspace");
@@ -991,7 +996,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     const writer = account.workspaces.find((w) => w.organizationId === entry.workspace.organizationId && !w.needsKey);
     await dropIdle(entry.owner.id);
     await runInTenant(entry.owner, () => linearWorkspace.run(entry.workspace, () =>
-      sharedScope.run({ ...entry, member: linkMember(entry, account), coordinator }, () => sharedLinear.run({ projectId: entry.projectId, writer }, next))), lookupRevision);
+      sharedScope.run({ ...entry, member: linkMember(entry, account), coordinator }, () => sharedLinear.run({ projectId: entry.projectId, writer, slot: slots(account.id) }, next))), lookupRevision);
   });
   if (!accountStore) {
     const missing = (c: Context) => c.json({ error: "Project access not found" }, 404);
@@ -1000,7 +1005,11 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     app.post("/api/projects/:id/members/:member/access", missing);
   }
   const creationEnabled = process.env.WG_CREATE_PROJECTS === "1";
-  const api = new Hono<{ Variables: { viewer: boolean; creationActor?: string; caller?: string } }>();
+  const api = new Hono<{ Variables: {
+    viewer: boolean; creationActor?: string; caller?: string;
+    /** The reader owns the Linear connections of this request, so an error can show Linear's text. */
+    ownLinear?: boolean;
+  } }>();
   // HEAD runs the GET route, so it is a board read too: it honors the Linear cooldown of the credential.
   api.use((c, next) => boardRead.run((c.req.method === "GET" || c.req.method === "HEAD") && /^\/api\/(?:projects|overview|projects\/[^/]+\/(?:graph|confirm)|issues\/[^/]+\/comments)$/.test(c.req.path), next));
   // The API can change Linear with the user's key. Accept only this page as the caller.
@@ -1074,14 +1083,15 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (tenants && tokenTenant) { checkLinkTenant(tokenTenant.id); firstConnection(tokenTenant); }
     const listsWorkspaces = read && /^\/api\/(status|projects|overview)$/.test(c.req.path);
     const selected = listsWorkspaces ? undefined : header("x-workspace");
-    const id = selected || tenant.workspaces[0]?.id;
+    const id = selected || siteOf(tenant, viewer && !tokenTenant).defaultWorkspace;
     const workspace = tenant.workspaces.find((w) => w.id === id);
     if (viewer && !tokenTenant && !listsWorkspaces && workspace?.attached) return c.json({ error: "Workspace not found" }, 404);
     if (workspace?.needsKey) throw new LinearSignInRequired();
     if (!workspace && (selected || !listsWorkspaces)) {
-      return c.json({ error: `workspace ${id ?? "default"} is not configured` }, 400);
+      return c.json(unknownWorkspace(id), 400);
     }
     c.set("viewer", tenants && tokenTenant ? readOnly : viewer);
+    c.set("ownLinear", !viewer && !view);
     await dropIdle(tenant.id);
     await runInTenant(tenant, () => workspace ? linearWorkspace.run(workspace, next) : next(), lookupRevision);
   });
@@ -1309,7 +1319,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
         } catch (error) {
           if (error instanceof LinearReadLimited) recordLimit(p.workspace, error.globalRetryAfter);
           summaries.push({ workspace: p.workspace, id: p.id, planned: 0, done: 0, counts: [], you: [], running: 0, review: 0, ready: 0,
-            effort: null, freshness: null, updatedAt: null, error: (error as Error).message });
+            effort: null, freshness: null, updatedAt: null, error: c.var.ownLinear && !entry ? ownerText(error) : (error as Error).message });
         }
       }
     };
@@ -1358,7 +1368,6 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
   api.get("/projects/:id/confirm", async (c) => {
     c.header("Cache-Control", "no-store");
     const id = c.req.param("id");
-    const workspaceKey = createHash("sha256").update(JSON.stringify([scope().tenant.id, linearWorkspace.getStore()!.id])).digest("hex");
     const callerKey = createHash("sha256").update(JSON.stringify([scope().tenant.id, linearWorkspace.getStore()!.id, c.var.caller ?? null])).digest("hex");
     const wait = await confirmLimit(callerKey);
     if (wait > 0) {
@@ -1366,27 +1375,8 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       error.retryAfter = String(Math.max(1, Math.ceil(wait / 1000)));
       throw error;
     }
-    // The cooldown of the credential after a rate limit, for all instances: each one also keeps its own (`boardRead`).
-    const cooldownKey = (linkPrefix ?? LINK_PREFIX) + "project-check-cooldown:" + workspaceKey;
-    if (redis) {
-      const left = Number(await redis.write((client) => client.pttl(cooldownKey), false));
-      if (left > 0) {
-        const error = new LinearError("Linear rate limit", 429);
-        error.retryAfter = String(Math.ceil(left / 1000));
-        throw error;
-      }
-    }
     if (c.var.viewer) await sharedProject(id);
-    let project;
-    try {
-      project = await readProject(id);
-    } catch (error) {
-      if (redis && error instanceof LinearReadLimited) {
-        const left = Math.max(1, Number(error.remaining())) * 1000;
-        await redis.write((client) => client.set(cooldownKey, "1", "PX", left), false).catch(() => {});
-      }
-      throw error;
-    }
+    const project = await readProject(id);
     if (project.id !== id) throw new LinearError("project not found", 404);
     return c.json({ ...project, workspace: linearWorkspace.getStore()!.id });
   });
@@ -1399,7 +1389,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     // The viewer gets the error of the refresh in its place: an issue of the older graph can be in another project
     // now. A graph in memory can still have an issue that left the project, until its full reload (`FULL_MS`):
     // the check for changes does not see an issue that is in the project no more.
-    const { data, version: graphVersion, stale, error, loadedAt, retryAfter, endpointOnly, globalRetryAfter } = await graphs().get(c.req.param("id"), { fresh: viewer || !!shared });
+    const { data, version: graphVersion, stale, error, ownerError, loadedAt, retryAfter, endpointOnly, globalRetryAfter } = await graphs().get(c.req.param("id"), { fresh: viewer || !!shared });
     const waitNames = await waitNamesFor(scope().tenant, linearWorkspace.getStore()!, c.req.param("id"));
     const version = waitNames ? `${graphVersion}:${createHash("sha256").update(JSON.stringify(waitNames)).digest("hex")}` : graphVersion;
     if (endpointOnly) {
@@ -1408,7 +1398,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     }
     if (retryAfter !== undefined) c.header("Retry-After", String(retryAfter));
     if (!stale && c.req.query("have") === version) return c.body(null, 204);
-    return c.json({ ...shown(data, viewer || !!shared), ...(waitNames && { waitNames }), version, workspace: shared?.id ?? linearWorkspace.getStore()!.id, ...(stale ? { stale, error, loadedAt } : {}) });
+    return c.json({ ...shown(data, viewer || !!shared), ...(waitNames && { waitNames }), version, workspace: shared?.id ?? linearWorkspace.getStore()!.id, ...(stale ? { stale, error: (c.var.ownLinear && ownerError) || error, loadedAt } : {}) });
   });
   api.post("/projects/:id/agents/:agent/reply", async (c) => {
     const input = await json(c.req.json<{ body?: unknown } | null>());
@@ -1679,7 +1669,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     const membership = role === "page" ? await directory.fromSession(session) : null;
     const account = tokenTenant ?? membership?.tenant ?? (!tenants ? await directory.byId(CONFIG_TENANT_ID) : null);
     if (!account) return c.json({ error: "sign in", login: LOGIN_PATH }, 401);
-    const requested = c.req.query("workspace") || siteOf(account).defaultWorkspace;
+    const requested = c.req.query("workspace") || siteOf(account, membership?.role === "viewer").defaultWorkspace;
     const shared = directory.sharedWorkspaces && requested.startsWith("shared:")
       ? (await directory.sharedWorkspaces(account.id)).find((entry) => entry.id === requested) : undefined;
     if (directory.sharedWorkspaces && requested.startsWith("shared:") && !shared) return c.json(unknownWorkspace(requested), 400);
@@ -1691,7 +1681,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     const selected = shared?.workspace ?? tenant.workspaces.find((w) => w.id === workspace);
     if (viewer && selected?.attached) return c.json({ error: "Workspace not found" }, 404);
     if (selected?.needsKey) throw new LinearSignInRequired();
-    if (!selected) return c.json({ error: `workspace ${workspace} is not configured` }, 400);
+    if (!selected) return c.json(unknownWorkspace(workspace), 400);
     const wanted = c.req.query("project");
     if (!wanted && (role === "coordinator" || shared)) return c.json({ error: role === "coordinator" ? "a coordinator names its project" : "this link names its project" }, 400);
     await dropIdle(tenant.id);
@@ -1701,6 +1691,9 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     if (wanted && !id) return c.json({ error: `no project "${wanted}" in ${requested}` }, 404);
     c.set("linkMember" as never, (shared ? linkMember(shared, account) : undefined) as never);
     if (redis) await redis.waitReady();
+    // A sender opens its next connection only after this answer, so the number orders its snapshots. An instance that
+    // the host suspends later cannot get a higher number for an old snapshot.
+    if (role === "coordinator") c.set("linkOrder" as never, await hub.nextOrder() as never);
     if (hub.closing || lookupRevision !== revision) return restarting();
     c.set("linkRef" as never, (id ? roomRef({ workspace, id }, tenant) : null) as never);
     c.set("linkTenant" as never, tenant as never);
@@ -1720,6 +1713,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     const currentToken = async () => !tenants || (await directory.fromToken(c.req.header("authorization")))?.id === account;
     const role = c.req.query("role");
     const resume = c.req.query("resume") === "1";
+    const sender = { receipts: role === "coordinator" && c.req.query("receipts") === "1", order: c.get("linkOrder" as never) as number | undefined };
     const viewer = c.get("linkViewer" as never) as boolean;
     const session = c.get("linkSession" as never) as Session | null;
     const currentMember = async () => {
@@ -1733,9 +1727,14 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     const afterOpen = (action: () => Promise<void> | undefined) => {
       pending = pending.then(() => inSocket(action)).catch(reportLinkError);
     };
+    let released = () => {};
     return {
       onOpen: (_event, ws) => inSocket(() => {
+        // A function host suspends the instance when its last request ends. Tell it now to wait for the writes after the close.
+        waitUntil?.(new Promise<void>((resolve) => { released = resolve; }));
         if (!current() || !linkAvailable()) return ws.close(RESTART_CODE, "server restart");
+        // Before each wait: the sender must see at once that this server confirms a save, also when the save is slow.
+        if (sender.receipts) ws.send(hub.offerReceipts(ref!));
         // The raw socket of `ws` has the ping frames of the heartbeat, which WSContext does not have.
         const raw = ws.raw as import("ws").WebSocket;
         let permitted = true;
@@ -1787,7 +1786,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
           if (role === "coordinator" && (!await currentToken() || !await currentMember())) return ws.close(RESTART_CODE, "server restart");
           if (session && !await verify()) return;
           if (!current() || !linkAvailable()) return ws.close(RESTART_CODE, "server restart");
-          connection = role === "coordinator" ? await hub.joinCoordinator(peer, ref!, member)
+          connection = role === "coordinator" ? await hub.joinCoordinator(peer, ref!, member, sender)
             : viewer ? await hub.joinViewer(peer, ref, (project) => {
               if (member) return project.id === ref?.id && project.workspace === ref.workspace;
               const sharedNames = states.get(tenant.id)?.sharedNames;
@@ -1813,9 +1812,18 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       onMessage: (event, ws) => afterOpen(async () => {
         if (!current()) return;
         if (member && !await currentMember()) return ws.close(RESTART_CODE, "server restart");
-        await connection?.receive(typeof event.data === "string" ? event.data : String(event.data));
+        try {
+          await connection?.receive(typeof event.data === "string" ? event.data : String(event.data));
+        } catch (error) {
+          // The room did not take the message. A new connection sends the current state again.
+          if (error instanceof RedisUnavailable) ws.close(RESTART_CODE, "link unavailable");
+          throw error;
+        }
       }),
-      onClose: () => afterOpen(() => connection?.closed()),
+      onClose: () => {
+        afterOpen(() => connection?.closed());
+        void pending.then(released);
+      },
     };
   }));
   if (accountStore) {
@@ -1837,7 +1845,8 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
       runInTenant(tenant, () => sharedLinear.exit(() => linearWorkspace.run(workspace, run)));
 
     app.route("/api/account", accountRoutes({
-      runLinear,
+      runLinear, runInAccount: (tenant, run) => runInTenant(tenant, () => sharedLinear.exit(run)), usageLimit: eventLimit,
+      report: (error, c) => sentry?.captureException(error, { tags: { route: routeOf(c), method: c.req.method } }),
       now: clock, redis: redis ?? undefined, prefix: linkPrefix ?? LINK_PREFIX,
       telemetry, pageUrl, access, oauthAttach: !!(linearAuth?.attachWorkspaces && tenants?.attach),
       async endSession(c, session) {
@@ -2006,20 +2015,23 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     }
     if (error instanceof LinearError && error.retryAfter) c.header("Retry-After",
       error instanceof LinearReadLimited ? error.remaining() : error.retryAfter);
-    return c.json({ error: error.message }, status);
+    const ownLinear = c.get("ownLinear" as never) as boolean | undefined;
+    return c.json({ error: ownLinear ? ownerText(error) : error.message }, status);
   });
   // Linear edits that did not come through this page: for each project with a connected coordinator,
   // the cached graph (its cheap check) shows which issues changed since the last look.
   // A hash of the node card: two card texts of the same length are still a change.
   const cardHash = (body: string | undefined) => (body === undefined ? "" : createHash("sha1").update(body).digest("hex"));
   const fingerprint = (data: GraphData) => new Map(data.issues.map((i) => [i.id, `${i.updatedAt}|${i.state.id}|${cardHash(i.card?.body)}`]));
+  // One check for each tenant at a time. A tenant that waits for Linear, or that fails, does not hold the others.
+  const checks = new Map<string, Promise<void>>();
   const check = () => boardRead.run(true, async () => {
     if (!linkEnabled || !linkAvailable()) return;
     const active = await hub.active({ forCheck: true });
     const present = linkMaxAgeMs ? await hub.active({ forCheck: true, includeGrace: true }) : active;
     const rooms = tenants ? (await hub.roomRefs()).filter((ref) => ref.tenant !== undefined) : [];
     const ids = new Set([...(tenants ? states.keys() : [CONFIG_TENANT_ID]), ...rooms.map((ref) => ref.tenant!)]);
-    await Promise.all([...ids].map(async (id) => {
+    const checkTenant = async (id: string) => {
       const lookupRevision = revision;
       const current = () => !tenantChangedSince(id, lookupRevision);
       const tenant = await directory.byId(id);
@@ -2046,9 +2058,7 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
           const workspace = tenant.workspaces.find((w) => w.id === ref.workspace);
           if (!workspace) continue;
           // The coordinator can go away while the check of all projects waits for Linear: then no load for it.
-          if (!(await hub.active({ forCheck: true })).some((r) => roomKey(r) === roomKey(ref))) {
-            continue;
-          }
+          if (!await hub.owns(ref)) continue;
           try {
             const { data } = await linearWorkspace.run(workspace, () => graphs().get(ref.id));
             if (!current()) return;
@@ -2062,6 +2072,11 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
           }
         }
       }, lookupRevision);
+    };
+    await Promise.all([...ids].map((id) => {
+      const job = checks.get(id) ?? checkTenant(id).catch(reportLinkError).finally(() => { checks.delete(id); });
+      checks.set(id, job);
+      return job;
     }));
   });
   const link = {
@@ -2069,11 +2084,8 @@ export function createApp(rules: Rules, { team, dist, watchMs = 30_000, now, lin
     stop: () => { stopTimers(); hub.stop(); redis?.close(); },
     shutdown: () => { stopTimers(); return hub.shutdown().finally(() => redis?.close()); },
   };
-  let checking = false;
   const timer = linkEnabled && watchMs > 0 ? setInterval(() => {
-    if (checking) return;
-    checking = true;
-    void link.check().catch(reportLinkError).finally(() => { checking = false; });
+    void link.check().catch(reportLinkError);
   }, watchMs) : null;
   timer?.unref();
   const stopTimers = () => {

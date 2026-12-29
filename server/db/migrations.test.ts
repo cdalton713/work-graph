@@ -24,11 +24,20 @@ databaseSuites((open) => {
     }
   });
 
-  test("refuses a database from a newer version", async () => {
+  test("accepts the schema of the next release without a change, and refuses each later one", async () => {
     const sql = await database();
-    await migrate(sql);
-    await sql.query("INSERT INTO schema_migrations (version) VALUES (999)");
-    await expect(migrate(sql)).rejects.toThrow("Database schema is newer than this server");
+    expect(await migrate(sql)).toBe(15);
+    await sql.query("ALTER TABLE tenants DROP COLUMN send_usage_data");
+    await sql.query("INSERT INTO schema_migrations (version) VALUES (16)");
+    const versions = () => sql.query("SELECT version, applied_at FROM schema_migrations ORDER BY version");
+    const before = await versions();
+    expect(await migrate(sql)).toBe(16);
+    expect(await versions()).toEqual(before);
+    for (const version of [17, 999]) {
+      await sql.query("INSERT INTO schema_migrations (version) VALUES ($1)", [version]);
+      await expect(migrate(sql)).rejects.toThrow("Database schema is newer than this server");
+      await sql.query("DELETE FROM schema_migrations WHERE version = $1", [version]);
+    }
   });
 
   test("disables the statement timeout only during migrations", async () => {

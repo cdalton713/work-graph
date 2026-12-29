@@ -460,6 +460,8 @@ Overview shows one line for each agent below its project. An agent that Orca rep
 stopped at a prompt: it counts as a move of the human's, and it sends one notice through the `notify` channels
 when it waits for two reads in sequence. The message text goes to the page server. On a config page, use
 `wg agents` only if everyone with access may read the agent lines.
+The page confirms when it has the agents. Without that confirmation, `wg agents` sends them again at its next read.
+A page of an older release gives no confirmation; `wg agents` then sends as before.
 
 The Overview inbox puts moves with a waiting agent first, then moves that hold back the most open issues.
 When these are equal, the oldest move comes first. Each move shows if an agent waits, how many open issues
@@ -595,7 +597,9 @@ The service fixture stops if `DATABASE_URL`, `WG_HOSTED`, `WG_DATA_KEY`, or `WG_
 the page on your tailnet with Tailscale Serve while it runs; `--no-tailnet` keeps it on this machine. Keys stay in
 the server. Every graph, edit, comment, and cache is scoped to its workspace.
 
-The server sends at most 6 Linear requests at the same time. It tries a query again, at most 3 tries, after a
+Each server process sends at most 6 Linear requests of one account at the same time. After a rate limit, the page
+reads of that credential wait until Linear's limit ends. With Redis, all server instances share this wait. The Redis
+key is a hash; it holds no credential. The server tries a query again, at most 3 tries, after a
 network error, a timeout, HTTP 429, HTTP 5xx, or Linear's `RATELIMITED` error. It tries a mutation again only after
 HTTP 429 or `RATELIMITED`, because Linear can have applied a mutation that timed out.
 
@@ -972,7 +976,7 @@ personal API keys separately in Linear. Project and issue records stay in Linear
 
 - Each account can have 10 workspace connections including the sign-in workspace, and 10 active coordinator tokens.
 - Each account can make 10 personal key checks in 10 minutes. Attaching a workspace and replacing its key use the same limit.
-- Each server process uses one Linear request limiter for all accounts, with up to six requests in flight.
+- Each server process sends up to six Linear requests of one account at the same time. Views and key checks of the account count too.
 - The function configuration allows 300 seconds per invocation. Sockets have a default age of 270 seconds.
   Use 60 to 280 seconds for a custom age with that configuration. Allow at least 20 seconds before the function limit.
   Clients reconnect after a close. If the host pauses the instance, the server checks the Redis connection
@@ -1084,11 +1088,11 @@ and [Host a read-only viewer](#host-a-read-only-viewer).
 Usage data is off by default. To enable it, set these values in the server environment.
 
 - `DD_API_KEY` is the Datadog intake key. Keep it secret.
-- `WG_TELEMETRY_WORKSPACES` lists the Linear workspaces to include. Use a comma or space between entries. An entry can be a Linear organization ID or URL key. A config installation also accepts the workspace ID from the config. The list applies to every project in each listed workspace.
+- `WG_TELEMETRY_WORKSPACES` lists the Linear workspaces to include. Use a comma or space between entries. An entry can be a Linear organization ID or URL key. Use the organization ID when you can: it stays the same after the workspace gets a new URL key. A config installation also accepts the workspace ID from the config. The list applies to every project in each listed workspace.
 - `DD_SITE` selects the Datadog site. The default is `datadoghq.com` (US1). A value outside the [list of accepted sites](server/telemetry.ts) turns usage data off without a log message.
 - `WG_SESSION_SECRET` must have at least 32 characters. The server derives a separate key from this secret to hash account and workspace IDs.
 
-The server sends count metrics and logs for sign-ups, sign-ins, account changes, setup progress, coordinator connections, page views, node opens, and types of page writes. Account events use the Linear workspace for sign-in. Other events use the workspace where the action occurred. Logs contain hashed account and workspace IDs. The data contains no names, email addresses, project or issue IDs, issue text, or tokens. The page sends its events through the server. The `wg` CLI sends no usage data.
+The server sends count metrics and logs for sign-ups, sign-ins, account changes, setup progress, coordinator connections, page views, node opens, and types of page writes. Account events use the Linear workspace for sign-in. Other events use the workspace where the action occurred. Logs contain hashed account and workspace IDs. Count events from the logs when you need exact numbers: two servers can send the same metric in the same second, and Datadog does not say that it adds them. The data contains no names, email addresses, project or issue IDs, issue text, or tokens. The page sends its events through the server. The `wg` CLI sends no usage data.
 
 When the operator enables usage data, each account in a listed workspace sends it. Accounts have no usage data switch. To turn off usage data for all accounts, the operator can remove `DD_API_KEY` or clear `WG_TELEMETRY_WORKSPACES`.
 

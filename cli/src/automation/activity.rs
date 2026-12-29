@@ -203,9 +203,14 @@ pub fn record_send(dir: &Path) -> Result<()> {
 #[derive(Default)]
 pub struct Heartbeat {
     sent: Option<(Vec<Value>, Instant)>,
+    /// The page can have other rows than `sent`: a send has no confirmation yet.
+    pending: bool,
 }
 impl Heartbeat {
     pub fn due(&self, rows: &[Value], now: Instant, resend: bool) -> bool {
+        if self.pending {
+            return true;
+        }
         match &self.sent {
             None => !rows.is_empty(),
             Some((previous, at)) => {
@@ -217,6 +222,11 @@ impl Heartbeat {
     }
     pub fn sent(&mut self, rows: Vec<Value>, now: Instant) {
         self.sent = Some((rows, now));
+        self.pending = false;
+    }
+    /// The next poll sends the rows of that time again, also when there are none.
+    pub fn failed(&mut self) {
+        self.pending = true;
     }
 }
 

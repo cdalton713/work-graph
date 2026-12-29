@@ -1,6 +1,8 @@
 """Run a herdr worker on another machine: a second home and clone behind a stand-in for ssh."""
 
+from contextlib import ExitStack
 import fcntl
+import hashlib
 from io import BytesIO
 import json
 import os
@@ -41,6 +43,12 @@ def herdr(root, *argv):
         captures = read(HERE.parent / "fakes/herdr/0.9.5/captures.json")["captures"]
         print(captures["machine-unreachable"]["output"], file=sys.stderr)
         return 1
+    if place == "remote" and [noun, verb] == state.get("at"):
+        # Another command of the coordinator runs before the machine does this one.
+        run = state["during"]
+        del state["at"], state["during"]
+        write(path, state)
+        run_during(root, run)
 
     def option(name):
         return args[args.index(name) + 1]
@@ -116,7 +124,17 @@ def herdr(root, *argv):
         return result(agent=agent)
     if op == ("agent", "prompt"):
         return result()
+    if op == ("agent", "send-keys"):
+        side["agents"] = []
+        return result()
     raise AssertionError(argv)
+
+
+def run_during(root, command):
+    """Run a command of the coordinator in the middle of a remote call, and save its result."""
+    result = subprocess.run(command, env=read(root / "local-env.json"), cwd=root / "sample-core",
+                            capture_output=True, text=True, timeout=40)
+    write(root / "during.json", [result.returncode, result.stdout + result.stderr])
 
 
 def ssh(root, *argv):
@@ -149,19 +167,20 @@ def ssh(root, *argv):
     if command == "wg mail version" and "protocol" in mode:
         print(mode["protocol"])
         return 0
+    data = sys.stdin.read()
+    if command == "wg mail import":
+        (root / "last-import").write_text(data)
     if mode.get("cut") and command.startswith(mode["cut"]):
         # The connection breaks before the machine runs the command.
         write(root / "ssh.json", {})
         print("ssh: connection reset", file=sys.stderr)
         return 255
-    data = sys.stdin.read()
     if command == "wg host prepare-worker" and "wait" in mode:
         data = json.dumps(dict(json.loads(data), wait=mode["wait"]))
     if command == mode.get("at", "wg host prepare-worker") and (during := mode.get("during")):
         # Another command of the coordinator runs before the machine does this one.
         write(root / "ssh.json", {key: value for key, value in mode.items() if key not in ("at", "during")})
-        subprocess.run(during, env=read(root / "local-env.json"), cwd=root / "sample-core",
-                       check=True, stdout=subprocess.DEVNULL, timeout=20)
+        run_during(root, during)
     result = subprocess.run(["/bin/sh", "-c", command], env=read(root / "remote-env.json"),
                             cwd=root / "remote-home", input=data, capture_output=True, text=True)
     lost = mode.get("lose") and command.startswith(mode["lose"])
@@ -301,10 +320,10 @@ class Machines:
         assert contains is None or contains in output, (args, contains, output)
         return output
 
-    def worker(self, *args, code=0, contains=None):
+    def worker(self, *args, code=0, contains=None, stdin=None):
         """A command of the worker, in its worktree on the other machine."""
         result = subprocess.run(["wg", *args], env=self.remote_env, text=True, cwd=self.path,
-                                capture_output=True, timeout=30)
+                                capture_output=True, timeout=30, input=stdin)
         output = result.stdout + result.stderr
         assert result.returncode == code, (args, result.returncode, output)
         assert contains is None or contains in output, (args, contains, output)
@@ -337,6 +356,17 @@ class Machines:
     def fake(self, **state):
         """Set a flag of the fake herdr."""
         write(self.root / "herdr.json", dict(read(self.root / "herdr.json"), **state))
+
+    def during(self, code=0, contains=""):
+        """Check the result of the command that ran in the middle of the last remote call."""
+        file = self.root / "during.json"
+        actual, output = read(file)
+        file.unlink()
+        assert actual == code and contains in output, (actual, output)
+        return output
+
+    def set(self, field):
+        self.wg("run", "set", self.fixture.core, "a", field)
 
     def starts(self):
         return len(self.herdr_calls("remote", "agent", "start"))
@@ -819,60 +849,130 @@ def cancelled_jobs(box):
     assert not box.messages("out", "follow_up")
 
 
-def cancelled_import(box):
-    """A job that is closed while the machine saves it never reaches the worker."""
+def uncertain_import(box):
+    """Until the machine answers an import, its job cannot be closed or replaced. The worker can
+    already have it, because a prompt for earlier mail lets it read at any time."""
     core = box.fixture.core
+    refused = "delivery is not confirmed; try again after the next contact"
+    done_failed = "done", str(core), "a", "--failed", "Try again."
+    cancel = [str(box.fixture.launcher), *done_failed]
     box.coordinator()
     box.dispatch()
     box.worker("mail", "read")
+    box.worker("mail", "ask", "Which part?")
+    box.pass_()
+    question, = box.messages("in", "question")
+    box.reply(question, "Part two.")
+    box.nudge_is_due()
+    box.pass_()
+    assert box.prompts("remote") == 1
     box.settle()
-    cancel = [str(box.fixture.launcher), "done", str(core), "a", "--failed", "Try again."]
-    instructions = "Read the new draft."
 
-    def closed(prompts=0):
-        """One replacement arrives, the closed job does not, and one result settles the work."""
-        old = box.row()["mail_settled"]
-        before = box.prompts("remote")
-        box.nudge_is_due()
-        box.pass_()
-        assert box.prompts("remote") == before, "a closed job woke the worker"
-        assert old not in box.worker("mail", "read")
-        new = box.send("Request", instructions)
-        box.nudge_is_due()
-        box.pass_()
-        output = box.worker("mail", "read", contains=f".wg/specs/{new}.md")
-        assert old not in output, output
+    def finish(job):
+        """The worker does this one job, and its result settles the work."""
+        output = box.worker("mail", "read", contains=f".wg/specs/{job}.md")
+        assert output.count("Job ") == 1, output
         box.worker("mail", "done", "Completed.")
         box.pass_()
-        jobs = [message["body"]["job"] for message in box.messages("in", "worker_done")]
-        assert old not in jobs and jobs.count(new) == 1, jobs
-        box.settle()
+        done, = (message for message in box.messages("in", "worker_done") if message["body"]["job"] == job)
+        box.wg(*done_failed, "--mail", done["id"])
 
-    # The coordinator closes the job after the sender selected it and before the machine has it.
-    box.send("Request", instructions)
+    # The coordinator closes the job after the import started and before the machine has the job.
+    job = box.send("Request", "Read the new draft.")
     box.link(at="wg mail import", during=cancel)
     box.pass_()
-    closed()
-    # The same, and the confirmation of the import is lost too.
-    box.send("Request", instructions)
+    box.during(code=2, contains=refused)
+    assert (box.row()["state"], box.row()["mail_settled"] == job) == ("running", False)
+    finish(job)
+
+    # The same with a lost answer. Nothing closes or replaces the job after the pass either.
+    job = box.send("Request", "Read the new draft.")
     box.link(at="wg mail import", during=cancel, lose="wg mail import")
     box.pass_()
-    closed()
-    # The machine has the job, the confirmation is lost, and then the coordinator closes the job.
-    box.send("Request", instructions)
+    box.during(code=2, contains=refused)
+    before = box.row()
+    box.wg(*done_failed, code=2, contains=refused)
+    assert box.row() == before
+    box.set("state=failed")
+    body = box.root / "work-file"
+    body.write_text("Read the new draft again.")
+    box.wg("mail", "send", core, "a", "--subject", "Request", "--body-file", body, code=2, contains=refused)
+    box.wg("claim", core, "a", "dispatch", "--send", "--work-file", body, code=2, contains=refused)
+    box.set("state=running")
+    assert box.row() == before
+    finish(job)
+
+    # The next contact confirms the import. Then the usual rules apply.
+    old = box.send("Request", "Read the new draft.")
     box.link(lose="wg mail import")
     box.pass_()
-    box.settle()
-    closed()
-    # The job is delivered and not read yet.
-    box.send("Request", instructions)
+    box.wg(*done_failed, code=2, contains=refused)
     box.pass_()
     box.settle()
-    closed()
+    new = box.send("Request", "Read the new draft.")
+    box.pass_()
+    assert old not in box.worker("mail", "read", contains=new)
+    box.pass_()
+    box.settle()
+
+    # The next contact shows that the machine did not take the job.
+    old = box.send("Request", "Read the new draft.")
+    box.link(cut="wg mail import")
+    box.pass_()
+    box.wg(*done_failed, code=2, contains=refused)
+    worker, away = box.path / ".wg/worker.json", box.path / ".wg/away.json"
+    worker.rename(away)
+    box.pass_(contains="the worktree has no worker file")
+    away.rename(worker)
+    box.settle()
+    new = box.send("Request", "Read the new draft.")
+    box.pass_()
+    assert old not in box.worker("mail", "read", contains=new)
+    box.pass_()
+    box.settle()
+
+    # The machine does not come back. The coordinator decides, and wg says what can happen.
+    for broken in ("cut", "lose"):
+        old = box.send("Request", "Read the new draft.")
+        box.link(**{broken: "wg mail import"})
+        box.pass_()
+        box.link(down=True)
+        box.wg(*done_failed, code=2, contains="--unconfirmed")
+        box.wg(*done_failed, "--unconfirmed", contains="can still do it")
+        new = box.send("Request", "Read the new draft.")
+        box.link()
+        box.pass_()
+        assert old not in box.worker("mail", "read", contains=new)
+        box.pass_()
+        box.settle()
 
 
-def cancelled_reply(box):
-    """Other mail does not wake the worker while a closed job can still be unread there."""
+def busy_effort(box):
+    """While another command of the effort runs, a job waits for the next pass. Other mail goes."""
+    box.coordinator()
+    box.dispatch()
+    box.worker("mail", "read")
+    box.worker("mail", "ask", "Which part?")
+    box.pass_()
+    question, = box.messages("in", "question")
+    box.settle()
+    job = box.send("Request", "Read the new draft.")
+    box.reply(question, "Part two.")
+    lock = os.open(box.fixture.core / ".wg/specs", os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        box.pass_()
+    finally:
+        os.close(lock)
+    assert job not in box.worker("mail", "read", contains="Part two.")
+    box.pass_()
+    box.worker("mail", "read", contains=job)
+    # The lock that check_locks would report is the one of this test.
+    (box.root / "locks.txt").unlink()
+
+
+def closed_unread(box):
+    """A job that is closed after its delivery and before the read never reaches the worker."""
     core = box.fixture.core
     box.coordinator()
     box.dispatch()
@@ -882,19 +982,80 @@ def cancelled_reply(box):
     question, = box.messages("in", "question")
     box.settle()
     old = box.send("Request", "Read the new draft.")
+    box.pass_()
+    # The job closes while the machine saves other mail. That mail does not wake the worker yet.
     box.reply(question, "Part two.")
     before = box.prompts("remote")
-    # The machine has both messages, but the retraction of the closed job does not arrive.
-    box.link(at="wg mail import", lose="wg mail import",
-             during=[str(box.fixture.launcher), "done", str(core), "a", "--failed", "Try again."])
+    box.link(at="wg mail import", during=[str(box.fixture.launcher), "done", str(core), "a", "--failed", "Try again."])
     box.nudge_is_due()
     box.pass_()
+    box.during()
+    assert box.messages("sent", "reply")
     assert box.prompts("remote") == before, "the worker woke with a closed job in its inbox"
-    box.nudge_is_due()
     box.pass_()
     assert box.prompts("remote") == before + 1
     output = box.worker("mail", "read", contains="Part two.")
     assert old not in output, output
+
+
+def late_import(box):
+    """An import that arrives late closes only the jobs that it names, and brings back no job."""
+    core = box.fixture.core
+    wg = str(box.fixture.launcher)
+    body = box.root / "replacement"
+    body.write_text("Read the new draft.")
+    replace = ["/bin/sh", "-ec", '"$0" mail send "$1" a --subject Request --body-file "$2"; "$0" dispatch "$1" a --run',
+               wg, str(core), str(body)]
+    box.coordinator()
+    box.dispatch()
+    box.worker("mail", "read")
+    box.pass_()
+    # The close notice waits while the replacement is sent. The worker is live, or restarts.
+    for restarts in (False, True):
+        box.settle()
+        old = box.send("Request", "Read the draft.")
+        box.pass_()
+        box.settle()
+        if restarts:
+            box.exit_agent()
+        starts = box.starts()
+        box.link(at="wg mail import", during=replace)
+        box.pass_()
+        box.during()
+        new = box.row()["mail_job"]
+        assert new != old and box.starts() == starts + restarts
+        box.pass_()
+        output = box.worker("mail", "read", contains=f".wg/specs/{new}.md")
+        assert old not in output, output
+        box.pass_()
+
+    # The first import of a job reaches the machine after its replacement.
+    box.settle()
+    old = box.send("Request", "Read the draft.")
+    box.link(cut="wg mail import")
+    box.pass_()
+    late = (box.root / "last-import").read_text()
+    assert old in late
+    box.pass_()
+    box.settle()
+    new = box.send("Request", "Read the new draft.")
+    box.pass_()
+    assert "error" not in box.worker("mail", "import", stdin=late)
+    output = box.worker("mail", "read", contains=f".wg/specs/{new}.md")
+    assert old not in output, output
+
+    # It reaches the machine after the notice that closed the job, which the machine never had.
+    box.pass_()
+    box.settle()
+    old = box.send("Request", "Read the draft.")
+    box.link(cut="wg mail import")
+    box.pass_()
+    late = (box.root / "last-import").read_text()
+    box.wg("done", core, "a", "--failed", "Try again.", "--unconfirmed")
+    box.pass_()
+    assert old in late and "error" not in box.worker("mail", "import", stdin=late)
+    assert old not in box.worker("mail", "read")
+    assert not (box.path / f".wg/specs/{old}.md").exists()
 
 
 def restart_spec(box):
@@ -975,22 +1136,128 @@ def one_preparation(box):
     assert "wg host prepare-worker" not in box.ssh_calls()
 
 
-def command_during_call(box):
-    """Another command of the effort runs during the SSH call. The start then records nothing."""
+def reserved_row(box):
+    """Another command changes the path or the state while the machine works. The change stays,
+    and the start stops before it uses the old value."""
+    other = str(box.path.with_name("another-worktree"))
+    set_ = lambda field: [str(box.fixture.launcher), "run", "set", str(box.fixture.core), "a", field]
+
+    def changed(starts, *steps):
+        """Change the path during the first step, and the state during the second one. Then put
+        the row back."""
+        for step, field, value in zip(steps, ("path", "state"), (other, "failed")):
+            before = box.row()
+            if step == "prepare":
+                box.link(during=set_(f"{field}={value}"))
+            else:
+                box.fake(at=step.split(), during=set_(f"{field}={value}"))
+            box.dispatch(code=2, contains="another command changed the job")
+            box.during()
+            row = box.row()
+            assert row[field] == value and box.starts() == starts, (step, field, row, box.starts())
+            # The first refusal can come after the steps before this one.
+            if before is None or before["step"] != row["step"]:
+                before = dict(row, path=str(box.path), state="starting")
+            else:
+                assert row == dict(before, **{field: value}), (step, row, before)
+            box.set(f"{field}={before[field]}")
+
+    changed(0, "prepare", "prepare")
+    changed(0, "workspace create", "worktree list")
+    assert box.row()["step"] == "workspace" and "agent_name" not in (box.row()["binding"] or {})
+    # The agent can start before the change is seen. The next dispatch adopts it.
+    for field, value in (("state", "failed"), ("path", other)):
+        box.fake(at=["agent", "start"], during=set_(f"{field}={value}"))
+        box.dispatch(code=2, contains="another command changed the job")
+        box.during()
+        assert box.row()[field] == value and box.row()["step"] == "agent" and box.starts() == 1, box.row()
+        box.set(f"{field}={dict(state='starting', path=box.path)[field]}")
+        if field == "state":
+            box.exit_agent()
+            write(box.root / "herdr-calls.jsonl", [])
+    box.dispatch()
+    assert (box.row()["state"], box.starts()) == ("running", 1)
+
+    # The restart looks for the agent first.
+    box.worker("mail", "read")
+    box.pass_()
+    box.exit_agent()
+    changed(1, "agent list", "agent list")
+    # The repeat of an interrupted restart looks for the agent that the first one started.
+    box.fake(at=["agent", "start"], during=set_("state=failed"))
+    box.dispatch(code=2, contains="another command changed the job")
+    box.during()
+    assert (box.row()["state"], box.row()["step"]) == ("failed", "restart-agent"), box.row()
+    box.set("state=starting")
+    box.exit_agent()
+    changed(2, "agent get", "agent get")
+    box.dispatch()
+    job = box.row()["mail_job"]
+    assert (box.row()["state"], box.starts()) == ("running", 3)
+    box.worker("mail", "read", contains=job)
+
+    # The next job of a live worker, and of a worker that another model replaces.
+    work = box.root / "work-file"
+    work.write_text("Read the new draft.")
+    for step, flags in (("list", ()), ("send-keys", ("--model", "other"))):
+        box.pass_()
+        box.settle()
+        old = box.row()
+        box.fake(at=["agent", step], during=set_("state=failed"))
+        box.wg("claim", box.fixture.core, "a", "dispatch", "--send", "--work-file", work, *flags,
+               code=2, contains="another command changed the job")
+        box.during()
+        row = box.row()
+        assert (row["state"], row["mail_job"], box.starts()) == ("failed", old["mail_job"], 3), row
+        assert "mail_pending" not in row and not box.messages("out", "follow_up"), row
+        box.set("state=running")
+
+
+def overlapping_dispatch(box):
+    """A dispatch that lost its job to another one keeps the shared claim of the effort."""
     core = box.fixture.core
-    box.link(during=[str(box.fixture.launcher), "run", "set", str(core), "a", "state=failed"])
-    box.dispatch(code=2, contains="another command changed the job")
-    row = box.row()
-    assert row["state"] == "failed" and row["step"] == "prepare" and not box.starts(), row
+    km, plan = read(box.keymap), core / ".wg/plan.json"
+    settings = {name: read(plan)["effort"].get(name) for name in ("workspace", "team", "slug")}
+    km["collab"] = {"project": km["project"]["id"], "page": "https://page.invalid", "workspace": "shared:one",
+                    "name": "Example", "version": 1, "settings": settings,
+                    "plan_sha": hashlib.sha256(plan.read_bytes()).hexdigest()}
+    write(box.keymap, km)
+    claims = []
 
+    def serve(h):
+        if h.command == "PUT" and h.path.endswith("/plan"):
+            h.rfile.read(int(h.headers["Content-Length"]))
+            return h.reply({"version": int(h.headers["If-Match"].strip('"')) + 1})
+        if h.path.endswith("/claims/a"):
+            if h.command == "DELETE":
+                claims.clear()
+                h.send_response(204)
+                return h.end_headers()
+            action = "renewed" if claims else "claimed"
+            claims[:] = [{"mine": True, "node": "a", "job": json.loads(h.rfile.read(int(h.headers["Content-Length"])))["job"]}]
+            return h.reply({"action": action})
+        if h.path.endswith("/claims"):
+            return h.reply({"role": "collaborator", "claims": claims})
+        return box.service.get(h) if h.command == "GET" else box.service.post(h)
 
-def path_during_call(box):
-    """A path that another command saved during the preparation stays, and no agent starts."""
-    core, other = box.fixture.core, box.path.with_name("another-worktree")
-    box.link(during=[str(box.fixture.launcher), "run", "set", str(core), "a", f"path={other}"])
-    box.dispatch(code=2, contains="another command changed the job")
-    row = box.row()
-    assert row["path"] == str(other) and row["step"] == "prepare" and not box.starts(), row
+    with ExitStack() as stack:
+        for method in ("GET", "POST", "PUT", "DELETE"):
+            stack.enter_context(patch.object(Handler, f"do_{method}", serve, create=True))
+        # A dispatch that fails alone gives the claim back.
+        box.link(lose="wg host prepare-worker")
+        box.dispatch("--machine", LABEL, code=2, contains="released a: dispatch did not complete")
+        assert not claims
+        box.link(during=[str(box.fixture.launcher), "dispatch", str(core), "a", "--run"])
+        box.dispatch(code=2, contains="another command changed the job")
+        box.during()
+        assert box.starts() == 1 and box.row()["state"] == "running" and len(claims) == 1, (box.row(), claims)
+        box.worker("mail", "read")
+        box.worker("mail", "done", "Completed.")
+        with patch.object(box.service, "name", "agents"):
+            box.pass_()
+        done, = box.messages("in", "worker_done")
+        box.wg("done", core, "a", "--failed", "Try again.", "--mail", done["id"])
+        assert box.row()["mail_settled"] == done["body"]["job"]
 
 
 def missing_worktree(box):
@@ -1017,8 +1284,8 @@ def missing_worktree(box):
 SEQUENCE = (check_refusals, check_start, check_mail, check_restart, check_done, check_follow_up,
             check_interrupted, check_doctor, check_cleanup)
 PARTS = {part.__name__: (part,) for part in (
-    lost_start_reply, unreadable_outbox, cancelled_jobs, cancelled_import, cancelled_reply, restart_spec, base_checks,
-    one_preparation, command_during_call, path_during_call, missing_worktree)} | {"sequence": SEQUENCE}
+    lost_start_reply, unreadable_outbox, cancelled_jobs, uncertain_import, busy_effort, closed_unread, late_import,
+    restart_spec, base_checks, one_preparation, reserved_row, overlapping_dispatch, missing_worktree)} | {"sequence": SEQUENCE}
 
 
 def check(root, binary, settings, part):

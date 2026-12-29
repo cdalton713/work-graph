@@ -33,18 +33,33 @@ fn a_closed_job_never_reaches_or_wakes_a_remote_worker() {
 }
 
 #[test]
-fn a_job_closed_during_its_import_never_reaches_a_remote_worker() {
-    herdr_remote("cancelled_import");
+fn a_job_with_an_unconfirmed_import_cannot_be_closed_or_replaced() {
+    herdr_remote("uncertain_import");
 }
 
 #[test]
-fn other_mail_does_not_wake_a_remote_worker_with_a_closed_job() {
-    herdr_remote("cancelled_reply");
+fn a_remote_job_waits_while_another_command_of_the_effort_runs() {
+    herdr_remote("busy_effort");
 }
 
 #[test]
-fn a_path_saved_during_a_remote_call_stays_and_stops_the_start() {
-    herdr_remote("path_during_call");
+fn a_job_closed_before_the_read_never_reaches_or_wakes_a_remote_worker() {
+    herdr_remote("closed_unread");
+}
+
+#[test]
+fn a_late_import_closes_only_the_jobs_that_it_names() {
+    herdr_remote("late_import");
+}
+
+#[test]
+fn a_path_or_state_saved_during_a_remote_call_stays_and_stops_the_start() {
+    herdr_remote("reserved_row");
+}
+
+#[test]
+fn a_lost_dispatch_keeps_the_shared_claim_of_the_other_one() {
+    herdr_remote("overlapping_dispatch");
 }
 
 #[test]
@@ -60,11 +75,6 @@ fn a_remote_worktree_needs_the_base_that_origin_has_now() {
 #[test]
 fn a_retry_finds_one_slow_remote_preparation_through_a_link() {
     herdr_remote("one_preparation");
-}
-
-#[test]
-fn a_command_during_a_remote_call_stops_the_start() {
-    herdr_remote("command_during_call");
 }
 
 #[test]
@@ -84,6 +94,11 @@ fn an_unreadable_local_result_blocks_a_herdr_restart() {
 #[test]
 fn a_closed_herdr_follow_up_never_reaches_the_worker() {
     herdr_workers("closed_follow_up");
+}
+
+#[test]
+fn a_row_changed_during_a_local_restart_lookup_stays_and_stops_the_restart() {
+    herdr_workers("changed_restart");
 }
 
 fn herdr_workers(part: &str) {

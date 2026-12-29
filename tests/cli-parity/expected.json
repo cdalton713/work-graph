@@ -88,6 +88,7 @@
     "--failed",
     "--help",
     "--mail",
+    "--unconfirmed",
     "--worktree",
     "-h"
   ],

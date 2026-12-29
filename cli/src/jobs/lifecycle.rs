@@ -18,6 +18,8 @@ pub struct Context<'a> {
     pub plan: &'a Value,
     /// The job lock while this command holds it.
     pub(crate) job_lock: std::cell::RefCell<std::rc::Weak<std::fs::File>>,
+    /// Another command changed the reservation of this one, so the job is not its own now.
+    pub(super) job_changed: std::cell::Cell<bool>,
 }
 impl<'a> Context<'a> {
     pub fn new(dir: &'a Path, install: &'a Installation, plan: &'a Value) -> Self {
@@ -26,50 +28,80 @@ impl<'a> Context<'a> {
             install,
             plan,
             job_lock: Default::default(),
+            job_changed: Default::default(),
         }
     }
 
     /// Make a call to another machine with the job lock released, so that a slow machine holds
-    /// no other command of the effort. The run row reserves the work first. If another command
-    /// changed the reservation during the call, this command must record nothing.
-    pub(crate) fn unlocked<T>(&self, k: &str, call: impl FnOnce() -> T) -> Result<T, String> {
+    /// no other command of the effort. `row` reserves the work, and this command must record
+    /// nothing when that reservation changed.
+    pub(crate) fn unlocked<T>(
+        &self,
+        k: &str,
+        row: &Value,
+        call: impl FnOnce() -> T,
+    ) -> Result<T, String> {
         let Some(lock) = self.job_lock.borrow().upgrade() else {
             return Ok(call());
         };
-        let reservation = || -> Result<_, String> {
-            let km = self.km()?;
-            let row = &km["run"]["nodes"][k];
-            Ok([
-                "host",
-                "machine",
-                "state",
-                "step",
-                "job",
-                "agent",
-                "path",
-                "branch",
-                "parent",
-                "lower",
-                "dispatch",
-                "binding",
-                "mail_job",
-                "mail_pending",
-                "mail_settled",
-                "mail_start",
-                "mail_claim",
-            ]
-            .map(|field| row[field].clone()))
-        };
-        let before = reservation()?;
         lock.unlock().map_err(|e| e.to_string())?;
         let result = call();
         lock.lock().map_err(|e| e.to_string())?;
-        if reservation()? != before {
-            return Err(format!(
-                "{k}: another command changed the job during the call to its machine: run wg next"
-            ));
-        }
+        self.check_reserved(k, row, &self.km()?["run"]["nodes"][k])?;
         Ok(result)
+    }
+
+    /// Whether the run row still has the reservation that this command read or wrote. The job
+    /// lock does not hold `wg run set`, and `unlocked` gives the lock to other commands.
+    fn check_reserved(&self, k: &str, reserved: &Value, now: &Value) -> Result<(), String> {
+        let same = [
+            "machine",
+            "state",
+            "step",
+            "job",
+            "agent",
+            "path",
+            "branch",
+            "parent",
+            "lower",
+            "dispatch",
+            "binding",
+            "mail_job",
+            "mail_pending",
+            "mail_settled",
+            "mail_start",
+            "mail_claim",
+        ]
+        .iter()
+        .all(|field| reserved[*field] == now[*field]);
+        if same {
+            return Ok(());
+        }
+        self.job_changed.set(true);
+        Err(format!(
+            "{k}: another command changed the job at the same time: run wg next"
+        ))
+    }
+
+    /// Change a run row only while it still has the reservation of this command, and return the
+    /// new reservation. The compare and the write are under one plan lock. Use this for each
+    /// write that follows a call to herdr or to another machine.
+    pub(crate) fn change_reserved(
+        &self,
+        k: &str,
+        cmd: &str,
+        reserved: &Value,
+        f: impl FnOnce(&mut Value),
+    ) -> Result<Value, String> {
+        let mut saved = Value::Null;
+        self.change(k, cmd, |row| {
+            self.check_reserved(k, reserved, row)?;
+            f(row);
+            saved = row.clone();
+            Ok(())
+        })?;
+        saved["host"] = reserved["host"].clone();
+        Ok(saved)
     }
 
     pub fn km(&self) -> Result<Value, String> {
@@ -433,6 +465,7 @@ pub(super) fn done(
     failed: Option<&str>,
     worktree: Option<&Path>,
     mail: Option<&str>,
+    unconfirmed: bool,
 ) -> Result<u8, String> {
     // A delayed completion must not clear the label of a newer dispatch.
     let _job_lock = if ctx.node(k).is_ok() {
@@ -461,6 +494,10 @@ pub(super) fn done(
         && (failed.is_none() || mailbox::unsettled_completion(ctx.dir, row)?.is_some())
     {
         return Err(format!("{k}: job {}: {}", job.id, job.state.refusal()));
+    }
+    // A result shows that the worker has the job. Without one, its delivery must be certain.
+    if effect.is_none() {
+        crate::host::remote::check_delivery(ctx, k, row, unconfirmed)?;
     }
     if let Some(effect) = &effect {
         crate::host::remote::save_receipt(ctx, k, &effect.message)?;

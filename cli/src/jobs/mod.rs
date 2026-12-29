@@ -68,6 +68,10 @@ enum Job {
         worktree: Option<PathBuf>,
         #[arg(long, conflicts_with = "dispatch")]
         mail: Option<String>,
+        /// Close a job although its delivery to another machine is not confirmed. Its worker can
+        /// still do the job.
+        #[arg(long, requires = "failed")]
+        unconfirmed: bool,
     },
     Verify {
         dir: PathBuf,
@@ -184,6 +188,7 @@ fn execute(job: Job) -> Result<u8, String> {
             failed,
             worktree,
             mail,
+            unconfirmed,
             ..
         } => lifecycle::done(
             &ctx,
@@ -192,6 +197,7 @@ fn execute(job: Job) -> Result<u8, String> {
             failed.as_deref(),
             worktree.as_deref(),
             mail.as_deref(),
+            *unconfirmed,
         ),
         Job::Verify { key, .. } => verify::run(&ctx, key, Path::new(".")),
         Job::Base { phase, .. } => base::run(dir, &install, &plan, phase.as_deref()),

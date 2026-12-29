@@ -114,14 +114,28 @@ pub(super) fn job_lock(ctx: &Context) -> Result<std::rc::Rc<fs::File>, String> {
 }
 
 pub(crate) fn lock_dir(dir: &Path) -> Result<fs::File, String> {
+    let dir = open_specs(dir)?;
+    dir.lock().map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+/// The same lock, or None while another command has it.
+pub(crate) fn try_lock_dir(dir: &Path) -> Result<Option<fs::File>, String> {
+    let dir = open_specs(dir)?;
+    match dir.try_lock() {
+        Ok(()) => Ok(Some(dir)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error.to_string()),
+    }
+}
+
+fn open_specs(dir: &Path) -> Result<fs::File, String> {
     // PlanLock protects each keymap write. Serialize launches on the distinct spec directory.
     let specs = crate::state::files_for_write(dir)
         .map_err(|e| e.to_string())?
         .join("specs");
     fs::create_dir_all(&specs).map_err(|e| e.to_string())?;
-    let dir = fs::File::open(specs).map_err(|e| e.to_string())?;
-    dir.lock().map_err(|e| e.to_string())?;
-    Ok(dir)
+    fs::File::open(specs).map_err(|e| e.to_string())
 }
 fn print_started(k: &str, row: &Value, job: &str) {
     if job == "dispatch" {
@@ -415,7 +429,8 @@ fn with_dispatch_lease(
             Err(crate::page::PageError::Unavailable(error)) => Err(error),
             Err(crate::page::PageError::Failed(error)) => return Err(error),
         };
-    if !matches!(result, Ok(0)) {
+    // Another command that took over the job during this one also uses the claim.
+    if !matches!(result, Ok(0)) && !ctx.job_changed.get() {
         match crate::page::update_claim(ctx.install, scope, collab, key, None) {
             Ok(()) => eprintln!("released {key}: dispatch did not complete"),
             Err(error) => eprintln!("warn {key}: could not release claim: {error}"),
@@ -1110,6 +1125,9 @@ pub(super) fn claim(
     let node = ctx.node(k)?;
     if node["kind"] != "task" {
         return Err(format!("{k}: wg claim is for a task"));
+    }
+    if !matches!(row["state"].as_str(), Some("starting" | "running")) {
+        remote::check_delivery(ctx, k, row, false)?;
     }
     let settings = agent.settings(ctx, row)?;
     if !takeover {

@@ -22,11 +22,16 @@ tabs = state["tabs"]
 # A test can make the worker act while a command looks up its agent.
 if noun == "agent" and verb in ("list", "get") and "during_lookup" in state:
     action = state.pop("during_lookup")
-    state.pop("agent")
+    state.pop("agent", None)
     path.write_text(json.dumps(state))
     if action == "finish":
         subprocess.run(["wg", "mail", "done", "Completed."], cwd=cwd, check=True,
                        stdout=subprocess.DEVNULL, timeout=20)
+        agent = None
+    elif "=" in action:
+        # Another command of the coordinator changes the run row, and the agent is gone.
+        subprocess.run([os.environ["FIXTURE_WG"], "run", "set", os.environ["FIXTURE_CORE"], "a", action],
+                       check=True, stdout=subprocess.DEVNULL, timeout=20)
         agent = None
 
 

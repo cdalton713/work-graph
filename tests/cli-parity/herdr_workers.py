@@ -37,7 +37,8 @@ def check(root, binary, settings, part):
     replayer.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(fake)!r}, run_name='__main__')\n")
     replayer.chmod(0o755)
     fixture.env.update(HERDR_ENV="1", HERDR_SESSION="wg-fixture", FIXTURE_WORKTREE=str(fixture.work),
-                       HERDR_CLI_COMMAND=str(replayer))
+                       HERDR_CLI_COMMAND=str(replayer), FIXTURE_WG=str(fixture.launcher),
+                       FIXTURE_CORE=str(fixture.core))
     keymap = fixture.core / ".wg/keymap.json"
     km = read(keymap)
     row = km["run"]["nodes"].pop("a")
@@ -595,6 +596,22 @@ def check(root, binary, settings, part):
             run(*next_cmd)
             assert old not in (output := run("mail", "read", worker=True)) and new in output, output
 
+        def changed_restart():
+            """A path or state that changes while the restart looks for the agent stays, and
+            nothing starts with the old value."""
+            run(*claim)
+            run(*next_cmd)
+            show_job("Use the live agent.")
+            before, starts = current(), calls("agent", "start")
+            for field, value in (("path", str(fixture.core)), ("state", "failed")):
+                during_lookup(f"{field}={value}")
+                assert "another command changed the job" in run(*dispatch, code=2)
+                assert current() == dict(before, **{field: value}) and calls("agent", "start") == starts
+                run("run", "set", fixture.core, "a", f"{field}={before[field]}")
+            run(*dispatch)
+            assert len(calls("agent", "start")) == len(starts) + 1
+            assert show_job("Use the live agent.") != before["mail_job"]
+
         if part == "session_restart":
             session_restart()
         else:
@@ -603,7 +620,7 @@ def check(root, binary, settings, part):
             {scenario.__name__: scenario for scenario in (
                 adopted_jobs, finish_during_claim, interrupted_restart_lives, finished_restart,
                 replaced_result, prompted_claim, claim_receipt, done_without_mail, result_as_claim,
-                split_tab, repeated_claim, first_start, unreadable_result, closed_follow_up)}[part]()
+                split_tab, repeated_claim, first_start, unreadable_result, closed_follow_up, changed_restart)}[part]()
 
     assert not service.errors, service.errors
 

@@ -3,9 +3,7 @@
 //! The mail lock and the job lock of the coordinator are never held during an SSH call. Every
 //! message has an ID, so a call whose reply was lost can run again without a second effect.
 use super::{
-    mailbox::{
-        self, COORDINATOR, Closed, JobFiles, Kind, Mailbox, Message, PROTOCOL_VERSION, PlanCopy,
-    },
+    mailbox::{self, COORDINATOR, JobFiles, Kind, Mailbox, Message, PROTOCOL_VERSION, PlanCopy},
     nudge::RETRY_SECONDS,
     prepare::{self, Envelope, Receipt, Reply, WorkerJob},
 };
@@ -18,7 +16,7 @@ use crate::{
 use chrono::Utc;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt, fs,
     io::{Seek, Write},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -315,7 +313,7 @@ pub(super) fn prepare(
     let receipt = loop {
         let text = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
         let command = "wg host prepare-worker";
-        let output = ctx.unlocked(key, || {
+        let output = ctx.unlocked(key, row, || {
             call(machine, command, command, Some(&text), LIMIT, true)
                 .map_err(|failure| format!("machine {}: {failure}", machine.label))
         })??;
@@ -480,95 +478,80 @@ pub(in crate::host) fn exchange(
             }
         }
     }
-    // No lock can span the call, so a job can close while the machine saves it. The second round
-    // sends what changed during the first one, before anything wakes the worker.
-    for round in 0..2 {
-        let mut lines = String::new();
-        let mut sent = Vec::new();
-        for route in routes {
-            if round > 0 && failures.contains_key(&route.path) {
-                continue;
-            }
-            match outgoing(route) {
-                Ok(outgoing) => {
-                    for (line, item) in outgoing.lines(route) {
-                        lines.push_str(&line.to_string());
-                        lines.push('\n');
-                        sent.push((route, item));
-                    }
+    let mut lines = String::new();
+    let mut sent = Vec::new();
+    for route in routes {
+        match outgoing(route) {
+            Ok(items) => {
+                for (line, item) in items {
+                    lines.push_str(&line.to_string());
+                    lines.push('\n');
+                    sent.push((route, item));
                 }
-                Err(error) => keep(&mut failures, &route.path, "read mail", error),
             }
+            Err(error) => keep(&mut failures, &route.path, "read mail", error),
         }
-        if sent.is_empty() {
-            break;
-        }
-        let mut replies = import(machine, &lines);
-        for (route, item) in sent {
-            let result = match &mut replies {
-                Err(failure) => Err((failure.stage, failure.error.clone())),
-                Ok(replies) => confirmation(replies, &route.path, item.id())
-                    .and_then(|()| item.confirm(route))
-                    .map_err(|error| ("wg mail import", error)),
-            };
-            if let Err((stage, error)) = result {
-                keep(&mut failures, &route.path, stage, error);
-            }
+    }
+    if sent.is_empty() {
+        return Ok(failures);
+    }
+    let replies = import(machine, &lines);
+    for (route, item) in sent {
+        let result = match &replies {
+            Err(failure) => Err((failure.stage, failure.error.clone())),
+            Ok(replies) => item
+                .record(route, replies)
+                .map_err(|error| ("wg mail import", error)),
+        };
+        if let Err((stage, error)) = result {
+            keep(&mut failures, &route.path, stage, error);
         }
     }
     Ok(failures)
 }
 
-/// What one worker needs now: first which of its jobs are closed, then its mail.
-struct Outgoing {
-    closed: Option<Closed>,
-    messages: Vec<Message>,
-}
-
 enum Item {
-    Closed(Closed),
-    Mail(String),
-}
-
-impl Outgoing {
-    fn lines(self, route: &Route) -> Vec<(Value, Item)> {
-        let closed = self.closed.map(|jobs| {
-            let line = json!({"worktree":route.path,"dispatch":route.dispatch,prepare::JOBS:jobs});
-            (line, Item::Closed(jobs))
-        });
-        let mail = self.messages.into_iter().map(|message| {
-            let line = json!({"worktree":route.path,"message":message});
-            (line, Item::Mail(message.id))
-        });
-        closed.into_iter().chain(mail).collect()
-    }
+    Closed(BTreeSet<String>),
+    Mail { id: String, job: bool },
 }
 
 impl Item {
-    fn id(&self) -> &str {
-        match self {
-            Self::Closed(_) => prepare::JOBS,
-            Self::Mail(id) => id,
-        }
-    }
-
-    /// The machine confirmed it.
-    fn confirm(&self, route: &Route) -> Result<()> {
+    /// Save what the machine answered for this item.
+    fn record(&self, route: &Route, replies: &Imported) -> Result<()> {
         let coordinator = Mailbox::at(&route.effort);
         let _lock = coordinator.lock()?;
         match self {
-            Self::Mail(id) => coordinator.mark_sent(id),
-            Self::Closed(jobs) => coordinator.record_closed(&route.dispatch, &jobs.closed),
+            Self::Closed(jobs) => {
+                confirmation(replies, &route.path, prepare::CLOSED)?;
+                coordinator.record_closed(&route.dispatch, jobs)
+            }
+            Self::Mail { id, job } => {
+                let confirmed = confirmation(replies, &route.path, id);
+                if *job && replies.contains_key(&(route.path.clone(), id.clone())) {
+                    coordinator.import_answered(id)?;
+                }
+                confirmed?;
+                coordinator.mark_sent(id)
+            }
         }
     }
 }
 
-/// Read the row and the outbox again for each call. An answered job needs no delivery. A closed
-/// job stays in the outbox until the machine confirms that its worker cannot read it.
-fn outgoing(route: &Route) -> Result<Outgoing> {
+/// The import lines for one worker: first which of its jobs are closed, then its mail. Read the
+/// row and the outbox again for each call. An answered job needs no delivery.
+///
+/// A job goes out only under the job lock, and with a mark until the machine answers. `wg done`
+/// and the next job wait for that answer. So no job can close while its import is open.
+fn outgoing(route: &Route) -> Result<Vec<(Value, Item)>> {
     let coordinator = Mailbox::at(&route.effort);
     let _lock = coordinator.lock()?;
     let (queued, problems) = coordinator.queued(COORDINATOR, &route.dispatch)?;
+    // Another command can hold this lock for a long time. The job then waits for the next pass.
+    let job_lock = if queued.iter().any(|message| message.kind.is_job()) {
+        crate::jobs::launch::try_lock_dir(&route.effort)?
+    } else {
+        None
+    };
     for problem in problems {
         eprintln!("warn mail: {problem}");
     }
@@ -580,12 +563,49 @@ fn outgoing(route: &Route) -> Result<Outgoing> {
             coordinator.mark_sent(&message.id)?;
         }
     }
-    Ok(Outgoing {
-        closed: (!closing.is_empty())
-            .then(|| Closed::new(&row, closing))
-            .flatten(),
-        messages,
-    })
+    let mut items = Vec::new();
+    if !closing.is_empty() {
+        let line = json!({"worktree":route.path,"dispatch":route.dispatch,prepare::CLOSED:closing});
+        items.push((line, Item::Closed(closing)));
+    }
+    for message in messages {
+        let job = message.kind.is_job();
+        if job {
+            if job_lock.is_none() {
+                continue;
+            }
+            coordinator.import_starts(&message.id)?;
+        }
+        let line = json!({"worktree":route.path,"message":message});
+        let id = message.id;
+        items.push((line, Item::Mail { id, job }));
+    }
+    Ok(items)
+}
+
+/// Refuse to close or replace a job while its worker on another machine may or may not have it:
+/// the worker could still do the job, and its replacement would repeat the work.
+pub(crate) fn check_delivery(
+    ctx: &Context<'_>,
+    key: &str,
+    row: &Value,
+    unconfirmed: bool,
+) -> Result<()> {
+    let Some(machine) = label(row) else {
+        return Ok(());
+    };
+    let Some(job) = Mailbox::at(ctx.dir).unconfirmed(row)? else {
+        return Ok(());
+    };
+    if unconfirmed {
+        eprintln!(
+            "warn {key}: the delivery of job {job} is not confirmed: the worker on {machine} can still do it"
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "{key}: job {job}: delivery is not confirmed; try again after the next contact with {machine}. If that machine does not come back: wg done <plan-dir> {key} --failed <reason> --unconfirmed"
+    ))
 }
 
 /// The error of each imported message, by its path and ID.
@@ -614,10 +634,10 @@ fn import(machine: &HerdrMachine, lines: &str) -> std::result::Result<Imported, 
 }
 
 /// A message is delivered only when the machine names its path and its ID.
-fn confirmation(replies: &mut Imported, path: &str, id: &str) -> Result<()> {
-    match replies.remove(&(path.to_owned(), id.to_owned())) {
+fn confirmation(replies: &Imported, path: &str, id: &str) -> Result<()> {
+    match replies.get(&(path.to_owned(), id.to_owned())) {
         Some(None) => Ok(()),
-        Some(Some(error)) => Err(error),
+        Some(Some(error)) => Err(error.clone()),
         None => Err(format!("the import of mail {id} is not confirmed")),
     }
 }
@@ -625,8 +645,8 @@ fn confirmation(replies: &mut Imported, path: &str, id: &str) -> Result<()> {
 /// Save one job on the machine now. A restarted agent reads it with its first prompt.
 pub(super) fn deliver(machine: &HerdrMachine, path: &str, message: &Message) -> Result<()> {
     let line = json!({"worktree":path,"message":message}).to_string();
-    let mut replies = import(machine, &line).map_err(|error| error.to_string())?;
-    confirmation(&mut replies, path, &message.id)
+    let replies = import(machine, &line).map_err(|error| error.to_string())?;
+    confirmation(&replies, path, &message.id)
         .map_err(|error| format!("machine {}: {error}", machine.label))
 }
 

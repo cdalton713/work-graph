@@ -149,23 +149,6 @@ impl JobState {
     }
 }
 
-/// What a worker must know about its jobs before it reads its mail.
-#[derive(Deserialize, Serialize)]
-pub(super) struct Closed {
-    pub open: Option<String>,
-    pub closed: BTreeSet<String>,
-}
-
-impl Closed {
-    /// None: the row names no job, so nothing is known about the inbox of its worker.
-    pub(super) fn new(row: &Value, closed: BTreeSet<String>) -> Option<Self> {
-        current_job(row).map(|job| Self {
-            open: job.state.is_open().then(|| job.id.to_owned()),
-            closed,
-        })
-    }
-}
-
 pub(crate) struct CurrentJob<'a> {
     pub id: &'a str,
     pub state: JobState,
@@ -428,8 +411,7 @@ impl Mailbox {
         Ok(Some(self.spec_file(job)?).filter(|path| path.is_file()))
     }
 
-    /// The closed jobs of a worker on another machine that it can still find unread there: a
-    /// command can close a job while the machine saves it or after a lost confirmation.
+    /// The closed jobs of a worker on another machine that it can still find unread there.
     pub(super) fn closing(&self, row: &Value) -> Result<BTreeSet<String>> {
         let mut jobs: BTreeSet<_> = self
             .outgoing()?
@@ -458,27 +440,48 @@ impl Mailbox {
             if self.has("out", job)? {
                 self.mark_sent(job)?;
             }
+            self.import_answered(job)?;
         }
         Ok(())
     }
 
-    /// Close jobs in the inbox of a worker: each named job, and each unread one that is not the
-    /// open job. The read receipt is the mark, so a job that arrives later stays closed too.
-    pub(super) fn close_jobs(&self, worker: &str, jobs: &Closed) -> Result<()> {
-        let unread = self
-            .inbox()?
-            .into_iter()
-            .filter(|message| message.to == worker && message.kind.is_job());
-        let named = jobs
-            .closed
-            .iter()
-            .map(|job| Message::new(job.clone(), Kind::FollowUp, worker, true, Value::Null));
-        for message in unread.chain(named) {
-            if jobs.open.as_ref() != Some(&message.id) {
-                self.receipt(&message)?;
-            }
+    /// Close the named jobs of a worker on this machine, and no other job. The read receipt is
+    /// the mark, so a job that arrives later stays closed too.
+    pub(super) fn close_jobs(&self, worker: &str, jobs: &BTreeSet<String>) -> Result<()> {
+        for job in jobs {
+            self.receipt(&Message::new(
+                job.clone(),
+                Kind::FollowUp,
+                worker,
+                true,
+                Value::Null,
+            ))?;
         }
         Ok(())
+    }
+
+    /// The import of this job starts now, and its answer can get lost.
+    pub(super) fn import_starts(&self, job: &str) -> Result<()> {
+        save(&self.file("unconfirmed", job)?, &Value::Null)
+    }
+
+    /// The machine of the worker answered: it has the job, or it refused it.
+    pub(super) fn import_answered(&self, job: &str) -> Result<()> {
+        match fs::remove_file(self.file("unconfirmed", job)?) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.to_string()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The open job of a row that its worker on another machine may or may not have. The job
+    /// lock of the effort keeps this answer true, because each import of a job starts under it.
+    pub(super) fn unconfirmed<'a>(&self, row: &'a Value) -> Result<Option<&'a str>> {
+        match current_job(row) {
+            Some(job) if job.state.is_open() && self.has("unconfirmed", job.id)? => {
+                Ok(Some(job.id))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Move a delivered message out of the outbox. A repeated call has no effect.
@@ -823,8 +826,15 @@ pub(crate) fn deliver_pending(effort: &Path, km: &Value, host: &str) -> Result<(
         let _worker_lock = worker.lock()?;
         // A job can close between its delivery and the read.
         let km = crate::state::load_keymap(effort).map_err(|e| e.to_string())?;
-        if let Some(jobs) = Closed::new(worker_row(&km, host, dispatch), BTreeSet::new()) {
-            worker.close_jobs(dispatch, &jobs)?;
+        if let Some(current) = current_job(worker_row(&km, host, dispatch)) {
+            for message in worker.inbox()? {
+                if message.to == dispatch
+                    && message.kind.is_job()
+                    && !(current.state.is_open() && current.id == message.id)
+                {
+                    worker.receipt(&message)?;
+                }
+            }
         }
         worker.deliver(dispatch, |message| {
             if message.to != COORDINATOR || message.dispatch != dispatch {

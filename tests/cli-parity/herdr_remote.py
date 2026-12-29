@@ -23,6 +23,7 @@ GIT = "/usr/bin/git"
 LABEL, ALIAS = "box-b", "boxb"
 PR_URL = "https://example.invalid/pr/7"
 ORIGIN = "git@example.invalid:owner/app.git"
+NO_ACCESS = "git on that machine cannot read origin in an SSH session"
 BRANCH = "wg/sample-local-00-a"
 
 
@@ -742,6 +743,12 @@ def check_doctor(box):
     box.link(herdr_host="box-c")
     assert "box-c" in doctor()
     box.link()
+    # git in an SSH session has no login for the origin. Nothing asks for one.
+    box.git(box.repo, "remote", "set-url", "origin", "ext::false")
+    failed = doctor()
+    assert failed.startswith("FAIL") and NO_ACCESS in failed and "deploy key" in failed, failed
+    box.git(box.repo, "remote", "set-url", "origin", ORIGIN)
+    assert doctor().startswith("ok")
 
 
 def check_locks(box):
@@ -1133,6 +1140,12 @@ def restart_spec(box):
 def base_checks(box):
     """Only the base that origin has now can admit a new or an existing worktree."""
     origin = box.root / "origin.git"
+    # git there has the right address, but it cannot read it.
+    hidden = box.root / "hidden.git"
+    origin.rename(hidden)
+    refused = box.dispatch(code=2, contains=NO_ACCESS)
+    assert "deploy key" in refused and not box.path.exists() and not box.starts()
+    hidden.rename(origin)
     tip, old = (box.git(origin, "rev-parse", ref) for ref in ("main", "main~1"))
     # The branch exists one commit behind the base. A retry must not accept its worktree.
     box.git(box.repo, "branch", BRANCH, old)

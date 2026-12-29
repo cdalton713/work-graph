@@ -70,6 +70,13 @@ pub(super) struct Receipt {
     pub setup: String,
 }
 
+/// The coordinator and the worker machine give the same reason and the same repair.
+pub(super) fn no_origin_access(error: &str) -> String {
+    format!(
+        "git on that machine cannot read origin in an SSH session ({error}). Give its clone access that needs no login, for example an SSH key or a read-only deploy key; a login in the macOS keychain does not work there"
+    )
+}
+
 /// The identity of the origin, without a user, a token, or a scheme.
 pub(super) fn origin(repo: &Path) -> Result<String> {
     // An `insteadOf` rule can turn a shorthand into the full address, or the reverse.
@@ -360,15 +367,13 @@ fn checkout(
             &refspec,
         ],
     ) {
-        return Err(
-            if git(repo, &["ls-remote", "origin", &pushed]).is_ok_and(|found| found.is_empty()) {
-                format!(
-                    "origin/{base} is missing: push {base} before you place a node above it on another machine"
-                )
-            } else {
-                error
-            },
-        );
+        return Err(match git(repo, &["ls-remote", "origin", &pushed]) {
+            Ok(found) if found.is_empty() => format!(
+                "origin/{base} is missing: push {base} before you place a node above it on another machine"
+            ),
+            Ok(_) => error,
+            Err(error) => no_origin_access(&error),
+        });
     }
     let commit = git(repo, &["rev-parse", "--verify", &upstream])?;
     let branch_exists = git(repo, &["show-ref", "--verify", "--quiet", &reference]).is_ok();

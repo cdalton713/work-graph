@@ -203,6 +203,24 @@ pub(in crate::host) fn check_version(
     ))
 }
 
+/// Check that git there can read `origin` of the clone in an SSH session, as `wg dispatch` does.
+/// Nothing can ask for a password: the session has no terminal, and git gets no prompt program.
+pub(in crate::host) fn check_origin(machine: &HerdrMachine) -> std::result::Result<(), Failure> {
+    let stage = "git ls-remote origin";
+    let command = format!(
+        "GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= SSH_ASKPASS_REQUIRE=never git -C {} ls-remote origin HEAD",
+        machine::quote(&machine.repo.to_string_lossy())
+    );
+    match call(machine, stage, &command, None, DOCTOR_LIMIT, false) {
+        Ok(_) => Ok(()),
+        Err(failure) if failure.unreachable => Err(failure),
+        Err(failure) => Err(Failure::new(
+            stage,
+            prepare::no_origin_access(&failure.error),
+        )),
+    }
+}
+
 pub(in crate::host) fn hostname(alias: &str) -> std::result::Result<String, String> {
     machine::output(&mut ssh(alias, "hostname"), DOCTOR_LIMIT)
         .map(|name| name.trim().to_owned())

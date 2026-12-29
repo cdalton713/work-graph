@@ -1,4 +1,5 @@
 use super::*;
+use crate::host::mailbox::{self, JobState};
 use crate::{
     linear::{Client, LinearHttp, SystemTiming},
     state::{PlanLock, load_keymap},
@@ -15,17 +16,107 @@ pub struct Context<'a> {
     pub dir: &'a Path,
     pub install: &'a Installation,
     pub plan: &'a Value,
+    /// The job lock while this command holds it.
+    pub(crate) job_lock: std::cell::RefCell<std::rc::Weak<std::fs::File>>,
+    /// Another command changed the reservation of this one, so the job is not its own now.
+    pub(super) job_changed: std::cell::Cell<bool>,
 }
-impl Context<'_> {
+impl<'a> Context<'a> {
+    pub fn new(dir: &'a Path, install: &'a Installation, plan: &'a Value) -> Self {
+        Self {
+            dir,
+            install,
+            plan,
+            job_lock: Default::default(),
+            job_changed: Default::default(),
+        }
+    }
+
+    /// Make a call to another machine with the job lock released, so that a slow machine holds
+    /// no other command of the effort. `row` reserves the work, and this command must record
+    /// nothing when that reservation changed.
+    pub(crate) fn unlocked<T>(
+        &self,
+        k: &str,
+        row: &Value,
+        call: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        let Some(lock) = self.job_lock.borrow().upgrade() else {
+            return Ok(call());
+        };
+        lock.unlock().map_err(|e| e.to_string())?;
+        let result = call();
+        lock.lock().map_err(|e| e.to_string())?;
+        self.check_reserved(k, row, &self.km()?["run"]["nodes"][k])?;
+        Ok(result)
+    }
+
+    /// Whether the run row still has the reservation that this command read or wrote. The job
+    /// lock does not hold `wg run set`, and `unlocked` gives the lock to other commands.
+    fn check_reserved(&self, k: &str, reserved: &Value, now: &Value) -> Result<(), String> {
+        let same = [
+            "machine",
+            "state",
+            "step",
+            "job",
+            "agent",
+            "path",
+            "branch",
+            "parent",
+            "lower",
+            "dispatch",
+            "binding",
+            "mail_job",
+            "mail_pending",
+            "mail_settled",
+            "mail_start",
+            "mail_claim",
+        ]
+        .iter()
+        .all(|field| reserved[*field] == now[*field]);
+        if same {
+            return Ok(());
+        }
+        self.job_changed.set(true);
+        Err(format!(
+            "{k}: another command changed the job at the same time: run wg next"
+        ))
+    }
+
+    /// Change a run row only while it still has the reservation of this command, and return the
+    /// new reservation. The compare and the write are under one plan lock. Use this for each
+    /// write that follows a call to herdr or to another machine.
+    pub(crate) fn change_reserved(
+        &self,
+        k: &str,
+        cmd: &str,
+        reserved: &Value,
+        f: impl FnOnce(&mut Value),
+    ) -> Result<Value, String> {
+        let mut saved = Value::Null;
+        self.change(k, cmd, |row| {
+            self.check_reserved(k, reserved, row)?;
+            f(row);
+            saved = row.clone();
+            Ok(())
+        })?;
+        saved["host"] = reserved["host"].clone();
+        Ok(saved)
+    }
+
+    /// The saved keymap, with the rows of each host in their own store.
+    pub(crate) fn stored(&self) -> Result<Value, String> {
+        load_keymap(self.dir).map_err(|e| e.to_string())
+    }
     pub fn km(&self) -> Result<Value, String> {
-        let km = load_keymap(self.dir).map_err(|e| e.to_string())?;
+        let km = self.stored()?;
         Ok(match crate::host::view(&km) {
             std::borrow::Cow::Owned(view) => view,
             std::borrow::Cow::Borrowed(_) => km,
         })
     }
     pub(super) fn admitted_keymap(&self) -> Result<Value, String> {
-        let km = load_keymap(self.dir).map_err(|e| e.to_string())?;
+        let km = self.stored()?;
         crate::host::check_caller(&km)?;
         Ok(km)
     }
@@ -388,13 +479,28 @@ pub(super) fn done(
     let effect = mail
         .map(|id| {
             let stored = ctx.admitted_keymap()?;
-            crate::local::mail::begin(ctx.dir, &stored, k, id, crate::host::mailbox::Effect::Done)
+            crate::local::mail::begin(ctx.dir, &stored, k, id, mailbox::Effect::Done)
         })
         .transpose()?;
-    let km = ctx.km()?;
+    let stored = ctx.stored()?;
+    let km = crate::host::view(&stored);
     let row = &km["run"]["nodes"][k];
     if effect.as_ref().is_some_and(|effect| effect.done) {
         return Ok(0);
+    }
+    let job = row["host"]
+        .is_string()
+        .then(|| mailbox::current_job(row))
+        .flatten();
+    if effect.is_none()
+        && let Some(job) = &job
+        && job.state == JobState::Pending
+        && (failed.is_none() || mailbox::unsettled_completion(ctx.dir, row)?.is_some())
+    {
+        return Err(format!("{k}: job {}: {}", job.id, job.state.refusal()));
+    }
+    if let Some(effect) = &effect {
+        crate::host::remote::save_receipt(ctx, k, &effect.message)?;
     }
     let result = finish_job(
         ctx,
@@ -402,16 +508,15 @@ pub(super) fn done(
         dispatch.or_else(|| effect.as_ref().map(|e| e.message.dispatch.as_str())),
         failed,
         worktree,
-        &km,
+        &stored,
         effect.as_ref(),
     )?;
     if result == 0 {
-        if row["host"].is_string()
-            && row["mail_job"].is_string()
+        if let Some(job) = &job
             && (failed.is_none() || effect.is_some())
         {
             ctx.change(k, "done", |current| {
-                current["mail_settled"] = row["mail_job"].clone();
+                mailbox::settle(current, job.id);
                 Ok(())
             })?;
         }
@@ -428,9 +533,12 @@ fn finish_job(
     dispatch: Option<&str>,
     failed: Option<&str>,
     worktree: Option<&Path>,
-    km: &Value,
+    stored: &Value,
     effect: Option<&crate::local::mail::MailEffect>,
 ) -> Result<u8, String> {
+    let km = &*crate::host::view(stored);
+    let hosted = crate::host::selected_row(stored, k).0 != "orca";
+    let remote_machine = crate::host::remote::of_node(stored, k);
     ctx.lease(km, k)?;
     let snap = crate::workflow::snapshot(ctx.install, ctx.plan, km)?;
     let node = ctx.node(k)?;
@@ -471,6 +579,10 @@ fn finish_job(
             row["dispatch"].as_str().unwrap_or("not recorded")
         ));
     }
+    // The result can arrive before an interrupted start wrote its claim comment.
+    if hosted && row["state"] == "running" && row["step"] == "receipt" {
+        crate::host::finish_receipt(ctx, k, "done")?;
+    }
     if !labels.is_empty() {
         ctx.labels(
             id,
@@ -485,8 +597,11 @@ fn finish_job(
         }
         if failed.is_some() {
             r["state"] = "failed".into();
-            if effect.is_none() && row["host"].is_string() && row["mail_job"].is_string() {
-                r["mail_settled"] = row["mail_job"].clone();
+            if effect.is_none()
+                && row["host"].is_string()
+                && let Some(job) = mailbox::current_job(row)
+            {
+                mailbox::settle(r, job.id);
             }
         } else {
             r.as_object_mut().unwrap().remove("state");
@@ -528,7 +643,8 @@ fn finish_job(
                 .split_once("::")
                 .map(|(_, p)| Path::new(p))
         })
-        .filter(|p| !p.as_os_str().is_empty());
+        .filter(|p| !p.as_os_str().is_empty())
+        .filter(|_| remote_machine.is_none());
     let gh_dir = cwd.unwrap_or(ctx.dir);
     let pr = if let Some(pr) = row["pr"].as_str() {
         pr.to_owned()

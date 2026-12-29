@@ -4,7 +4,7 @@ mod command;
 pub use command::command;
 #[cfg(test)]
 pub(crate) use command::run_test_command;
-pub(crate) use command::{archive, ordered};
+pub(crate) use command::{archive, display, ordered};
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -14,7 +14,13 @@ pub struct Snapshot {
     pub statuses: BTreeMap<String, String>,
 }
 
-fn status(issue: &Value, human: &str) -> Result<String, String> {
+pub(crate) fn status(issue: &Value, human: &str) -> Result<String, String> {
+    let state = &issue["state"];
+    let kind = state["type"].as_str().ok_or("missing issue state type")?;
+    // A canceled or duplicate issue is closed for good: a wait label left on it asks for nothing.
+    if matches!(kind, "canceled" | "duplicate") {
+        return Ok("Canceled".into());
+    }
     let labels = issue["labels"]["nodes"]
         .as_array()
         .ok_or("missing issue labels")?;
@@ -28,10 +34,8 @@ fn status(issue: &Value, human: &str) -> Result<String, String> {
     if has(&format!("needs-{slug}")) {
         return Ok(format!("Needs {human}"));
     }
-    let state = &issue["state"];
-    let name = match state["type"].as_str().ok_or("missing issue state type")? {
+    let name = match kind {
         "completed" => "Done",
-        "canceled" | "duplicate" => "Canceled",
         _ => match state["name"].as_str().ok_or("missing issue state name")? {
             "Ready for Deploy" => "Merged",
             "External QA" | "In Review" if has("ready-to-merge") => "Ready to Merge",
@@ -141,6 +145,16 @@ fn workspace<'a>(installation: &'a Installation, plan: &'a Value) -> Result<&'a 
         .ok_or_else(|| "missing workspace".into())
 }
 
+/// Whether the project labels of the plan's workspace belong to the team.
+fn team_labels(installation: &Installation, plan: &Value) -> Result<bool, String> {
+    let scope = workspace(installation, plan)?;
+    Ok(installation
+        .workspaces()
+        .iter()
+        .find(|w| w["id"] == scope)
+        .is_none_or(|w| w["team_labels"] != false))
+}
+
 pub(crate) type Linear = Client<'static, Value, LinearHttp, SystemTiming>;
 
 pub(crate) fn client(installation: &Installation, plan: &Value) -> Result<Linear, String> {
@@ -156,12 +170,13 @@ pub(crate) fn client(installation: &Installation, plan: &Value) -> Result<Linear
 pub(crate) mod cleanup;
 pub use cleanup::cleanup_worktrees;
 
+mod hold;
 mod load;
 
 mod transition;
 
 pub(crate) mod settings;
-pub(crate) use settings::coordinator_settings;
+pub(crate) use settings::{coordinator_settings, worktree_title};
 
 fn journal(dir: &std::path::Path, cmd: &str, old: &Value, new: &Value) {
     if let Err(e) = crate::local::record_workflow(dir, cmd, old, new) {

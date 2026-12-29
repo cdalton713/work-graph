@@ -134,7 +134,8 @@ def main():
     commands = [case.removeprefix("service | ") for case in cases]
     native = command != REFERENCE and not python_candidate
     native_help_flags = {
-        "claim --help": {"--mail"}, "done --help": {"--mail"}, "move --help": {"--mail"},
+        "claim --help": {"--mail", "--unconfirmed"}, "done --help": {"--mail"}, "move --help": {"--mail"},
+        "dispatch --help": {"--machine"},
         "agents --help": {"--host", "--session"},
         "health --help": {"--host", "--session"},
         "wake --help": {"--clear", "--host", "--session"},

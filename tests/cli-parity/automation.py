@@ -69,7 +69,10 @@ elif args[:2] == ["worktree", "show"]:
 elif args[:2] == ["worktree", "list"]:
     result = {"worktrees":[{"id":"repo::core","path":os.environ["PLAN"]}]}
 elif args[:2] == ["worktree", "create"]:
-    result = {"worktree":{"id":"health","path":os.environ["CHECK"]}}
+    result = {"worktree":{"id":"repo::health","path":os.environ["CHECK"],
+                          "branch":"refs/heads/" + args[args.index("--branch") + 1]}}
+elif args[:2] == ["worktree", "set"]:
+    result = {}
 elif args[:2] == ["automations", "create"]:
     result = {"automation":{"id":"schedule"}}
 elif args[:2] in (["automations","edit"],["automations","remove"]):
@@ -134,6 +137,8 @@ print("fixture")
         assert cli("health", effort) == "health off; no check yet\n"
         cli("health", effort, "--install")
         args = events()[-1]
+        named, = (e for e in events() if e[:2] == ["worktree", "set"])
+        assert named[2:6] == ["--worktree", "id:repo::health", "--display-name", "Example: health"], named
         assert shlex.split(args[args.index("--precheck") + 1])[-4:] == [str(launcher), "health", str(effort), "--due"]
         assert args[args.index("--trigger") + 1] == "0 * * * *"
         assert row()["health_worktree"] == str(check_tree)

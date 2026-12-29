@@ -27,6 +27,9 @@ enum Job {
         key: String,
         #[command(flatten)]
         agent: launch::Agent,
+        /// The herdr machine that runs the worker (default: agents.worker.machine in plan.json).
+        #[arg(long, conflicts_with = "worktree")]
+        machine: Option<String>,
         #[arg(long, conflicts_with = "run")]
         worktree: Option<PathBuf>,
         #[arg(long)]
@@ -47,6 +50,10 @@ enum Job {
         work_file: Option<PathBuf>,
         #[arg(long)]
         mail: Option<String>,
+        /// Give the worker this job although its machine did not confirm that an earlier job is
+        /// closed. The worker can still do that job.
+        #[arg(long)]
+        unconfirmed: bool,
     },
     Started {
         dir: PathBuf,
@@ -124,25 +131,35 @@ fn execute(job: Job) -> Result<u8, String> {
         | Job::Cleanup { dir, .. }
         | Job::Evidence { dir, .. } => dir,
     };
+    let admitted = match &job {
+        Job::Dispatch { key, machine, .. } => {
+            launch::admit_machine(&install, dir, key, machine.as_deref())?
+        }
+        _ => None,
+    };
     if admit {
         crate::page::refresh_admitted(&install, dir)?;
     } else {
         crate::page::refresh_workflow(&install, dir, false)?;
     }
     let plan = install.config.load_plan(dir).map_err(|e| e.to_string())?;
-    let ctx = lifecycle::Context {
-        dir,
-        install: &install,
-        plan: &plan,
-    };
+    let ctx = lifecycle::Context::new(dir, &install, &plan);
     match &job {
         Job::Dispatch {
             key,
             agent,
+            machine,
             worktree,
             run,
             ..
-        } => launch::dispatch(&ctx, key, agent, worktree.as_deref(), *run),
+        } => launch::dispatch(
+            &ctx,
+            key,
+            agent,
+            (machine.as_deref(), admitted.as_deref()),
+            worktree.as_deref(),
+            *run,
+        ),
         Job::Claim {
             key,
             job,
@@ -151,6 +168,7 @@ fn execute(job: Job) -> Result<u8, String> {
             takeover,
             work_file,
             mail,
+            unconfirmed,
             ..
         } => launch::claim(
             &ctx,
@@ -162,6 +180,7 @@ fn execute(job: Job) -> Result<u8, String> {
             launch::ClaimInput {
                 work: work_file.as_deref(),
                 mail: mail.as_deref(),
+                unconfirmed: *unconfirmed,
             },
         ),
         Job::Started { key, fields, .. } => lifecycle::started(&ctx, key, fields),
@@ -228,7 +247,7 @@ fn output(cmd: &mut Command) -> Result<String, String> {
     }
     Ok(String::from_utf8_lossy(&r.stdout).trim().to_owned())
 }
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     output(Command::new("git").current_dir(dir).args(args))
 }
 fn list(v: &Value) -> Result<&Vec<Value>, String> {

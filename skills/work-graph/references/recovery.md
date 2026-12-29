@@ -61,7 +61,7 @@ Every added node names its **anchor**: the open merge point (a pre-merge task, w
 2. Check: `wg check <plan-dir>` (exit 0), `wg load <plan-dir>` (dry run: review it), `wg load <plan-dir> --apply --prune`, `wg owns overlap <plan-dir> <every task key of the affected wave>` (exit 0), and `st ls`: each lane branch's parent matches its lane edge.
 3. `wg ready <plan-dir> --apply`. Update the `PLAN.md` flowchart and, if the wave changed, `wg run set <plan-dir> @effort wave=<keys>`.
 
-Done when: every check in step 2 passes and a new `wg load <plan-dir>` reports no change.
+Done when: every check in step 2 passes and a new `wg load <plan-dir>` reports no change. A line `relation <a> blocks <b>: skipped (<a> is closed and archived)` is not a change: Linear refuses a relation of an archived issue, and the edge stays in `plan.json`.
 
 ## Run state
 
@@ -76,6 +76,7 @@ Each `wg` command that changes a status, a claim, or a run row also appends one 
 | Field | Written by |
 |---|---|
 | `branch`, `parent`, `lower`, `agent`, `job`, `state` (`creating`, `starting`, `running`, `failed`) | `wg dispatch`, `wg claim`, `wg started`, `wg done` |
+| `place` | `wg dispatch`: the number of the lane or the spike under the coordinator in Orca (ordering.md "Branches and worktrees") |
 | `path`, `worktree`, `task`, `dispatch`; `@effort` `run_id` | `wg dispatch --worktree` (`path`), `wg dispatch --run`, `wg claim --send`, `wg started` |
 | `model` | `wg dispatch --model`: the model that `worker-start` passes to the agent |
 | `step` (`claim`, `status`, `parent`, `child`, `track`, `spec`, `start`, `send`, `receipt`), `retry_request` | `wg dispatch` and `wg claim --send`: the step that runs or failed, and the request id of a lost Orca reply. `wg started` removes `retry_request`, and `step` after the claim comment. `step=receipt` with `state=running`: the claim comment is missing (`wg next` prints `reconcile`). |

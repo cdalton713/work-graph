@@ -13,12 +13,112 @@ use wg::{
 };
 
 #[test]
-fn herdr_recovers_worker_jobs_after_a_session_restart() {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/cli-parity/herdr_workers.py");
+fn herdr_runs_a_worker_on_another_machine() {
+    herdr_remote("sequence");
+}
+
+#[test]
+fn a_lost_start_reply_starts_no_finished_remote_worker_again() {
+    herdr_remote("lost_start_reply");
+}
+
+#[test]
+fn an_unreadable_remote_outbox_is_an_error_and_not_empty() {
+    herdr_remote("unreadable_outbox");
+}
+
+#[test]
+fn a_closed_job_never_reaches_or_wakes_a_remote_worker() {
+    herdr_remote("cancelled_jobs");
+}
+
+#[test]
+fn a_remote_worker_gets_no_new_work_before_its_machine_confirms_the_close() {
+    herdr_remote("closed_offline");
+}
+
+#[test]
+fn a_close_says_that_the_remote_worker_had_read_the_job() {
+    herdr_remote("read_before_close");
+}
+
+#[test]
+fn a_job_closed_before_the_read_never_reaches_or_wakes_a_remote_worker() {
+    herdr_remote("closed_unread");
+}
+
+#[test]
+fn a_late_import_closes_only_the_jobs_that_it_names() {
+    herdr_remote("late_import");
+}
+
+#[test]
+fn a_path_or_state_saved_during_a_remote_call_stays_and_stops_the_start() {
+    herdr_remote("reserved_row");
+}
+
+#[test]
+fn a_lost_dispatch_keeps_the_shared_claim_of_the_other_one() {
+    herdr_remote("overlapping_dispatch");
+}
+
+#[test]
+fn a_restarted_remote_worker_gets_the_exact_spec_of_its_job() {
+    herdr_remote("restart_spec");
+}
+
+#[test]
+fn a_remote_worktree_needs_the_base_that_origin_has_now() {
+    herdr_remote("base_checks");
+}
+
+#[test]
+fn a_retry_finds_one_slow_remote_preparation_through_a_link() {
+    herdr_remote("one_preparation");
+}
+
+#[test]
+fn a_missing_remote_worktree_keeps_no_prompt_from_another_worker() {
+    herdr_remote("missing_worktree");
+}
+
+fn herdr_remote(part: &str) {
+    run_fixture("herdr_remote.py", &[part]);
+}
+
+#[test]
+fn an_unreadable_local_result_blocks_a_herdr_restart() {
+    herdr_workers("unreadable_result");
+}
+
+#[test]
+fn a_closed_herdr_follow_up_never_reaches_the_worker() {
+    herdr_workers("closed_follow_up");
+}
+
+#[test]
+fn a_row_changed_during_a_local_restart_lookup_stays_and_stops_the_restart() {
+    herdr_workers("changed_restart");
+}
+
+#[test]
+fn the_documented_downgrade_steps_close_all_herdr_work() {
+    herdr_workers("downgrade_steps");
+}
+
+fn herdr_workers(part: &str) {
+    run_fixture("herdr_workers.py", &[part]);
+}
+
+fn run_fixture(name: &str, args: &[&str]) {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/cli-parity")
+        .join(name);
     let output = Command::new("python3")
         .args(["-IB"])
         .arg(script)
         .arg(env!("CARGO_BIN_EXE_wg"))
+        .args(args)
         .output()
         .unwrap();
     assert!(
@@ -27,6 +127,71 @@ fn herdr_recovers_worker_jobs_after_a_session_restart() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn herdr_recovers_worker_jobs_after_a_session_restart() {
+    herdr_workers("session_restart");
+}
+
+#[test]
+fn herdr_adopts_a_job_that_finished_before_its_start_was_saved() {
+    herdr_workers("adopted_jobs");
+}
+
+#[test]
+fn herdr_adopts_a_job_that_finishes_while_a_resume_looks_for_its_agent() {
+    herdr_workers("finish_during_claim");
+}
+
+#[test]
+fn herdr_keeps_the_agent_of_an_interrupted_restart() {
+    herdr_workers("interrupted_restart_lives");
+}
+
+#[test]
+fn herdr_does_not_start_a_finished_restart_again() {
+    herdr_workers("finished_restart");
+}
+
+#[test]
+fn herdr_refuses_the_result_of_a_replaced_job() {
+    herdr_workers("replaced_result");
+}
+
+#[test]
+fn herdr_finishes_the_message_that_prompted_an_adopted_claim() {
+    herdr_workers("prompted_claim");
+}
+
+#[test]
+fn herdr_finishes_the_receipt_of_a_finished_job() {
+    herdr_workers("claim_receipt");
+}
+
+#[test]
+fn herdr_settles_only_the_current_job_without_mail() {
+    herdr_workers("done_without_mail");
+}
+
+#[test]
+fn herdr_keeps_a_result_from_a_claim() {
+    herdr_workers("result_as_claim");
+}
+
+#[test]
+fn herdr_adopts_a_finished_job_from_a_changed_tab() {
+    herdr_workers("split_tab");
+}
+
+#[test]
+fn herdr_repeats_the_open_steps_of_a_prompted_claim() {
+    herdr_workers("repeated_claim");
+}
+
+#[test]
+fn herdr_does_not_start_a_finished_first_job_again() {
+    herdr_workers("first_start");
 }
 
 #[test]
@@ -1214,6 +1379,39 @@ fn doctor_reports_herdr_agent_args() {
         output
             .lines()
             .any(|line| line == "ok herdr agent_args.claude: []"),
+        "{output}"
+    );
+}
+
+#[test]
+fn doctor_needs_orca_only_outside_herdr() {
+    let fixture = Fixture::new();
+    let home = fixture.home.path();
+    let dir = plan(home, "example-core");
+    // This PATH and this home have no Orca, so wg uses the bare name.
+    let tools = home.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let doctor = |in_herdr: bool| {
+        let mut command = fixture.command_for(Path::new(env!("CARGO_BIN_EXE_wg")), "doctor", &dir);
+        command
+            .arg("doctor")
+            .env("WG_UI_URL", "http://127.0.0.1:1")
+            .env("PATH", &tools)
+            .env("ORCA_CLI_COMMAND", "orca")
+            .env_remove("LINEAR_API_KEY")
+            .env_remove("LINEAR_DEFAULT_API_KEY");
+        if in_herdr {
+            command.env("HERDR_ENV", "1");
+        }
+        String::from_utf8(command.output().unwrap().stdout).unwrap()
+    };
+    fs::write(home.join("config.json"), r#"{"tick_roots":[]}"#).unwrap();
+    let output = doctor(false);
+    assert!(output.contains("FAIL orca: orca: "), "{output}");
+    let output = doctor(true);
+    assert!(output.contains("FAIL st: "), "{output}");
+    assert!(
+        !output.lines().any(|line| line.contains(" orca:")),
         "{output}"
     );
 }

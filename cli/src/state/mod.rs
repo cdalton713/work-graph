@@ -1,8 +1,8 @@
 //! Local effort files shared with the Python CLI.
 mod config;
 mod json;
-pub(crate) use config::minute;
 pub use config::{Config, Workspace, validate_agents};
+pub(crate) use config::{HerdrMachine, check_agent, merge_agent, minute};
 pub use json::write_pretty_json;
 
 use serde_json::{Value, json};
@@ -154,6 +154,19 @@ pub fn files(dir: &Path) -> PathBuf {
         eprintln!("wg: {}: {e}", folder.display());
     }
     folder
+}
+
+/// Read one effort file and change nothing: no move of older files, and no `.gitignore` line.
+pub(crate) fn peek(dir: &Path, name: &str) -> io::Result<Value> {
+    let bytes = match fs::read(dir.join(FOLDER).join(name)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::read(dir.join(name))?,
+        result => result?,
+    };
+    let value: Value = serde_json::from_slice(&bytes)?;
+    if !value.is_object() {
+        return Err(invalid("expected an object"));
+    }
+    Ok(value)
 }
 
 /// [`files`], created when it is missing.

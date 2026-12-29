@@ -26,7 +26,7 @@
           "--worktree",
           "id:<ID1>",
           "--display-name",
-          "Example",
+          "Example: core",
           "--json"
         ],
         "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -53,7 +53,7 @@
           "--worktree",
           "id:<ID1>",
           "--display-name",
-          "Example",
+          "Example: core",
           "--json"
         ]
       },
@@ -90,7 +90,7 @@
         ]
       }
     ],
-    "stdout": "relation EX-1 blocks EX-2: created\nrelation EX-2 blocks EX-3: created\nname the Orca worktree 'Old name' as 'Example'\nset autoCompactWindow 250000 in <TMP>/sample-core/.claude/settings.local.json\ncreate label 'merge-point'\ncreate label 'reviewed'\ncreate label 'ship-point'\nupdate a: milestone\nupdate merge: title\nupdate merge: milestone\nupdate ship: title\nupdate ship: milestone\ncard a: create\ncard merge: create\ncard ship: create\nsort order: 3 issue(s) updated\n",
+    "stdout": "relation EX-1 blocks EX-2: created\nrelation EX-2 blocks EX-3: created\nname the Orca worktree 'Old name' as 'Example: core'\nset autoCompactWindow 250000 in <TMP>/sample-core/.claude/settings.local.json\ncreate label 'merge-point'\ncreate label 'reviewed'\ncreate label 'ship-point'\nupdate a: milestone\nupdate merge: title\nupdate merge: milestone\nupdate ship: title\nupdate ship: milestone\ncard a: create\ncard merge: create\ncard ship: create\nsort order: 3 issue(s) updated\n",
     "stderr": "wg: added .wg/ to <TMP>/sample-core/.gitignore\n",
     "files": {
       "<TMP>/sample-core/.claude/settings.local.json": "{\n  \"autoCompactWindow\": 250000\n}\n",
@@ -317,6 +317,14 @@
           "statx [\"<TMP>/sample-core/.wg/journal.jsonl\"] ENOENT",
           "statx [\"<TMP>/sample-core/.wg/journal.jsonl\"] ENOENT",
           "openat [\"<TMP>/sample-core/.wg/journal.jsonl\"] O_WRONLY O_CREAT O_APPEND O_CLOEXEC ok"
+        ]
+      ],
+      [
+        [
+          "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"worktree\", \"set\", \"--worktree\", \"id:<ID1>\", \"--display-name\", \"Example\", \"--json\"] ok"
+        ],
+        [
+          "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"worktree\", \"set\", \"--worktree\", \"id:<ID1>\", \"--display-name\", \"Example: core\", \"--json\"] ok"
         ]
       ]
     ]

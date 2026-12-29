@@ -106,6 +106,7 @@
     },
     "project_labels": [
       "paused",
+      "on-hold",
       "shared"
     ]
   },
@@ -147,6 +148,8 @@
     ],
     "review_default": "thorough",
     "paused": "paused",
+    "on_hold": "on-hold",
+    "shared": "shared",
     "plan_review_group": "plan-review",
     "plan_review_prefix": "plan-review:",
     "plan_review_levels": [
@@ -261,6 +264,16 @@
       }
     ]
   },
+  "hold": {
+    "every_hours_default": 24,
+    "sample": {
+      "waiting_for": "Partner review",
+      "until": "2026-01-31",
+      "check": "Did the partner answer?",
+      "every_hours": 48,
+      "body": "On hold. Waiting for: Partner review\n\nUntil: 2026-01-31\n\nCheck every 48 h: Did the partner answer?"
+    }
+  },
   "status_doc": {
     "title": "work-graph status",
     "fields": [
@@ -311,6 +324,85 @@
     "Verifying",
     "Done",
     "Canceled"
+  ],
+  "status_cases": [
+    {
+      "state": {
+        "name": "Canceled",
+        "type": "canceled"
+      },
+      "labels": [],
+      "status": "Canceled"
+    },
+    {
+      "state": {
+        "name": "Canceled",
+        "type": "canceled"
+      },
+      "labels": [
+        "needs-human"
+      ],
+      "status": "Canceled"
+    },
+    {
+      "state": {
+        "name": "Duplicate",
+        "type": "duplicate"
+      },
+      "labels": [
+        "needs-human"
+      ],
+      "status": "Canceled"
+    },
+    {
+      "state": {
+        "name": "Done",
+        "type": "completed"
+      },
+      "labels": [],
+      "status": "Done"
+    },
+    {
+      "state": {
+        "name": "Done",
+        "type": "completed"
+      },
+      "labels": [
+        "needs-human"
+      ],
+      "status": "Needs Human"
+    },
+    {
+      "state": {
+        "name": "Todo",
+        "type": "unstarted"
+      },
+      "labels": [
+        "needs-human"
+      ],
+      "status": "Needs Human"
+    },
+    {
+      "state": {
+        "name": "In Review",
+        "type": "started"
+      },
+      "labels": [
+        "ready-to-merge"
+      ],
+      "status": "Ready to Merge"
+    },
+    {
+      "state": {
+        "name": "In Review",
+        "type": "started"
+      },
+      "labels": [
+        "ready-to-merge",
+        "needs-human"
+      ],
+      "status": "Needs Human"
+    }
   ],
   "satisfied": [
     {

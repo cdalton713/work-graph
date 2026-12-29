@@ -164,7 +164,12 @@ pub(super) fn publish(
         .as_object()
         .is_some_and(|a| !a.is_empty())
     {
-        data["agents"] = e.plan["effort"]["agents"].clone();
+        let mut agents = e.plan["effort"]["agents"].clone();
+        // The page picks an agent and a model. The machine stays in plan.json.
+        if let Some(worker) = agents["worker"].as_object_mut() {
+            worker.shift_remove("machine");
+        }
+        data["agents"] = agents;
     }
     let data = document_json(&data)?;
     let content = format!(

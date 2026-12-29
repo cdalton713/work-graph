@@ -331,7 +331,8 @@ class Service:
         team = {"id": "team", "key": "EX", "states": states, "labels": labels}
         project = {"id": "project", "name": "Example", "teams": page([team]),
                    "issues": page([]), "labels": page([]),
-                   "projectMilestones": page([{"id": "milestone", "name": "Build"}])}
+                   "projectMilestones": page([{"id": "milestone", "name": "Build",
+                                               "description": "target main · ship to ?"}])}
         issues = [{"id": row["id"], "identifier": row["identifier"], "state": self.status if key == "a"
                    else {"name": "Todo", "type": "unstarted"}, "labels": page(self.labels if key == "a" else []),
                    "relations": page([]), "project": {"id": "project"}, "team": team,
@@ -357,6 +358,10 @@ class Service:
             data = {"issueLabels": labels}
         elif "issueLabelCreate(" in query:
             data = {"issueLabelCreate": {"issueLabel": {"id": v["i"]["name"]}}}
+        elif "attachmentLinkGitHubPR(" in query:
+            data = {"attachmentLinkGitHubPR": {"success": True}}
+        elif "attachmentCreate(" in query:
+            data = {"attachmentCreate": {"success": True}}
         elif "issueRelationCreate(" in query:
             data = {"issueRelationCreate": {"success": True}}
         elif "issues(first:25" in query:
@@ -591,14 +596,18 @@ class Fixture:
             self.keymap["run"]["effort"]["wave"] = "a"
         if self.name == "claim-send":
             (root / "work-file").write_text("Review the changes.\n")
-        if self.name in {"cleanup", "move-merged", "doctor", "next", "claim-send"}:
+        if self.name in WORKER_ROW_CASES:
             self.keymap["run"]["nodes"].setdefault("a", {}).update(
                 branch="wg/sample-child", parent="main", lower="main", pr="1",
                 dispatch="fixture-id-dispatch", agent="codex", path=str(self.work),
                 worktree="fixture-id-child")
+            self.keymap["run"]["nodes"]["a"].update(case.get("row", {}))
         if self.name == "next":
             self.env["WG_LINK"] = "on"
             self.keymap["run"]["nodes"]["a"].update(state="running", job="work", run_id="fixture-id-run")
+        if "legacy" in case:
+            rows = self.keymap["run"]["nodes"]
+            rows["a"] = case["legacy"] | rows["a"]
         if self.name != "join":
             self.git("worktree", "add", "-qb", "wg/sample-core", str(self.core))
             self.save_effort(self.core)
@@ -850,6 +859,57 @@ def run_case(case, binary, tracer, probe=None, *, contract):
             assert len(service.messages) == 4 and any(row.get("status") == "delivered"
                    for row in service.messages if isinstance(row, dict)), service.messages
         return traces
+
+
+# `wg run set` keeps unknown fields, so an Orca row can have these fields with their own meaning.
+# Only a stored herdr row places a worker with them. A case with a worker row must not change.
+LEGACY_FIELDS = {"machine": "previous-office", "mail_job": "0123456789ab", "mail_settled": "ba9876543210"}
+WORKER_ROW_CASES = {"cleanup", "move-merged", "doctor", "next", "claim-send"}
+# A `host` field has older effects of its own, so compare these with a row that has only that field.
+LEGACY_HOST_CASES = (
+    ("dispatch-fresh", {}),
+    ("dispatch-replay", {}),
+    ("claim-send", {}),
+    ("claim-send", {"commands": [["claim", "{plan}", "a", "review", "--work-file", "{tmp}/work-file"]], "orca": {}}),
+    ("claim-send", {"commands": [["dispatch", "{plan}", "a", "--run"]], "exit": [1], "orca": {},
+                    "row": {"state": "failed"}}),
+    ("claim-send", {"commands": [["mail", "send", "{plan}", "a", "--subject", "Request", "--body-file",
+                                  "{tmp}/work-file"]], "exit": [2], "orca": {}, "row": {"state": "failed"}}),
+    # With a `host` field, `wg done` settles the `mail_job` of any row. The other fields do nothing.
+    ("claim-send", {"commands": [["done", "{plan}", "a", "--dispatch", "fixture-id-dispatch"]], "exit": [1],
+                    "orca": {}, "row": {"state": "running", "step": "receipt", "job": "work",
+                                          "path": "../sample-core"},
+                    "without": "mail_job"}),
+    ("claim-send", {"commands": [["verify", "{plan}", "a"]], "exit": [1], "orca": {}}),
+    ("next", {}),
+)
+
+
+def check_legacy_fields(runs, cases, contract):
+    changed = []
+
+    def compare(case, binary, expected, host):
+        name = f"{case['name']} {case['commands'][0][0]}"
+        fields = {field: value for field, value in LEGACY_FIELDS.items() if field != case.get("without")}
+        legacy = run_case(dict(case, legacy=fields | host), binary, None, contract=contract)
+        text = json.dumps(legacy, ensure_ascii=False)
+        assert "previous-office" in text, f"{name}: the fixture has no legacy fields"
+        # The fields stay in the saved rows, and nowhere else.
+        for field, value in LEGACY_FIELDS.items():
+            text = re.sub(rf' *\\"{field}\\": \\"{value}\\",\\n', "", text)
+            text = re.sub(rf'\\?"{field}\\?": \\?"{value}\\?", ', "", text)
+        changed.extend(difference(expected, json.loads(text), f"{name} with legacy fields {host}"))
+
+    for name, binary, traces in runs:
+        if name in WORKER_ROW_CASES:
+            compare(cases[name], binary, [{key: value for key, value in trace.items() if key != "strace"}
+                                          for trace in traces], {})
+        for case, options in LEGACY_HOST_CASES:
+            if case == name:
+                case, host = cases[name] | options, {"host": "herdr"}
+                compare(case, binary, run_case(dict(case, legacy=host), binary, None, contract=contract), host)
+    if changed:
+        raise SystemExit("".join(changed))
 
 
 def probe_timeouts(runs, expected):
@@ -1161,6 +1221,7 @@ def main():
             continue
         binary = Path(binary).resolve(strict=True)
         runs.append((name, binary, run_case(cases[name], binary, tracer, contract=contract)))
+    check_legacy_fields(runs, cases, contract)
     expected_by_case = {}
     for name, _, _ in runs:
         target = GOLDEN / f"{name}.json"

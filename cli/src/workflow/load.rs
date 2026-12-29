@@ -135,8 +135,27 @@ fn adopt(
     lock.save_keymap(km).map_err(|e| e.to_string())
 }
 
+/// An archived issue that blocks nothing. One with a wait label still blocks, also when its state is completed.
+fn archived_settled(issue: &Value, human: &str) -> bool {
+    issue["archivedAt"].is_string()
+        && status(issue, human).is_ok_and(|s| matches!(s.as_str(), "Done" | "Canceled"))
+}
+
+fn milestone_description(phase: &Value) -> String {
+    let mut text = format!(
+        "target {} · ship to {}",
+        phase["target"].as_str().unwrap_or("main"),
+        phase["ship_env"].as_str().unwrap_or("?")
+    );
+    if let Some(soak) = phase["soak"].as_str().filter(|s| !s.is_empty()) {
+        text.push_str(&format!(" · soak {soak}"));
+    }
+    text
+}
+
 fn relations(
     l: &mut Linear,
+    human: &str,
     km: &Value,
     plan: &Value,
     live: &BTreeMap<String, Value>,
@@ -181,21 +200,32 @@ fn relations(
             continue;
         }
         let (a, b) = pair;
+        let line = format!(
+            "relation {} blocks {}",
+            identifiers[a.as_str()],
+            identifiers[b.as_str()]
+        );
+        // Linear refuses a relation of an archived issue, and a settled issue blocks nothing.
+        if let Some(settled) = [a, b]
+            .into_iter()
+            .find(|id| live.get(*id).is_some_and(|i| archived_settled(i, human)))
+        {
+            println!(
+                "{line}: skipped ({} is closed and archived)",
+                identifiers[settled.as_str()]
+            );
+            continue;
+        }
         if apply {
             let r = l.request(
                 "mutation($i:IssueRelationCreateInput!){issueRelationCreate(input:$i){success}}",
                 json!({"i":{"issueId":a,"relatedIssueId":b,"type":"blocks"}}),
             )?;
             if r["issueRelationCreate"]["success"] != true {
-                return Err("could not create relation".into());
+                return Err(format!("could not create {line}"));
             }
         }
-        println!(
-            "relation {} blocks {}: {}",
-            identifiers[a.as_str()],
-            identifiers[b.as_str()],
-            if apply { "created" } else { "missing" }
-        );
+        println!("{line}: {}", if apply { "created" } else { "missing" });
     }
     for (pair, id) in have {
         if wanted.contains(&pair) {
@@ -244,6 +274,17 @@ pub(super) fn load(
     }
     if km["run"]["nodes"].is_null() {
         km["run"]["nodes"] = json!({});
+    }
+    let mut phase_of = BTreeMap::new();
+    for ph in rows(plan, "phases")? {
+        let phase = display(&ph["key"]);
+        if let Some(id) = km["milestones"][&phase].as_str()
+            && let Some(other) = phase_of.insert(id.to_owned(), phase.clone())
+        {
+            return Err(format!(
+                "phases {other} and {phase} have the same milestone in keymap.json; remove one of them from 'milestones', then run wg load again"
+            ));
+        }
     }
     let mut previous = km.clone();
     let mut save = |km: &Value| -> Result<(), String> {
@@ -304,6 +345,9 @@ pub(super) fn load(
     let states = named(rows(&team["states"], "nodes")?)?;
     let mut labels=named(&linear.pages("query($id:String!,$after:String){team(id:$id){labels(first:100,after:$after){nodes{id name} pageInfo{hasNextPage endCursor}}}}",json!({"id":tid}),"/team/labels")?)?;
     let existing = km["project"].is_object();
+    let human = installation.config.settings()["human"]
+        .as_str()
+        .unwrap_or("Human");
     if existing && adopting {
         return Err("--adopt requires a keymap.json with no project".into());
     }
@@ -365,12 +409,7 @@ pub(super) fn load(
     }
     let pid = km["project"]["id"].clone();
     if let Some(name) = eff["initiative"].as_str().filter(|s| !s.trim().is_empty()) {
-        let scope = workspace(installation, plan)?;
-        let scoped = installation
-            .workspaces()
-            .iter()
-            .find(|w| w["id"] == scope)
-            .is_none_or(|w| w["team_labels"] != false);
+        let scoped = team_labels(installation, plan)?;
         sync_label(
             &mut linear,
             ProjectLabel {
@@ -422,23 +461,79 @@ pub(super) fn load(
             return Ok(2);
         }
     }
-    for ph in rows(plan, "phases")? {
+    let phases = rows(plan, "phases")?;
+    let current = if existing && !phases.is_empty() {
+        project_rows(
+            &mut linear,
+            &pid,
+            "projectMilestones",
+            "id name description",
+        )?
+    } else {
+        vec![]
+    };
+    // An earlier load can stop between a milestone of Linear and its id in the keymap, and a person can delete one.
+    let in_linear = |id: &Value| current.iter().find(|m| m["id"] == *id);
+    let mut taken: Vec<Value> = phases
+        .iter()
+        .map(|ph| km["milestones"][display(&ph["key"])].clone())
+        .filter(|id| in_linear(id).is_some())
+        .collect();
+    for ph in phases {
         let phase = display(&ph["key"]);
-        if !km["milestones"][&phase].is_null() {
+        let name = string(ph, "name")?;
+        let mut fields = json!({"name":name,"description":milestone_description(ph)});
+        let mut milestone = in_linear(&km["milestones"][&phase]);
+        if milestone.is_none() {
+            let named: Vec<_> = current
+                .iter()
+                .filter(|m| m["name"] == name && !taken.contains(&m["id"]))
+                .collect();
+            if named.len() > 1 {
+                return Err(format!(
+                    "{} milestones of the project have the name '{name}'; keep one in Linear, then run wg load again",
+                    named.len()
+                ));
+            }
+            milestone = named.first().copied();
+            if let Some(m) = milestone {
+                changes.push(format!("map milestone '{name}' -> existing"));
+                taken.push(m["id"].clone());
+                // The milestone leaves its old key: a new phase can use that key.
+                if let Some(map) = km["milestones"].as_object_mut() {
+                    map.retain(|_, id| *id != m["id"]);
+                }
+                km["milestones"][&phase] = m["id"].clone();
+                if apply {
+                    save(&km)?;
+                }
+            }
+        }
+        if let Some(m) = milestone {
+            // Linear can add a backslash before a Markdown character of the description.
+            let plain = |v: &Value| v.as_str().unwrap_or("").replace('\\', "");
+            if m["name"] == name && plain(&m["description"]) == plain(&fields["description"]) {
+                continue;
+            }
+            changes.push(format!("update milestone '{name}'"));
+            if apply {
+                let r = linear.request(
+                    "mutation($id:String!,$i:ProjectMilestoneUpdateInput!){projectMilestoneUpdate(id:$id,input:$i){success}}",
+                    json!({"id":m["id"],"i":fields}),
+                )?;
+                if r["projectMilestoneUpdate"]["success"] != true {
+                    return Err(format!("could not update milestone '{name}'"));
+                }
+            }
             continue;
         }
-        let name = string(ph, "name")?;
         changes.push(format!("create milestone '{name}'"));
+        if let Some(map) = km["milestones"].as_object_mut() {
+            map.remove(&phase);
+        }
         if apply {
-            let mut desc = format!(
-                "target {} · ship to {}",
-                ph["target"].as_str().unwrap_or("main"),
-                ph["ship_env"].as_str().unwrap_or("?")
-            );
-            if let Some(soak) = ph["soak"].as_str() {
-                desc.push_str(&format!(" · soak {soak}"));
-            }
-            let r=linear.request("mutation($i:ProjectMilestoneCreateInput!){projectMilestoneCreate(input:$i){projectMilestone{id}}}",json!({"i":{"name":name,"projectId":pid,"description":desc}}))?;
+            fields["projectId"] = pid.clone();
+            let r=linear.request("mutation($i:ProjectMilestoneCreateInput!){projectMilestoneCreate(input:$i){projectMilestone{id}}}",json!({"i":fields}))?;
             km["milestones"][phase] =
                 string(&r["projectMilestoneCreate"]["projectMilestone"], "id")?.into();
             save(&km)?;
@@ -615,7 +710,7 @@ pub(super) fn load(
     }
     if km["nodes"].as_object().is_some_and(|m| !m.is_empty()) {
         let fresh = snapshot(installation, plan, &km)?;
-        relations(&mut linear, &km, plan, &fresh.live, apply, prune)?;
+        relations(&mut linear, human, &km, plan, &fresh.live, apply, prune)?;
     }
     if apply {
         if prune && !orphans.is_empty() {
@@ -692,12 +787,12 @@ pub(super) fn load(
     Ok(0)
 }
 
-fn project_labels(l: &mut Linear, scope: &Value) -> Result<Vec<Value>, String> {
+pub(super) fn project_labels(l: &mut Linear, scope: &Value) -> Result<Vec<Value>, String> {
     let r=l.request("query($f:ProjectLabelFilter!){projectLabels(first:250,filter:$f){nodes{id name isGroup retiredAt parent{id}}}}",json!({"f":scope}))?;
     Ok(rows(&r["projectLabels"], "nodes")?.clone())
 }
 
-fn create_label(
+pub(super) fn create_label(
     l: &mut Linear,
     scope: &Value,
     body: Value,
@@ -726,6 +821,21 @@ pub(super) struct ProjectLabel<'a> {
     pub name: &'a str,
     pub noun: &'a str,
     pub description: &'a str,
+}
+
+/// Add a label to a project (`projectAddLabel`), or remove it (`projectRemoveLabel`).
+pub(super) fn assign_label(
+    l: &mut Linear,
+    verb: &str,
+    pid: &Value,
+    label: &Value,
+) -> Result<(), String> {
+    let query = format!("mutation($id:String!,$l:String!){{{verb}(id:$id,labelId:$l){{success}}}}");
+    let answer = l.request(&query, json!({"id":pid,"l":label}))?;
+    if answer[verb]["success"] != true {
+        return Err(format!("Linear did not confirm {verb}"));
+    }
+    Ok(())
 }
 
 pub(super) fn sync_label(
@@ -844,22 +954,10 @@ pub(super) fn sync_label(
     changes.push(format!("set {noun} '{name}'{previous}"));
     if apply {
         for v in stale {
-            let r = l.request(
-                "mutation($id:String!,$l:String!){projectRemoveLabel(id:$id,labelId:$l){success}}",
-                json!({"id":pid,"l":v["id"]}),
-            )?;
-            if r["projectRemoveLabel"]["success"] != true {
-                return Err("could not remove project label".into());
-            }
+            assign_label(l, "projectRemoveLabel", pid, &v["id"])?;
         }
         let child = child.ok_or("missing project label")?;
-        let r = l.request(
-            "mutation($id:String!,$l:String!){projectAddLabel(id:$id,labelId:$l){success}}",
-            json!({"id":pid,"l":child["id"]}),
-        )?;
-        if r["projectAddLabel"]["success"] != true {
-            return Err("could not add project label".into());
-        }
+        assign_label(l, "projectAddLabel", pid, &child["id"])?;
     }
     Ok(())
 }

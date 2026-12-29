@@ -1,17 +1,15 @@
-use super::Session;
+use super::{Session, executed};
 use crate::local::time;
-use regex::Regex;
 use serde_json::Value;
 use std::{
     collections::HashSet,
     fs::File,
     io::{BufRead, BufReader},
     path::Path,
-    sync::LazyLock,
 };
 
-static COORD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bwg(?:\.py)?\s+next\b|work-graph/SKILL\.md").unwrap());
+/// The text of a tool call that reads the work-graph skill.
+const SKILL: &str = "work-graph/SKILL.md";
 
 fn records(file: &Path, mut read: impl FnMut(Value)) {
     let Ok(file) = File::open(file) else { return };
@@ -73,25 +71,25 @@ pub(super) fn claude(
             if s.first_message.is_none() && e["isMeta"] != true {
                 s.first_message = text.map(str::to_owned);
             }
-            s.coordinating |=
+            s.read_skill |=
                 text.is_some_and(|t| t.contains("<command-name>/work-graph</command-name>"));
         }
         if e["type"] != "assistant" {
             return;
         }
         if main
-            && !s.coordinating
+            && !s.ran_next
             && let Some(blocks) = m["content"].as_array()
         {
-            s.coordinating = blocks.iter().any(|b| {
-                b["type"] == "tool_use"
-                    && (COORD.is_match(&b["input"].to_string())
-                        || b["name"] == "Skill"
-                            && b["input"]["skill"]
-                                .as_str()
-                                .and_then(|t| t.rsplit(':').next())
-                                == Some("work-graph"))
-            });
+            for b in blocks.iter().filter(|b| b["type"] == "tool_use") {
+                s.ran_next |= executed::claude(b);
+                s.read_skill |= b["input"].to_string().contains(SKILL);
+                s.read_skill |= b["name"] == "Skill"
+                    && b["input"]["skill"]
+                        .as_str()
+                        .and_then(|t| t.rsplit(':').next())
+                        == Some("work-graph");
+            }
         }
         if m["model"] == "<synthetic>" {
             return;
@@ -147,10 +145,11 @@ pub(super) fn codex(s: &mut Session, file: &Path, since: Option<i64>) {
             model = Some(name.to_owned());
         }
         match p["type"].as_str() {
-            Some("function_call" | "custom_tool_call" | "local_shell_call") if !s.coordinating => {
-                s.coordinating = ["arguments", "input", "action"]
+            Some("function_call" | "custom_tool_call" | "local_shell_call") if !s.ran_next => {
+                s.ran_next |= executed::codex(p);
+                s.read_skill |= ["arguments", "input", "action"]
                     .iter()
-                    .any(|k| COORD.is_match(&p[k].to_string()));
+                    .any(|k| p[*k].to_string().contains(SKILL));
             }
             Some("user_message") if s.first_message.is_none() => {
                 s.first_message = p["message"].as_str().map(str::to_owned)

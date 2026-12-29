@@ -41,7 +41,7 @@ pub(super) fn owns(mode: &str, p: &Value, args: &[String]) -> Result<u8> {
             println!("{k}: no owns");
             return Ok(1);
         }
-        bad = u8::from(!check_ownership(n, base, Path::new("."))?);
+        bad = u8::from(!check_ownership(n, base, "HEAD", Path::new("."))?);
     } else {
         return Err(invalid(
             "usage: wg owns overlap <plan-dir> <key>... | owns diff <plan-dir> <key> <base>",
@@ -85,17 +85,18 @@ fn filename_pattern(pattern: &str) -> glob::Pattern {
 pub(crate) fn ownership_diff(
     node: &Value,
     base: &str,
+    tip: &str,
     cwd: &Path,
 ) -> std::result::Result<bool, String> {
-    check_ownership(node, base, cwd).map_err(|(_, message)| message)
+    check_ownership(node, base, tip, cwd).map_err(|(_, message)| message)
 }
 
-fn check_ownership(node: &Value, base: &str, cwd: &Path) -> Result<bool> {
+fn check_ownership(node: &Value, base: &str, tip: &str, cwd: &Path) -> Result<bool> {
     if base.starts_with('-') {
         return Err(invalid("invalid diff base"));
     }
     let result = Command::new("git")
-        .args(["diff", "--name-only", &format!("{base}...HEAD")])
+        .args(["diff", "--name-only", &format!("{base}...{tip}")])
         .current_dir(cwd)
         .output()
         .map_err(ioerr)?;
@@ -202,6 +203,17 @@ pub(crate) fn warnings(p: &Value, _cfg: &Value) -> Vec<String> {
     out
 }
 
+const VALUE_ERROR: &str =
+    "must be nonempty text with no leading dash, spaces, or control characters";
+
+fn safe_value(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.chars().all(|c| printable(c) && !c.is_whitespace())
+    })
+}
+
 pub(crate) fn findings(p: &Value, cfg: &Value) -> Vec<String> {
     let mut errors = Vec::new();
     let effort = &p["effort"];
@@ -218,11 +230,18 @@ pub(crate) fn findings(p: &Value, cfg: &Value) -> Vec<String> {
                     continue;
                 };
                 for (k, v) in fields {
-                    match k.as_str(){
-                        "agent" if !matches!(v.as_str(),Some("claude"|"codex"))=>errors.push(format!("{path}.agent: must be claude or codex")),
-                        "model"|"effort" if v.as_str().is_none_or(|s|s.is_empty()||s.starts_with('-')||s.chars().any(|c|!printable(c)||c.is_whitespace()))=>errors.push(format!("{path}.{k}: must be nonempty text with no leading dash, spaces, or control characters")),
-                        "model"|"effort"|"agent"=>{},
-                        _=>errors.push(format!("{path}.{k}: unknown field"))
+                    match k.as_str() {
+                        "agent" if !matches!(v.as_str(), Some("claude" | "codex")) => {
+                            errors.push(format!("{path}.agent: must be claude or codex"))
+                        }
+                        "machine" if role != "worker" => {
+                            errors.push(format!("{path}.machine: unknown field"))
+                        }
+                        "model" | "effort" | "machine" if !safe_value(v) => {
+                            errors.push(format!("{path}.{k}: {VALUE_ERROR}"))
+                        }
+                        "model" | "effort" | "agent" | "machine" => {}
+                        _ => errors.push(format!("{path}.{k}: unknown field")),
                     }
                 }
                 let inherited = &cfg["agents"][role];
@@ -288,6 +307,14 @@ pub(crate) fn findings(p: &Value, cfg: &Value) -> Vec<String> {
                 repr(&n["key"])
             ));
             continue;
+        }
+        if let Some(agents) = n.get("agents") {
+            let machine = &agents["worker"]["machine"];
+            if *agents != serde_json::json!({"worker": {"machine": machine}}) {
+                errors.push(format!("{k}.agents: a node can set worker.machine only"));
+            } else if !safe_value(machine) {
+                errors.push(format!("{k}.agents.worker.machine: {VALUE_ERROR}"));
+            }
         }
         keys.push(k);
         deps.insert(k, vec![]);

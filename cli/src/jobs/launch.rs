@@ -2,7 +2,9 @@ use super::lifecycle::{Context, field, held, receipt, record};
 use super::*;
 use crate::host::{
     DispatchCommands, FollowUp, LaneCommands, StartKind, StartRequest, WorkerCommand, for_caller,
+    remote,
 };
+use crate::state::{check_agent, merge_agent};
 use serde_json::json;
 use std::{fs, io::Write};
 
@@ -16,39 +18,46 @@ pub(super) struct Agent {
     effort: Option<String>,
 }
 impl Agent {
+    /// The settings of a worker: the flags, then the run row of a node that has one, else the plan and the config.
+    /// Only the result is checked, so a flag can replace a bad value of a lower level.
     fn settings(&self, ctx: &Context, row: &Value) -> Result<Value, String> {
-        let mut s = json!({"agent":"codex"});
-        let flags = json!({"agent":self.agent,"model":self.model,"effort":self.effort});
+        const FIELDS: [&str; 3] = ["agent", "model", "effort"];
+        let present = |source: &Value| -> Value {
+            FIELDS
+                .iter()
+                .filter_map(|f| source.get(*f).map(|v| (f.to_string(), v.clone())))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        };
+        let mut settings = json!({"agent":"codex"});
+        let mut flags = json!({"agent":self.agent,"model":self.model,"effort":self.effort});
+        flags.as_object_mut().unwrap().retain(|_, v| !v.is_null());
         let sources = if row["dispatch"].is_string() || row["agent"].is_string() {
-            vec![row, &flags]
+            vec![present(row), flags]
         } else {
             vec![
-                &ctx.install.config.settings()["agents"]["worker"],
-                &ctx.plan["effort"]["agents"]["worker"],
-                &flags,
+                present(&ctx.install.config.settings()["agents"]["worker"]),
+                present(&ctx.plan["effort"]["agents"]["worker"]),
+                flags,
             ]
         };
-        for src in sources {
-            if src["agent"].is_string() && src["agent"] != s["agent"] {
-                s = json!({});
-            }
-            for f in ["agent", "model", "effort"] {
-                if let Some(v) = src[f].as_str() {
-                    if v.is_empty()
-                        || v.starts_with('-')
-                        || v.chars().any(|c| c.is_whitespace() || c.is_control())
-                    {
-                        return Err(format!("invalid agent {f}"));
-                    }
-                    s[f] = v.into();
-                }
-            }
+        for source in sources {
+            merge_agent(&mut settings, &source).map_err(|e| e.to_string())?;
         }
-        if s["effort"].is_string() && !s["model"].is_string() {
-            return Err("agents.worker.effort: needs a model".into());
+        check_agent("worker", &settings).map_err(|e| e.to_string())?;
+        if !settings["agent"]
+            .as_str()
+            .is_some_and(|agent| crate::host::AGENT_KINDS.contains(&agent))
+        {
+            return Err("agents.worker.agent: must be claude or codex".into());
         }
-        Ok(s)
+        Ok(settings)
     }
+}
+/// The machine of a new worker: the flag, then the node, then the plan.
+fn placement<'a>(ctx: &'a Context, node: &'a Value, flag: Option<&'a str>) -> Option<&'a str> {
+    flag.or_else(|| node["agents"]["worker"]["machine"].as_str())
+        .or_else(|| ctx.plan["effort"]["agents"]["worker"]["machine"].as_str())
 }
 fn caller(flag: &str, cmd: &str) -> Result<(), String> {
     if ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"]
@@ -97,8 +106,11 @@ fn claim_label(ctx: &Context, issue: &Value, agent: &str) -> Result<(), String> 
     }
     ctx.labels(field(issue,"id")?,json!({"addedLabelIds":[team_id.ok_or_else(||format!("label {name} not found (wg preflight)"))?]}))
 }
-pub(super) fn job_lock(ctx: &Context) -> Result<fs::File, String> {
-    lock_dir(ctx.dir)
+/// `Context::unlocked` releases this lock during a call to another machine.
+pub(super) fn job_lock(ctx: &Context) -> Result<std::rc::Rc<fs::File>, String> {
+    let lock = std::rc::Rc::new(lock_dir(ctx.dir)?);
+    *ctx.job_lock.borrow_mut() = std::rc::Rc::downgrade(&lock);
+    Ok(lock)
 }
 
 pub(crate) fn lock_dir(dir: &Path) -> Result<fs::File, String> {
@@ -134,6 +146,10 @@ fn pending(k: &str, row: &Value, step: &str) -> Result<(), String> {
     Ok(())
 }
 fn apply_worker_settings(ctx: &Context, row: &Value) {
+    // The other machine applies its own settings when it prepares the worktree.
+    if remote::of_job(row).is_some() {
+        return;
+    }
     let Some(agent) = row["agent"].as_str() else {
         return;
     };
@@ -399,7 +415,8 @@ fn with_dispatch_lease(
             Err(crate::page::PageError::Unavailable(error)) => Err(error),
             Err(crate::page::PageError::Failed(error)) => return Err(error),
         };
-    if !matches!(result, Ok(0)) {
+    // Another command that took over the job during this one also uses the claim.
+    if !matches!(result, Ok(0)) && !ctx.job_changed.get() {
         match crate::page::update_claim(ctx.install, scope, collab, key, None) {
             Ok(()) => eprintln!("released {key}: dispatch did not complete"),
             Err(error) => eprintln!("warn {key}: could not release claim: {error}"),
@@ -408,10 +425,42 @@ fn with_dispatch_lease(
     result
 }
 
+/// Check the machine of a new herdr placement before the first write of the command, and without
+/// a lock. Even a regular read of the plan can add `.gitignore`, so this only looks at the files.
+/// The row of an earlier start names its machine already.
+pub(super) fn admit_machine(
+    install: &crate::linear::Installation,
+    dir: &Path,
+    k: &str,
+    flag: Option<&str>,
+) -> Result<Option<String>, String> {
+    if for_caller().name() != "herdr" {
+        return Ok(None);
+    }
+    let (Ok(plan), Ok(km)) = (
+        crate::state::peek(dir, "plan.json"),
+        crate::state::peek(dir, "keymap.json"),
+    ) else {
+        return Ok(None);
+    };
+    let ctx = Context::new(dir, install, &plan);
+    let Ok(node) = ctx.node(k) else {
+        return Ok(None);
+    };
+    match placement(&ctx, node, flag) {
+        Some(machine) if crate::host::selected_row(&km, k).1["state"].is_null() => {
+            remote::admit(&ctx, for_caller(), machine)?;
+            Ok(Some(machine.to_owned()))
+        }
+        _ => Ok(None),
+    }
+}
+
 pub(super) fn dispatch(
     ctx: &Context,
     k: &str,
     agent: &Agent,
+    (machine, admitted): (Option<&str>, Option<&str>),
     path: Option<&Path>,
     run: bool,
 ) -> Result<u8, String> {
@@ -472,7 +521,20 @@ pub(super) fn dispatch(
     if path.is_some() && !mine {
         return Err(format!("{k}: run wg dispatch first"));
     }
+    let machine = if mine {
+        let placed = remote::of_job(row);
+        if machine.is_some() && machine != placed {
+            return Err(format!(
+                "{k}: this dispatch started on {}",
+                placed.unwrap_or("this computer")
+            ));
+        }
+        placed
+    } else {
+        placement(ctx, node, machine)
+    };
     if !mine {
+        remote::check_new_work(ctx, k, crate::host::selected_row(&stored, k), false)?;
         let status = snap.statuses.get(k).map(String::as_str);
         if row["state"].is_string()
             || row["branch"].is_string()
@@ -536,6 +598,21 @@ pub(super) fn dispatch(
     if path.is_some() {
         ctx.lease(&km, k)?;
     }
+    if !mine && machine != admitted {
+        // Another host refuses each machine.
+        if for_caller().name() != "herdr"
+            && let Some(machine) = machine
+        {
+            remote::admit(ctx, for_caller(), machine)?;
+        }
+        return Err(format!("{k}: the plan changed: run wg dispatch again"));
+    }
+    // Before the claim: a refused worker setting must not change who holds the node.
+    let settings = if mine {
+        Value::Null
+    } else {
+        agent.settings(ctx, &Value::Null)?
+    };
     with_dispatch_lease(ctx, &km, k, path.is_none(), || {
         if mine
             && run
@@ -545,13 +622,15 @@ pub(super) fn dispatch(
             return Ok(1);
         }
         if !mine {
-            let settings = agent.settings(ctx, &Value::Null)?;
             ctx.change_on(k, "dispatch", Some(for_caller().name()), |r| {
                 let fields = json!({"state":"creating","job":"dispatch","step":"claim",
-                                "branch":n.branch,"parent":n.parent,"lower":n.lower});
+                                "branch":n.branch,"parent":n.parent,"lower":n.lower,"place":n.place});
                 let map = r.as_object_mut().ok_or("invalid run row")?;
                 map.extend(fields.as_object().unwrap().clone());
                 map.extend(settings.as_object().unwrap().clone());
+                if let Some(machine) = machine {
+                    map.insert("machine".into(), json!(machine));
+                }
                 Ok(())
             })?;
         }
@@ -585,7 +664,9 @@ pub(super) fn dispatch(
             let prefix = (node["kind"] != "spike")
                 .then(|| field(ctx.install.config.settings(), "branch_prefix"))
                 .transpose();
-            let lane = if let Ok(Some(prefix)) = prefix {
+            let lane = if let Ok(Some(prefix)) = prefix
+                && !n.in_core
+            {
                 lane_branch = format!("{}{}", prefix, n.stack);
                 lane_base = if n.lower.starts_with("origin/") {
                     n.lower.clone()
@@ -594,6 +675,7 @@ pub(super) fn dispatch(
                 };
                 Some(LaneCommands {
                     name: &n.stack,
+                    display: &n.stack_display,
                     branch: &lane_branch,
                     base: &lane_base,
                 })
@@ -628,12 +710,21 @@ pub(super) fn dispatch(
                     r["path"] = json!(path);
                     Ok(())
                 })?;
+            } else if let Some(machine) = machine {
+                let path = remote::worktree(ctx, machine, &n.child)?;
+                ctx.change(k, "dispatch", |r| {
+                    r["path"] = json!(path);
+                    Ok(())
+                })?;
             } else {
-                if km["collab"].is_object()
-                    && let Some(below) = worktree::below(ctx.plan, node)
+                // The branch below can be on another computer: a colleague's, or a herdr machine.
+                if let Some(below) = worktree::below(ctx.plan, node)
                     && let Some(b) = below["key"].as_str()
-                    && km["nodes"][b]["branch"] == n.lower
-                    && !km["run"]["nodes"][b]["branch"].is_string()
+                    && (km["collab"].is_object()
+                        && km["nodes"][b]["branch"] == n.lower
+                        && !km["run"]["nodes"][b]["branch"].is_string()
+                        || remote::of_node(&stored, b).is_some()
+                            && km["run"]["nodes"][b]["branch"] == n.lower)
                 {
                     worktree::fetch_shared_parent(ctx.dir, &n.lower)?;
                 }
@@ -734,7 +825,16 @@ fn spec(
         .filter(|s| !s.is_empty())
         .map(|s| format!("run `{s}`, then "))
         .unwrap_or_default();
-    let values = json!({"identifier":ident,"url":issue["url"].as_str().unwrap_or("no URL"),"key":k,"path":row["path"].as_str().unwrap_or("-"),"branch":row["branch"],"parent":row["parent"],"lower":lower,"pr":row["pr"].as_str().unwrap_or("-"),"wg":"wg","plan_dir":quote(&dir.to_string_lossy()),"project":ctx.plan["effort"]["name"],"skill":"work-graph","lint":lint,"dispatch_spec":quote(&first_path.to_string_lossy()),"job":follow.map(|f|f.0),"restack":follow.map(|f|f.2).unwrap_or("")});
+    // On another machine the plan directory is a copy that comes with each job.
+    let (plan_dir, worker_spec) = match (remote::of_job(row), row["path"].as_str()) {
+        (Some(_), Some(path)) => {
+            let copy = crate::host::mailbox::PlanCopy::dir(Path::new(path));
+            let spec = copy.join(".wg/specs").join(format!("{k}.md"));
+            (copy, spec)
+        }
+        _ => (dir.clone(), first_path.clone()),
+    };
+    let values = json!({"identifier":ident,"url":issue["url"].as_str().unwrap_or("no URL"),"key":k,"path":row["path"].as_str().unwrap_or("-"),"branch":row["branch"],"parent":row["parent"],"lower":lower,"pr":row["pr"].as_str().unwrap_or("-"),"wg":"wg","plan_dir":quote(&plan_dir.to_string_lossy()),"project":ctx.plan["effort"]["name"],"skill":"work-graph","lint":lint,"dispatch_spec":quote(&worker_spec.to_string_lossy()),"job":follow.map(|f|f.0),"restack":follow.map(|f|f.2).unwrap_or("")});
     let placeholders = regex::Regex::new(r"\{([a-z_]+)\}").unwrap();
     let render = |s: &str| {
         placeholders
@@ -768,6 +868,13 @@ fn spec(
         })?
         .replace("{submit}", section(kind)?),
     ));
+    if remote::of_job(row).is_some() {
+        // This worker cannot change the run rows of the coordinator.
+        task = task.replace(
+            &render("comment what you need, run `{wg} move {plan_dir} {key} \"Needs <human>\"`, and send an `escalation`"),
+            "comment what you need, and send an `escalation`; the coordinator moves the issue",
+        );
+    }
     if hosted {
         task = format!("Ask and finish with the commands of your worker protocol.\n\n{task}");
     }
@@ -851,8 +958,14 @@ fn old_parent_tip(
     target: &str,
     below_row: &Value,
 ) -> Result<String, String> {
-    let branch = field(row, "branch")?;
+    let mut branch = field(row, "branch")?;
     let parent = field(row, "parent")?;
+    let pushed;
+    if remote::of_job(row).is_some() {
+        // The branch is in a clone on another machine, so use its pushed commits.
+        pushed = verify::fetch(dir, branch)?;
+        branch = &pushed;
+    }
     let metadata = worktree::metadata(dir, branch);
     if let Some(revision) = metadata["parentBranchRevision"]
         .as_str()
@@ -924,6 +1037,15 @@ impl Drop for ClaimReservation<'_> {
 pub(super) struct ClaimInput<'a> {
     pub work: Option<&'a Path>,
     pub mail: Option<&'a str>,
+    pub unconfirmed: bool,
+}
+
+/// Finish the start and the receipt of the job of a hosted claim.
+fn recover_claim(ctx: &Context, k: &str, row: &Value) -> Result<(), String> {
+    if !crate::host::resume_herdr_worker(ctx, k, "claim", row)? && row["step"] == "receipt" {
+        crate::host::finish_receipt(ctx, k, "claim")?;
+    }
+    Ok(())
 }
 
 pub(super) fn claim(
@@ -957,7 +1079,8 @@ pub(super) fn claim(
     }
     let _lock = job_lock(ctx)?;
     let stored = ctx.admitted_keymap()?;
-    let (host, row) = crate::host::selected_row(&stored, k);
+    let selected = crate::host::selected_row(&stored, k);
+    let (host, row) = selected;
     if row.is_object() && host != for_caller().name() {
         return Err(format!("{k}: claim this worker from {host}"));
     }
@@ -968,6 +1091,16 @@ pub(super) fn claim(
         })
         .transpose()?;
     if effect.as_ref().is_some_and(|effect| effect.done) {
+        // The claim is complete. A later restart or receipt of its job can still be open.
+        let km = crate::host::view(&stored);
+        let row = &km["run"]["nodes"][k];
+        if row["mail_claim"].as_str() == input.mail
+            && matches!(row["step"].as_str(), Some("restart-agent" | "receipt"))
+            && matches!(row["state"].as_str(), Some("starting" | "running"))
+        {
+            ctx.lease(&km, k)?;
+            recover_claim(ctx, k, row)?;
+        }
         return Ok(0);
     }
     let mut claim_mail = ClaimMail {
@@ -976,6 +1109,16 @@ pub(super) fn claim(
         key: k,
     };
     let km = crate::host::view(&stored);
+    let row = &km["run"]["nodes"][k];
+    // Before the claim call: a refusal here must not change who holds the node.
+    let node = ctx.node(k)?;
+    if node["kind"] != "task" {
+        return Err(format!("{k}: wg claim is for a task"));
+    }
+    if !matches!(row["state"].as_str(), Some("starting" | "running")) {
+        remote::check_new_work(ctx, k, selected, input.unconfirmed)?;
+    }
+    let settings = agent.settings(ctx, row)?;
     if !takeover {
         ctx.lease(&km, k)?;
     }
@@ -993,14 +1136,9 @@ pub(super) fn claim(
         release: matches!(action.as_str(), "claimed" | "taken_over"),
     };
     let snap = crate::workflow::snapshot(ctx.install, ctx.plan, &km)?;
-    let node = ctx.node(k)?;
-    if node["kind"] != "task" {
-        return Err(format!("{k}: wg claim is for a task"));
-    }
     let entry = &km["nodes"][k];
     let id = field(entry, "id")?;
     let mut issue = snap.live.get(id).cloned().ok_or("issue not found")?;
-    let settings = agent.settings(ctx, row)?;
     let same = send
         && row["job"] == job
         && ["agent", "model", "effort"]
@@ -1014,15 +1152,7 @@ pub(super) fn claim(
     {
         reservation.release = false;
         claim_mail.effect = None;
-        if crate::host::resume_herdr_worker(ctx, k, "claim", &km["run"]["nodes"][k])? {
-            if let Some(effect) = &effect {
-                effect.finish()?;
-            }
-            return Ok(0);
-        }
-        if row["step"] == "receipt" {
-            crate::host::finish_receipt(ctx, k, "claim")?;
-        }
+        recover_claim(ctx, k, &km["run"]["nodes"][k])?;
         if let Some(effect) = &effect {
             effect.finish()?;
         }

@@ -47,7 +47,7 @@
           "--worktree",
           "id:<ID3>",
           "--display-name",
-          "spike a",
+          "Example: 00 spike a",
           "--json"
         ],
         "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -151,7 +151,7 @@
           "--worktree",
           "id:<ID3>",
           "--display-name",
-          "spike a",
+          "Example: 00 spike a",
           "--json"
         ]
       },
@@ -194,8 +194,8 @@
     "stderr": "wg: added .wg/ to <TMP>/sample-core/.gitignore\n",
     "files": {
       "<TMP>/sample-core/.gitignore": ".wg/\n",
-      "<TMP>/sample-core/.wg/journal.jsonl": "{\"changes\": {}, \"command\": \"dispatch\", \"key\": \"@baseline\", \"kind\": \"baseline\", \"run\": {\"effort\": {\"wave\": \"a\"}, \"nodes\": {\"a\": {\"agent\": \"codex\", \"branch\": \"wg/sample-spike-a\", \"job\": \"dispatch\", \"legacy.empty\": \"\", \"lower\": \"origin/main\", \"parent\": \"main\", \"run_id\": \"<ID4>\", \"state\": \"creating\", \"step\": \"claim\"}}}, \"time\": \"<TIME>\"}\n{\"changes\": {\"agent\": [null, \"codex\"], \"branch\": [null, \"wg/sample-spike-a\"], \"job\": [null, \"dispatch\"], \"lower\": [null, \"origin/main\"], \"parent\": [null, \"main\"], \"state\": [null, \"creating\"], \"step\": [null, \"claim\"]}, \"command\": \"dispatch\", \"key\": \"a\", \"kind\": \"run\", \"time\": \"<TIME>\"}\n{\"changes\": {\"claim\": [null, \"agent:codex\"]}, \"command\": \"dispatch\", \"key\": \"a\", \"kind\": \"claim\", \"time\": \"<TIME>\"}\n{\"changes\": {\"status\": [\"Ready\", \"In Progress\"]}, \"command\": \"dispatch\", \"key\": \"a\", \"kind\": \"status\", \"time\": \"<TIME>\"}\n{\"changes\": {\"path\": [null, \"<TMP>/work\"], \"step\": [\"claim\", \"track\"], \"worktree\": [null, \"<ID3>\"]}, \"command\": \"dispatch\", \"key\": \"a\", \"kind\": \"run\", \"time\": \"<TIME>\"}\n{\"changes\": {\"state\": [\"creating\", \"starting\"], \"step\": [\"track\", \"spec\"]}, \"command\": \"dispatch\", \"key\": \"a\", \"kind\": \"run\", \"time\": \"<TIME>\"}\n{\"changes\": {\"step\": [\"spec\", \"start\"]}, \"command\": \"dispatch\", \"key\": \"a\", \"kind\": \"run\", \"time\": \"<TIME>\"}\n{\"changes\": {\"run_id\": [null, \"<ID5>\"]}, \"command\": \"dispatch\", \"key\": \"@effort\", \"kind\": \"run\", \"time\": \"<TIME>\"}\n{\"changes\": {\"dispatch\": [null, \"<ID1>\"], \"started_at\": [null, \"<TIME>\"], \"state\": [\"starting\", \"running\"], \"step\": [\"start\", \"receipt\"], \"task\": [null, \"<ID6>\"]}, \"command\": \"dispatch\", \"key\": \"a\", \"kind\": \"run\", \"time\": \"<TIME>\"}\n{\"changes\": {\"step\": [\"receipt\", null]}, \"command\": \"dispatch\", \"key\": \"a\", \"kind\": \"run\", \"time\": \"<TIME>\"}\n",
-      "<TMP>/sample-core/.wg/keymap.json": "{\n  \"project\": {\n    \"id\": \"project\"\n  },\n  \"milestones\": {\n    \"1\": \"milestone\"\n  },\n  \"nodes\": {\n    \"a\": {\n      \"id\": \"issue-a\",\n      \"identifier\": \"EX-1\",\n      \"card\": {\n        \"id\": \"comment\",\n        \"sha\": \"c513a8320db0804db357542d621f60e78557f55e024a6175c2647071d2be7221\"\n      }\n    },\n    \"merge\": {\n      \"id\": \"issue-merge\",\n      \"identifier\": \"EX-2\"\n    },\n    \"ship\": {\n      \"id\": \"issue-ship\",\n      \"identifier\": \"EX-3\"\n    }\n  },\n  \"extra\": {\n    \"keep\": true\n  },\n  \"run\": {\n    \"effort\": {\n      \"wave\": \"a\",\n      \"run_id\": \"<ID5>\"\n    },\n    \"nodes\": {\n      \"a\": {\n        \"legacy.empty\": \"\",\n        \"unknown:key\": \"kept\",\n        \"run_id\": \"<ID4>\",\n        \"state\": \"running\",\n        \"job\": \"dispatch\",\n        \"started_at\": \"<TIME>\",\n        \"branch\": \"wg/sample-spike-a\",\n        \"parent\": \"main\",\n        \"lower\": \"origin/main\",\n        \"agent\": \"codex\",\n        \"worktree\": \"<ID3>\",\n        \"path\": \"<TMP>/work\",\n        \"dispatch\": \"<ID1>\",\n        \"task\": \"<ID6>\"\n      }\n    }\n  }\n}\n",
+      "<TMP>/sample-core/.wg/journal.jsonl": "{\"changes\": {}, \"command\": \"dispatch\", \"key\": \"@baseline\", \"kind\": \"baseline\", \"run\": {\"effort\": {\"wave\": \"a\"}, \"nodes\": {\"a\": {\"agent\": \"codex\", \"branch\": \"wg/sample-spike-a\", \"job\": \"dispatch\", \"legacy.empty\": \"\", \"lower\": \"origin/main\", \"parent\": \"main\", \"place\": \"00\", \"run_id\": \"<ID4>\", \"state\": \"creating\", \"step\": \"claim\"}}}, \"time\": \"<TIME>\"}\n{\"changes\": {\"agent\": [null, \"codex\"], \"branch\": [null, \"wg/sample-spike-a\"], \"job\": [null, \"dispatch\"], \"lower\": [null, \"origin/main\"], \"parent\": [null, \"main\"], \"place\": [null, \"00\"], \"state\": [null, \"creating\"], \"step\": [null, \"claim\"]}, \"command\": \"dispatch\", \"key\": \"a\", \"kind\": \"run\", \"time\": \"<TIME>\"}\n{\"changes\": {\"claim\": [null, \"agent:codex\"]}, \"command\": \"dispatch\", \"key\": \"a\", \"kind\": \"claim\", \"time\": \"<TIME>\"}\n{\"changes\": {\"status\": [\"Ready\", \"In Progress\"]}, \"command\": \"dispatch\", \"key\": \"a\", \"kind\": \"status\", \"time\": \"<TIME>\"}\n{\"changes\": {\"path\": [null, \"<TMP>/work\"], \"step\": [\"claim\", \"track\"], \"worktree\": [null, \"<ID3>\"]}, \"command\": \"dispatch\", \"key\": \"a\", \"kind\": \"run\", \"time\": \"<TIME>\"}\n{\"changes\": {\"state\": [\"creating\", \"starting\"], \"step\": [\"track\", \"spec\"]}, \"command\": \"dispatch\", \"key\": \"a\", \"kind\": \"run\", \"time\": \"<TIME>\"}\n{\"changes\": {\"step\": [\"spec\", \"start\"]}, \"command\": \"dispatch\", \"key\": \"a\", \"kind\": \"run\", \"time\": \"<TIME>\"}\n{\"changes\": {\"run_id\": [null, \"<ID5>\"]}, \"command\": \"dispatch\", \"key\": \"@effort\", \"kind\": \"run\", \"time\": \"<TIME>\"}\n{\"changes\": {\"dispatch\": [null, \"<ID1>\"], \"started_at\": [null, \"<TIME>\"], \"state\": [\"starting\", \"running\"], \"step\": [\"start\", \"receipt\"], \"task\": [null, \"<ID6>\"]}, \"command\": \"dispatch\", \"key\": \"a\", \"kind\": \"run\", \"time\": \"<TIME>\"}\n{\"changes\": {\"step\": [\"receipt\", null]}, \"command\": \"dispatch\", \"key\": \"a\", \"kind\": \"run\", \"time\": \"<TIME>\"}\n",
+      "<TMP>/sample-core/.wg/keymap.json": "{\n  \"project\": {\n    \"id\": \"project\"\n  },\n  \"milestones\": {\n    \"1\": \"milestone\"\n  },\n  \"nodes\": {\n    \"a\": {\n      \"id\": \"issue-a\",\n      \"identifier\": \"EX-1\",\n      \"card\": {\n        \"id\": \"comment\",\n        \"sha\": \"c513a8320db0804db357542d621f60e78557f55e024a6175c2647071d2be7221\"\n      }\n    },\n    \"merge\": {\n      \"id\": \"issue-merge\",\n      \"identifier\": \"EX-2\"\n    },\n    \"ship\": {\n      \"id\": \"issue-ship\",\n      \"identifier\": \"EX-3\"\n    }\n  },\n  \"extra\": {\n    \"keep\": true\n  },\n  \"run\": {\n    \"effort\": {\n      \"wave\": \"a\",\n      \"run_id\": \"<ID5>\"\n    },\n    \"nodes\": {\n      \"a\": {\n        \"legacy.empty\": \"\",\n        \"unknown:key\": \"kept\",\n        \"run_id\": \"<ID4>\",\n        \"state\": \"running\",\n        \"job\": \"dispatch\",\n        \"started_at\": \"<TIME>\",\n        \"branch\": \"wg/sample-spike-a\",\n        \"parent\": \"main\",\n        \"lower\": \"origin/main\",\n        \"place\": \"00\",\n        \"agent\": \"codex\",\n        \"worktree\": \"<ID3>\",\n        \"path\": \"<TMP>/work\",\n        \"dispatch\": \"<ID1>\",\n        \"task\": \"<ID6>\"\n      }\n    }\n  }\n}\n",
       "<TMP>/sample-core/.wg/specs/a.md": "Written by `wg dispatch` at <TIME>: a copy of Linear issue `EX-1` and of the node `a` of plan.json. The issue stays the record.\n\n**Spike:** Linear issue `EX-1` (no URL), node `a`. Worktree `<TMP>/work`, branch `wg/sample-spike-a`. The question is in the sections `## Design` and `## Node card` below; read Linear only for comments newer than the time in the first line of this spec. Research only: no commit, no push, no PR. Write the findings as one comment on the issue; if the Linear MCP cannot read the issue, put them in the `worker_done` body. Send one `worker_done` with a summary.\n\n## Design\n\nFixture issue\n\n## Node card\n\n**Files**\n\n- owns `src/**`\n- shares `README.md` (additive only)\n"
     },
     "run": {
@@ -215,6 +215,7 @@
             "branch": "wg/sample-spike-a",
             "parent": "main",
             "lower": "origin/main",
+            "place": "00",
             "agent": "codex",
             "worktree": "<ID3>",
             "path": "<TMP>/work",
@@ -896,6 +897,16 @@
       ],
       [
         "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"orchestration\", \"worker-start\", \"--spec-file\", \"<TMP>/sample-core/.wg/specs/a.md\", \"--task-title\", \"EX-1: Add a file\", \"--worktree\", \"id:<ID3>\", \"--agent\", \"codex\", \"--environment\", \"local\", \"--json\"] ok"
+      ]
+    ],
+    "strace_delta": [
+      [
+        [
+          "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"worktree\", \"set\", \"--worktree\", \"id:<ID3>\", \"--display-name\", \"spike a\", \"--json\"] ok"
+        ],
+        [
+          "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"worktree\", \"set\", \"--worktree\", \"id:<ID3>\", \"--display-name\", \"Example: 00 spike a\", \"--json\"] ok"
+        ]
       ]
     ]
   }

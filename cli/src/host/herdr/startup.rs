@@ -53,7 +53,7 @@ pub(super) fn start(request: &Value) -> Result<Value> {
     let config = crate::state::Config::discover().map_err(Error::unavailable)?;
     let prepare_access = || trust::arguments(kind, &path, ssh_alias).map_err(Error::Refused);
     let (label, location) = if let Some(job) = request["restart_job"].as_str() {
-        let label = format!("{}-{job}", binding.name);
+        let label = restart_label(&binding, job);
         let location = recovery_location(&target, &binding, &workspace, cwd, &label)?;
         binding.tab = None;
         binding.pane = None;
@@ -298,6 +298,48 @@ fn repeat_claude_interrupt(
         target.invoke(&["agent", "send-keys", &binding.name, "ctrl+c"])?;
     }
     Ok(())
+}
+
+fn restart_label(binding: &Binding, job: &str) -> String {
+    format!("{}-{job}", binding.name)
+}
+
+/// The binding of the agent that an interrupted start of this job left running. No agent
+/// starts here, so a tab that a person has split is no problem.
+pub(super) fn restarted(row: &Value, job: &str, finished: bool) -> Result<Option<Value>> {
+    let mut binding = Binding::read(&row["binding"])?;
+    let target = binding.target();
+    let Some(agent) = target.agent(&binding.name)? else {
+        return Ok(None);
+    };
+    let workspace = binding
+        .workspace
+        .as_deref()
+        .ok_or_else(|| Error::Refused("herdr binding has no workspace".into()))?;
+    let pane = field(&agent, "pane_id")?;
+    let panes = target.read(&["pane", "list", "--workspace", workspace])?;
+    let Some(tab) = array(&panes["result"], "panes")?
+        .iter()
+        .find(|row| row["pane_id"] == pane)
+        .and_then(|row| row["tab_id"].as_str())
+    else {
+        return Ok(None);
+    };
+    if !(binding.matches(&agent) && binding.tab.as_deref() == Some(tab)) {
+        let label = restart_label(&binding, job);
+        let tabs = target.read(&["tab", "list", "--workspace", workspace])?;
+        if !array(&tabs["result"], "tabs")?.iter().any(|row| {
+            row["tab_id"] == tab && (row["label"] == label || row["label"] == binding.name)
+        }) {
+            return Ok(None);
+        }
+    }
+    binding.tab = Some(tab.into());
+    binding.pane = Some(pane.into());
+    if finished {
+        return Ok(Some(binding.value()));
+    }
+    existing(&target, &binding, &agent).map(Some)
 }
 
 fn recovery_location(

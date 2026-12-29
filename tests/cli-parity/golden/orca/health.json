@@ -41,6 +41,20 @@
       },
       {
         "argv": [
+          "worktree",
+          "set",
+          "--worktree",
+          "id:<ID2>",
+          "--display-name",
+          "Example: health",
+          "--json"
+        ],
+        "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
+        "timeout_class": "30s"
+      },
+      {
+        "argv": [
           "agent",
           "installed",
           "--json"
@@ -108,6 +122,18 @@
           "wg/sample-core",
           "--setup",
           "skip",
+          "--json"
+        ]
+      },
+      {
+        "tool": "orca-override",
+        "argv": [
+          "worktree",
+          "set",
+          "--worktree",
+          "id:<ID2>",
+          "--display-name",
+          "Example: health",
           "--json"
         ]
       },
@@ -313,6 +339,21 @@
       ],
       [
         "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"automations\", \"create\", \"--name\", \"wg health: Example\", \"--trigger\", \"0 * * * *\", \"--prompt\", \"You are the work-graph status check of the effort in <TMP>/sample-core. `wg health` started you. You are read only: edit no file in <TMP>/sample-core or in a repository, move no issue, add no comment or label, send no message to an agent, and run only the wg commands that references/health.md names, each with WG_LINK=off. Load the work-graph skill and read references/health.md (`wg explain health-check` prints it). Do its checks. Write the findings as JSON to a new file in <TMP>/check/.wg/health/, run `wg health <TMP>/sample-core --report <file>` once, print its last line, and end.\", \"--provider\", \"codex\", \"--workspace\", \"id:<ID2>\", \"--precheck\", \"env PATH=<TMP>/bin ORCA_CLI_COMMAND=<TMP>/override/orca <TMP>/bin/wg health <TMP>/sample-core --due\", \"--precheck-timeout\", \"120\", \"--fresh-session\", \"--json\"] ok"
+      ]
+    ],
+    "strace_delta": [
+      [
+        [],
+        [
+          "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok"
+        ]
+      ],
+      [
+        [],
+        [
+          "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"worktree\", \"set\", \"--worktree\", \"id:<ID2>\", \"--display-name\", \"Example: health\", \"--json\"] ok",
+          "<process>"
+        ]
       ]
     ]
   },

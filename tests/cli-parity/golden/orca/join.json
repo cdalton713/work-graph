@@ -27,6 +27,20 @@
         "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "lookup": "orca-override",
         "timeout_class": "none below 125s"
+      },
+      {
+        "argv": [
+          "worktree",
+          "set",
+          "--worktree",
+          "id:<ID1>",
+          "--display-name",
+          "Example: core",
+          "--json"
+        ],
+        "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "lookup": "orca-override",
+        "timeout_class": "none below 125s"
       }
     ],
     "processes": [
@@ -72,6 +86,18 @@
           "list",
           "--porcelain",
           "-z"
+        ]
+      },
+      {
+        "tool": "orca-override",
+        "argv": [
+          "worktree",
+          "set",
+          "--worktree",
+          "id:<ID1>",
+          "--display-name",
+          "Example: core",
+          "--json"
         ]
       },
       {
@@ -392,6 +418,21 @@
       ],
       [
         "openat [\"/usr/share/zoneinfo/UTC\"] O_RDONLY O_CLOEXEC ok"
+      ]
+    ],
+    "strace_delta": [
+      [
+        [],
+        [
+          "openat [\"/dev/null\"] O_RDONLY O_CLOEXEC ok"
+        ]
+      ],
+      [
+        [],
+        [
+          "execve [\"<TMP>/override/orca\", \"<TMP>/override/orca\", \"worktree\", \"set\", \"--worktree\", \"id:<ID1>\", \"--display-name\", \"Example: core\", \"--json\"] ok",
+          "<process>"
+        ]
       ]
     ]
   }

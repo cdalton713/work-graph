@@ -37,7 +37,7 @@ pub(crate) fn create_core_worktree(
     branch: &str,
     repo_arg: &str,
     base: &str,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Value)> {
     let out = Command::new(env::var_os("ORCA_CLI_COMMAND").unwrap_or_else(|| "orca".into()))
         .args([
             "worktree",
@@ -61,13 +61,14 @@ pub(crate) fn create_core_worktree(
         return Err(String::from_utf8_lossy(&out.stderr).into());
     }
     let response: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-    let created = PathBuf::from(field(&response["result"]["worktree"], "path")?)
+    let tree = response["result"]["worktree"].clone();
+    let created = PathBuf::from(field(&tree, "path")?)
         .canonicalize()
         .map_err(|e| e.to_string())?;
     if existing(repo, branch)?.as_deref() != Some(created.as_path()) {
         return Err("unexpected coordinator worktree".into());
     }
-    Ok(created)
+    Ok((created, tree))
 }
 impl Collaboration for Installation {
     fn lock(&self, dir: &Path) -> Result<Box<dyn LockedEffort + '_>> {
@@ -106,7 +107,8 @@ impl Collaboration for Installation {
                         .trim_end()
                 );
                 let target = plan["phases"][0]["target"].as_str().unwrap_or("main");
-                crate::host::for_caller()
+                let host = crate::host::for_caller();
+                let made = host
                     .create_workspace(&crate::host::WorkspaceRequest {
                         name: &name,
                         branch: &branch,
@@ -118,9 +120,21 @@ impl Collaboration for Installation {
                         setup: "skip",
                     })
                     .into_result()
-                    .map_err(|err| err.to_string())?
-                    .local_path
-                    .ok_or("missing coordinator path")?
+                    .map_err(|err| err.to_string())?;
+                // The join goes on without the name: it is only what the host shows.
+                let title =
+                    crate::workflow::worktree_title(field(&plan["effort"], "name")?, "core");
+                if let Err(err) = field(&made.details, "id").and_then(|id| {
+                    host.name_workspace(id, &title)
+                        .into_result()
+                        .map_err(|err| err.to_string())
+                }) {
+                    eprintln!(
+                        "warn join: the coordinator worktree has no display name ({})",
+                        err.lines().next().unwrap_or("unknown error")
+                    );
+                }
+                made.local_path.ok_or("missing coordinator path")?
             }
         };
         let lock = self.lock(&path)?;

@@ -1,6 +1,7 @@
 //! Remove settled worktrees by Orca ID. Keep branches and live or dirty worktrees.
 use super::*;
 use crate::host::for_cleanup;
+use crate::jobs::worktree::under_core;
 use crate::state::{PlanLock, load_keymap};
 use serde::Deserialize;
 use std::{
@@ -16,8 +17,19 @@ struct Tree {
     path: PathBuf,
     branch: Option<String>,
     is_main_worktree: bool,
+    parent_worktree_id: Option<String>,
+    repo_id: Option<String>,
     #[serde(default)]
     child_worktree_ids: Vec<String>,
+}
+
+impl Tree {
+    /// The `<repoId>` of a `<repoId>::<path>` id, when Orca does not give it.
+    fn repo(&self) -> &str {
+        self.repo_id
+            .as_deref()
+            .unwrap_or_else(|| self.id.split("::").next().unwrap_or_default())
+    }
 }
 
 pub(crate) fn orca(args: &[&str]) -> Result<Value, String> {
@@ -130,6 +142,11 @@ fn cleanup(
         list.items.into_iter().map(|tree| tree.details).collect(),
     ))
     .map_err(|e| e.to_string())?;
+    // Another repository can have a worktree on the same branch name: only a child of the coordinator is a lane parent.
+    let coordinator = trees
+        .iter()
+        .find(|w| w.path.canonicalize().is_ok_and(|p| p == core))
+        .cloned();
     let nodes = plan["nodes"].as_array().ok_or("missing nodes")?;
     let mut lanes: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     let mut keys = BTreeSet::new();
@@ -142,16 +159,7 @@ fn cleanup(
         let Some(slug) = plan["effort"]["slug"].as_str() else {
             continue;
         };
-        let phase = command::display(&n["phase"]);
-        let first = command::display(&plan["phases"][0]["key"]);
-        let lane = n["lane"].as_str().ok_or("missing lane")?;
-        let stack = if n["role"] == "sync" {
-            format!("{slug}-p{phase}-sync")
-        } else if phase == first {
-            format!("{slug}-{lane}")
-        } else {
-            format!("{slug}-p{phase}-{lane}")
-        };
+        let stack = format!("{slug}-{}", under_core(plan, n)?);
         lanes.entry(stack).or_default().push(k);
     }
     let prefix = installation.config.settings()["branch_prefix"]
@@ -170,6 +178,16 @@ fn cleanup(
             || row["worktree_removed"].is_string()
             || host != caller
         {
+            continue;
+        }
+        if let (Some(machine), Some(path)) =
+            (crate::host::remote::placed(host, row), row["path"].as_str())
+        {
+            eprintln!(
+                "warning: {k}: worktree {path} is on {machine}: remove it there, then run wg run set {} {k} worktree_removed=yes",
+                crate::jobs::launch::quote(&dir.to_string_lossy())
+            );
+            kept += 1;
             continue;
         }
         let id = row["worktree"].as_str();
@@ -229,7 +247,12 @@ fn cleanup(
             continue;
         }
         let branch = format!("{prefix}{lane}");
-        let Some(tree) = trees.iter().find(|w| short_branch(w) == Some(&branch)) else {
+        let Some(tree) = trees.iter().find(|w| {
+            short_branch(w) == Some(&branch)
+                && coordinator.as_ref().is_some_and(|core| {
+                    w.repo() == core.repo() && w.parent_worktree_id.as_deref() == Some(&core.id)
+                })
+        }) else {
             continue;
         };
         if !removable(tree, &core, coordinator_branch.as_deref())

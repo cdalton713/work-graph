@@ -79,7 +79,7 @@ pub(super) struct HostedMail {
 }
 
 pub(super) fn hosted_mail(e: &Effort, host: &dyn crate::host::Host) -> Result<HostedMail> {
-    use crate::host::mailbox::{Completion, EffectState, Kind, Mailbox};
+    use crate::host::mailbox::{EffectState, JobState, Kind, Mailbox};
     use crate::jobs::launch::quote;
     let dir = e.dir.canonicalize()?;
     if let Err(error) = crate::host::watch_mail(host, &dir, &e.km) {
@@ -145,7 +145,7 @@ pub(super) fn hosted_mail(e: &Effort, host: &dyn crate::host::Host) -> Result<Ho
                 format!("escalation {key} {issue} --mail {id}{replay}: {body}")
             }
             Kind::WorkerDone => match message.completion(row) {
-                Completion::Current
+                JobState::Adopted
                     if entry.is_none_or(|entry| entry.state != EffectState::Stale) =>
                 {
                     format!(
@@ -153,10 +153,17 @@ pub(super) fn hosted_mail(e: &Effort, host: &dyn crate::host::Host) -> Result<Ho
                         quote(key)
                     )
                 }
-                Completion::Settled(reason) | Completion::Stale(reason) => {
+                JobState::Pending => format!(
+                    "worker_done {key} {issue} --mail {id}: the start of its job is not recorded; {body} -> wg dispatch {plan} {} --run, then wg next",
+                    quote(key)
+                ),
+                state @ (JobState::Settled | JobState::Superseded) => {
                     result.lines.push((
                         "note".into(),
-                        format!("stale {key} {issue} --mail {id}: worker_done {reason}"),
+                        format!(
+                            "stale {key} {issue} --mail {id}: worker_done {}",
+                            state.refusal()
+                        ),
                     ));
                     continue;
                 }

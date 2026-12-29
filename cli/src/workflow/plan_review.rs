@@ -1650,11 +1650,7 @@ pub(super) fn run(
     plan: &Value,
     action: Action,
 ) -> Result<u8, String> {
-    let ctx = Context {
-        dir,
-        install: installation,
-        plan,
-    };
+    let ctx = Context::new(dir, installation, plan);
     let _lock = launch::lock_dir(dir)?;
     let km = ctx.km()?;
     crate::host::check_caller(&km)?;

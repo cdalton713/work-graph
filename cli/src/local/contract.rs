@@ -1,4 +1,5 @@
 use super::*;
+use crate::automation::hold;
 use serde_json::json;
 
 pub(super) const KINDS: [&str; 6] = [
@@ -149,6 +150,19 @@ fn edges() -> Vec<Value> {
 const AUTONOMY: [&str; 3] = ["full", "standard", "supervised"];
 const REVIEW: [&str; 3] = ["thorough", "standard", "light"];
 
+fn hold_sample() -> Value {
+    let (waiting_for, until, check, every_hours) = (
+        "Partner review",
+        "2026-01-31",
+        "Did the partner answer?",
+        48,
+    );
+    json!({"every_hours_default":hold::EVERY_DEFAULT,"sample":{
+        "waiting_for":waiting_for,"until":until,"check":check,"every_hours":every_hours,
+        "body":hold::hold_body(waiting_for,Some(until),Some(check),every_hours)
+    }})
+}
+
 fn setup() -> Value {
     let groups = [
         ("triage", &["Triage"][..]),
@@ -186,8 +200,31 @@ fn setup() -> Value {
             "initiative":[], "autonomy":AUTONOMY, "review":REVIEW.map(|s|format!("review:{s}")),
             "plan-review":["plan-review:on"]
         },
-        "project_labels":["paused","shared"]
+        "project_labels":[hold::PAUSED_LABEL,hold::HOLD_LABEL,"shared"]
     })
+}
+
+/// The status of an issue from its Linear state and labels.
+fn status_cases() -> Vec<Value> {
+    [
+        ("Canceled", "canceled", &[][..]),
+        ("Canceled", "canceled", &["needs-human"]),
+        ("Duplicate", "duplicate", &["needs-human"]),
+        ("Done", "completed", &[]),
+        ("Done", "completed", &["needs-human"]),
+        ("Todo", "unstarted", &["needs-human"]),
+        ("In Review", "started", &["ready-to-merge"]),
+        ("In Review", "started", &["ready-to-merge", "needs-human"]),
+    ]
+    .into_iter()
+    .map(|(name, kind, labels)| {
+        let state = json!({"name":name,"type":kind});
+        let nodes: Vec<_> = labels.iter().map(|name| json!({"name":name})).collect();
+        let issue = json!({"state":state,"labels":{"nodes":nodes}});
+        let status = crate::workflow::status(&issue, "Human").expect("a complete issue");
+        json!({"state":state,"labels":labels,"status":status})
+    })
+    .collect()
 }
 
 pub(super) fn generate() -> String {
@@ -212,7 +249,8 @@ pub(super) fn generate() -> String {
         "project_labels":{
             "initiative_group":"initiative","autonomy_group":"autonomy","autonomy_levels":AUTONOMY,
             "autonomy_default":"standard","review_group":"review","review_prefix":"review:",
-            "review_levels":REVIEW,"review_default":"thorough","paused":"paused",
+            "review_levels":REVIEW,"review_default":"thorough","paused":hold::PAUSED_LABEL,
+            "on_hold":hold::HOLD_LABEL,"shared":"shared",
             "plan_review_group":"plan-review","plan_review_prefix":"plan-review:",
             "plan_review_levels":["on"],"plan_review_default":"off"
         },
@@ -220,12 +258,13 @@ pub(super) fn generate() -> String {
             "prefix":card::PREFIX,"footers":[card::FOOTER,"No acceptance or files in plan.json."],
             "fields":fields,"samples":samples()
         },
+        "hold":hold_sample(),
         "status_doc":{
             "title":"work-graph status","fields":["status","wave","lines","at","ran","wait_interval","contract","agents"],
             "note_verbs":{"metrics":super::metrics::NOTE_FIELDS,"plan-review":["on","off"]},
             "plan_review_verbs":["plan-review","graph-review","readiness-review","plan-reviewer","plan-finding","plan-review-retry","plan-review-fallback"]
         },
-        "statuses":STATUSES,"satisfied":edges(),
+        "statuses":STATUSES,"status_cases":status_cases(),"satisfied":edges(),
         "link":{
             "version":1, "path":"/api/link","to_coordinator":["changed","answer","reply","command","agent-reply"],
             "from_coordinator":["hello","state","asks","progress","ack","wrote","agents","agent-reply-result"],

@@ -70,6 +70,9 @@ struct Setup<'a, 'b, S, H, T> {
     apply: bool,
     missing: bool,
 }
+/// What to do when Linear refuses a project label of a team.
+const TEAM_LABELS_HINT: &str = "If the Linear plan has no team project labels, set team_labels to false for this workspace in the config.";
+
 impl<S, H: HttpTransport, T: Timing> Setup<'_, '_, S, H, T>
 where
     H::Error: Display,
@@ -142,6 +145,7 @@ where
                     "Linear created team {key} with parent {actual}; expected parent {parent}. Check the team in Linear."
                 ));
             }
+            println!("created team {key}");
         }
         if options.private && team["visibility"] != "private" {
             self.missing(&format!("private visibility for team {key}"));
@@ -308,6 +312,8 @@ where
             )?;
             if row.get("name").is_some() {
                 report(&row);
+            } else {
+                println!("created status {name}");
             }
         }
         Ok(())
@@ -380,12 +386,19 @@ where
                     if let Some(parent) = parent {
                         input["parentId"] = json!(parent);
                     }
-                    (
-                        self.create(kind, input, |s| Ok(find(&s.labels(kind, id)?)))?,
-                        true,
-                    )
+                    let row = self
+                        .create(kind, input, |s| Ok(find(&s.labels(kind, id)?)))
+                        .map_err(|e| {
+                            if kind == "projectLabel" && scoped {
+                                format!("{e}\n{TEAM_LABELS_HINT}")
+                            } else {
+                                e
+                            }
+                        })?;
+                    (row, true)
                 };
                 if row.get("team_scoped").is_none() {
+                    println!("created {description}");
                     return Ok((Some(field(&row, "id")?.into()), created));
                 }
                 if !matches(&row) {

@@ -5,12 +5,17 @@ pub(crate) use fill::mailbox;
 pub(crate) use fill::workers::{
     finish_receipt, resume_herdr_worker, send_follow_up, wake_coordinator_for_mail, watch_mail,
 };
+pub(crate) use fill::{prepare, remote};
 mod commands;
 pub(crate) use commands::Commands;
 mod herdr;
-pub(crate) use herdr::worker_live as herdr_worker_live;
-pub(crate) use herdr::{diagnostics as sender_diagnostics, run_sender, sender_health};
+pub(crate) use herdr::{
+    RemoteWorker, diagnostics as sender_diagnostics, remote_worker, run_sender, sender_health,
+};
 pub(crate) use herdr::{herdr_live_health_paths, herdr_recoverable_launch_ms};
+pub(crate) use herdr::{
+    worker_live as herdr_worker_live, worker_restarted as herdr_worker_restarted,
+};
 
 pub(crate) enum SenderHealth {
     MissingHeartbeat,
@@ -111,7 +116,7 @@ pub struct WorkspaceRequest<'a> {
 }
 
 pub struct Workspace {
-    /// Worktree details from the host. Coordinator creation returns the path separately.
+    /// Worktree details from the host.
     pub details: Value,
     /// Canonical local path of a newly created coordinator worktree.
     pub local_path: Option<PathBuf>,
@@ -179,6 +184,7 @@ pub struct DispatchCommands<'a> {
 
 pub struct LaneCommands<'a> {
     pub name: &'a str,
+    pub display: &'a str,
     pub branch: &'a str,
     pub base: &'a str,
 }
@@ -294,8 +300,9 @@ pub trait Host {
     fn trust_worker(&self, _kind: &str, _path: &Path) -> Result<(), String> {
         Ok(())
     }
-    fn setup_worker(&self, _path: &Path, _name: &str) -> Result<(), String> {
-        Ok(())
+    /// Run the setup script of the repository. The result is false when it has none.
+    fn setup_worker(&self, _path: &Path, _name: &str) -> Result<bool, String> {
+        Ok(false)
     }
     fn open_asks(&self, _effort: &Effort<'_>) -> Outcome<Vec<Value>> {
         not_used(self)

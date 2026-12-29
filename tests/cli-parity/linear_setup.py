@@ -111,11 +111,39 @@ def check_rejected_inputs(command, env, config):
             assert run.returncode and message in run.stderr and not requests, (run.stderr, requests)
 
 
+def check_refused_project_label(candidate, env, config, team_labels, hint):
+    """A workspace whose Linear plan refuses a project label. The config row omits `team_labels` when it is true."""
+    fake = SetupTests()
+    fake.setUp()
+
+    def post(handler):
+        body = json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
+        if "projectLabelCreate" in body["query"]:
+            return handler.reply({"errors": [{"message": "refused by the plan"}]})
+        handler.reply({"data": fake.linear(body["query"], body["variables"])})
+
+    row = {"id": "sample", "team": "WG", "key_env": ["FIXTURE_KEY"]}
+    config.write_text(json.dumps({"workspaces": [row if team_labels else row | {"team_labels": False}]}))
+    with patch.object(Handler, "do_POST", post):
+        run = subprocess.run([candidate, "setup", "--name", "Fixture", "--apply"], env=env,
+                             capture_output=True, text=True, timeout=45)
+        dry = subprocess.run([candidate, "setup"], env=env, capture_output=True, text=True, timeout=45)
+        # A row with no `id` is the workspace `default`: the entry is already in the config.
+        del row["id"]
+        config.write_text(json.dumps({"workspaces": [row]}))
+        for command in ([candidate], [sys.executable, "-I", str(HERE / "reference/wg.py")]):
+            plain = subprocess.run([*command, "setup"], env=env, capture_output=True, text=True, timeout=45)
+            assert plain.returncode == 0 and "Set this entry in workspaces" not in plain.stdout, (command, plain)
+    assert run.returncode == 2 and "refused by the plan" in run.stderr, run.stderr
+    assert ("set team_labels to false" in run.stderr) == hint, run.stderr
+    assert dry.returncode == 0 and "Set this entry in workspaces" not in dry.stdout, dry.stdout
+
+
 def main():
     candidate = str(Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory() as home, fixture_service() as (network, _):
         config = Path(home) / "config.json"
-        config.write_text(json.dumps({"workspaces": [{"id": "other", "team": "EX"},
+        config.write_text(json.dumps({"human": "Ada", "workspaces": [{"id": "other", "team": "EX"},
                                                      {"id": "sample", "team": "WG", "key_env": ["FIXTURE_KEY"], "team_labels": 0}]}))
         env = dict(PATH=os.environ["PATH"], HOME=home, WG_CONFIG=str(config), WG_LINK="off",
                    FIXTURE_KEY="fixture-key", **network)
@@ -123,6 +151,10 @@ def main():
         actual = exercise([candidate], env, config)
         for a, e in zip(actual, expected, strict=True):
             assert a == e, (a, e)
+        applied = next(out for scenario, out, *_ in actual if scenario == "apply")
+        assert "created status Needs Ada\n" in applied, applied
+        for labels, hint in ((True, True), (False, False)):
+            check_refused_project_label(candidate, env, config, labels, hint)
         for command in ([sys.executable, "-I", str(HERE / "reference/wg.py")], [candidate]):
             check_routing(command, env, config)
         check_rejected_inputs([candidate], env, config)

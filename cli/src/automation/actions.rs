@@ -552,13 +552,26 @@ impl Actions {
                     ),
                 )
             } else if row["state"] == "running" {
-                let detail = format!(
+                use crate::host::RemoteWorker;
+                let mut detail = format!(
                     "job={} dispatch={}",
                     row["job"].as_str().unwrap_or("?"),
                     row["dispatch"].as_str().unwrap_or("?")
                 );
-                let exited =
-                    row["host"] == "herdr" && crate::host::herdr_worker_live(row) == Ok(false);
+                let machine = crate::host::remote::of_node(&e.km, key);
+                let remote = machine.and_then(|_| crate::host::remote_worker(row));
+                if let Some(machine) = machine {
+                    detail.push_str(&match &remote {
+                        Some(RemoteWorker::Unknown(reason)) => format!("; {reason}"),
+                        _ => format!(" machine={machine}"),
+                    });
+                }
+                let exited = match remote {
+                    Some(worker) => matches!(worker, RemoteWorker::Exited),
+                    None => {
+                        row["host"] == "herdr" && crate::host::herdr_worker_live(row) == Ok(false)
+                    }
+                };
                 // A restart before `wg done` would make the finished result stale.
                 let unsettled_done = if exited {
                     crate::host::mailbox::unsettled_completion(e.dir, row)
@@ -570,7 +583,7 @@ impl Actions {
                 if let Some(found) = unsettled_done {
                     let reason = found.map_or_else(
                         |error| error,
-                        |id| format!("the worker exited after worker_done --mail {id}: run its wg done first"),
+                        |done| format!("the worker exited after worker_done --mail {}: run its wg done first", done.id),
                     );
                     ("wait", "worker", format!("{detail}; {reason}"))
                 } else if exited {

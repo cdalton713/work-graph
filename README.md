@@ -52,7 +52,8 @@ Only a config installation can use `WG_STATE_DIR`. Other tenants keep the queue 
 - The GitHub CLI, `gh`, signed in (`gh auth login`).
 - [stax](https://github.com/cesarferreira/stax), the `st` command for stacked branches:
   `brew install cesarferreira/tap/stax` (or `cargo binstall stax`), then run `st setup` once.
-- [Orca](https://github.com/stablyai/orca), for worker agents and worktrees.
+- Orca or herdr, for worker agents and worktrees. [Orca](https://github.com/stablyai/orca) is the default. For
+  [herdr](https://herdr.dev), see [Use herdr](#use-herdr).
 - An agent CLI: Claude Code or Codex.
 - `curl` and `tar`.
 
@@ -371,6 +372,7 @@ the text in `WG_CONFIG_JSON`). Without a file, there is one Linear workspace wit
 | `tick_label`, `tick_roots` | The launchd label of `wg tick --install`, and the folders where `wg tick` looks for `*-core/.wg/plan.json`. |
 | `agent_replies` | Let project owners reply to idle agents when `wg agents` runs in your Orca terminal. Default is `false`. |
 | `agent_args` | Extra launch arguments for workers, reviewers, coordinators, and health agents on a non-Orca host. Map `codex` or `claude` to an array of strings. Each string is one argument. Default is empty. |
+| `herdr_machines` | Machines where a herdr effort can run workers: `{"<herdr label>": {"ssh": "<SSH alias>", "repo": "<absolute path of the clone>"}}`. Default: none (`skills/work-graph/references/host-herdr.md` "Workers on another machine"). |
 | `notify` | The channels that tell `human` that a move is theirs (see "Notices" below). Default: none. |
 | `quiet_hours` | `{"from": "HH:MM", "to": "HH:MM", "zone": "<IANA zone>"}`: the hours when `wg` holds reminders and stall alarms (see "Notices"). Without `zone`, the machine's local time. `false` turns them off. Default: 21:00 to 07:00 local time. |
 | `health_interval`, `health_agent` | The status check (`wg health`, `skills/work-graph/references/health.md`): the hours from one check to the next (1 to 168, default 6), and the Orca agent that does the check (default `codex`). |
@@ -395,14 +397,22 @@ A workspace's key comes from `LINEAR_<ID>_API_KEY`, then the `key_env` names, th
 ### Put a project on hold
 
 **Hold…** in the project bar puts an effort on hold while it waits on an outside party. The page sets the plain
-project labels `on-hold` and `paused` and writes a Linear project update with the details: what it waits for, an
-optional date, and an optional check question with its interval. The coordinator holds each action, and the
-Overview shows the project in a closed **On hold** group, out of the inbox.
+project labels `on-hold` and `paused` (`wg setup` makes both) and writes a Linear project update with the details: what it waits for, an
+optional date, and an optional check question with its interval. The coordinator holds each action while the
+project has one of these labels, and the Overview shows the project in a closed **On hold** group, out of the inbox.
 
 When the date comes, or the check says the wait is over, the project returns to the inbox as your move.
 **End the hold and resume** removes both labels. `wg tick` runs the check: when it is due, it asks the coordinator's
 agent CLI the question with read-only tools (see `hold_tools`), and replies on the hold update only when the
 result changes. Only an effort with a plan under `tick_roots` on a machine that runs `wg tick` gets checked.
+
+`wg hold` does the same from the command line:
+
+```sh
+wg hold <plan-dir>            # show the hold
+wg hold <plan-dir> --waiting-for "Partner review" [--until 2026-12-04] [--check "Did the partner answer?" [--every-hours 48]]
+wg hold <plan-dir> --clear    # end the hold and resume the effort
+```
 
 ### Notices
 
@@ -535,8 +545,10 @@ In Review, Ready to Merge, Merged, Verifying, Done, Canceled, and Duplicate
 `wg usage <plan-dir>` prints how many tokens the sessions of one effort used. It reads the session transcripts
 of Claude Code (`~/.claude/projects`, or `CLAUDE_CONFIG_DIR`) and Codex (`~/.codex/sessions`, or `CODEX_HOME`) of
 the plan directory and of each worktree that a run row or the journal records, also a worktree that was removed.
-A session that starts with the worker preamble is a `worker`. A session in the plan directory that ran `wg next`
-or loaded the work-graph skill is the `coordinator`. Each other session (a session of the human, or a short
+When another agent dispatched a session of the plan directory, the session is the `coordinator` if the run row of the
+effort names it (`wg next` records it there), or, in an effort without that record, if it ran `wg next`.
+Each other session that starts with the worker preamble is a `worker`. Without that preamble, a session in the plan
+directory that ran `wg next` or loaded the work-graph skill is also the `coordinator`. A plan review is a `reviewer`. Each other session (a session of the human, or a short
 utility session for a chat name, a branch name, or a commit message) is `other`. A session that records the cwd
 of another folder does not count. Each line shows the role,
 the node key, the agent, the model, the calls, the input tokens (fresh, cache write, cache read), the output
@@ -574,7 +586,75 @@ sends the agents of that project to its coordinator with the link command `agent
 A follow-up job uses the settings in the node's run row before the plan and
 config defaults. Command flags can override those settings. To apply changes
 to an installed coordinator automation, run `wg autostart <plan-dir> --install`
-again.
+again. `wg autostart` also takes `--agent`, `--model`, and `--effort`. They apply to that installation only: the
+next `--install` without them uses the plan and the config again.
+
+## Use herdr
+
+`wg` can run an effort in [herdr](https://herdr.dev) in place of Orca. It selects the host from the terminal that
+runs the command: herdr in a herdr pane, and Orca everywhere else. Each effort has one host at a time, and `wg`
+refuses a command from the other host while that effort has open work. Efforts in Orca do not change.
+
+### Set up herdr
+
+1. Install herdr 0.9.5 or later (`wg` is tested with 0.9.5), and the tools in [Prerequisites](#prerequisites). You do not need Orca.
+2. Open a named session with `herdr --session <name>`, and run the coordinator in a pane of that session. The
+   session name is part of the saved position of each worker, so keep one name for one effort.
+3. For Codex workers, set `agent_args.codex` ([Config](#config)). Without an approval-free setting, a Codex
+   worker stops at its first commit in a linked worktree.
+4. In that session, run `wg agents --install`. It writes a launchd job (macOS) and prints the `launchctl` command
+   that starts it. Run that command. On another system, keep `wg agents` running in a pane.
+5. Run `wg doctor`.
+
+Then follow [`host-herdr.md`](skills/work-graph/references/host-herdr.md), which has the commands for dispatch,
+follow-up jobs, mail, and reviews.
+
+### The herdr sender
+
+Orca has its own mail and automations. In herdr, `wg agents` does this work, so an effort needs the sender:
+
+- It delivers the mail between the coordinator and its workers, and it wakes an agent that has unread mail.
+- It runs the duties that `wg autostart <plan-dir> --install` and `wg health <plan-dir> --install` record.
+  The plan must be under a folder in `tick_roots`.
+- It sends the agents of the effort to the page.
+
+`wg agents --install --session <name>` adds another herdr session.
+
+### Folder trust
+
+Claude Code and Codex ask you to trust a new folder. `wg` answers for the worktrees that it starts an agent in:
+
+- Claude Code: it sets `hasTrustDialogAccepted` for that one path in `.claude.json`.
+- Codex: it passes `trust_level="trusted"` for that one path as a launch argument, and changes no file.
+
+`wg` sets no trust for a parent folder or for all folders. `wg host trust --agent claude --path <worktree>` sets it
+by hand.
+
+### Workers on another machine
+
+The coordinator can place a worker on another machine that herdr reaches through SSH. Add the machine to
+`herdr_machines`, then use `wg dispatch <plan-dir> <key> --machine <label> --run`. The setup, the checks, and the
+limits are in [`host-herdr.md`](skills/work-graph/references/host-herdr.md) "Workers on another machine".
+
+### Before you go back to an old release
+
+Releases before 0.6.0 do not know herdr. Such a release can start a second coordinator or remove a lane worktree
+that is in use. Before you install one, do these steps for each herdr effort:
+
+1. In herdr, close each open job:
+   - For a job with a result, run `wg done <plan-dir> <key> --mail <id>`. `wg next <plan-dir>` shows the ID.
+   - For another job, run `wg host stop <plan-dir> <key>`. When it succeeds, the agent has stopped, but the job is
+     still open. Close it with `wg done <plan-dir> <key> --failed "<reason>"`.
+2. In herdr, remove the schedules with `wg autostart <plan-dir> --uninstall` and `wg health <plan-dir> --uninstall`.
+3. Exit the coordinator agent in each herdr pane.
+4. Run `wg agents --uninstall` in herdr, and then the `launchctl` command that it prints. If `wg agents` runs in a
+   pane, stop it there.
+5. In Orca, remove the autostart of the same efforts with `wg autostart <plan-dir> --uninstall`. Orca refuses this
+   command while herdr has an open job or a schedule.
+
+`wg update rollback` to such a release refuses while a job, a schedule, or a coordinator in herdr is open. It does not
+check steps 4 and 5, so do them yourself. `wg` also cannot check a downgrade that you make in another way, for
+example with `WG_UPDATE_PIN` or an older installer.
 
 ## Run the page on this machine
 

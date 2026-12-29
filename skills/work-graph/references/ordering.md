@@ -36,22 +36,27 @@ Edges among tasks, milestones, and `ops` nodes follow this list only (A → B: A
 
 For lane and child worktree creation in herdr, see [host-herdr.md](host-herdr.md).
 
-The effort coordinator is `<slug>-core`, with branch `<prefix><slug>-core` (config `branch_prefix`, default `wg/`); its `.wg/` folder holds the plan files (setup.md). Reuse it as the core lane parent. Orca shows it with the name of the Linear project (`wg load --apply` sets that display name); the path and the branch do not change.
+The effort coordinator is `<slug>-core`, with branch `<prefix><slug>-core` (config `branch_prefix`, default `wg/`); its `.wg/` folder holds the plan files (setup.md). Reuse it as the core lane parent. Orca shows it as `<Effort>: core`, where `<Effort>` is the name of the Linear project (`wg load --apply` sets that display name); the path and the branch do not change.
 
-One Orca child worktree per branch, SYNC and integration branches included. One parent workspace per lane and phase, nested under the `<slug>-core` coordinator, so the effort is one tree in Orca: `<slug>-core` › `<stack>` › `NN <key>`. Spikes are children of `<slug>-core` itself. The coordinator creates both with the commands that `wg dispatch` prints (jobs.md "Dispatch"); workers never create worktrees. `wg dispatch` computes these names:
+One Orca child worktree per branch, SYNC and integration branches included. One parent workspace per lane and phase, nested under the `<slug>-core` coordinator, so the effort is one tree in Orca: `<Effort>: core` › `<Effort>: NN <lane>` › `<Effort>: NN <key>`. Spikes are children of `<slug>-core` itself. The coordinator creates both with the commands that `wg dispatch` prints (jobs.md "Dispatch"); workers never create worktrees. `wg dispatch` computes these names:
 
 | Item | Form | Example |
 |---|---|---|
 | Stack name | `<slug>-<lane>` in the first phase, else `<slug>-p<P>-<lane>`, where `<P>` is the phase key (`2`, `1b`) | `xy-write`, `xy-p1b-data` |
 | Parent workspace | `<stack>` | `xy-write` |
-| Child display name | `NN <key>` (two digits from `00`: the node's place in its lane) | `01 dualwrite` |
+| Parent display name | `<Effort>: NN <lane>`, with `p<P>-` before the lane after the first phase (two digits from `00`: the place of the lane under the coordinator, in plan order; see below) | `XY sync: 00 write` |
+| Child display name | `<Effort>: NN <key>` (two digits from `00`: the node's place in its lane) | `XY sync: 01 dualwrite` |
 | Child workspace name | `<stack>-NN-<key>` | `xy-write-01-dualwrite` |
 | Branch | `<prefix><stack>-NN-<key>` | `wg/xy-write-01-dualwrite` |
 | Base (`--base-branch`) | `origin/<target>` for `00` or when the node below merged, else the branch below | `wg/xy-write-00-schema` |
 | HOTFIX branch | `hotfix/<slug>-<key>` from `origin/<release>` (in a merge-point phase: from `origin/mp/<slug>-p<P>`); not tracked by stax | `hotfix/z-fix` |
-| Merge-point branch | `mp/<slug>-p<P>` from `origin/<base>`, stack `<slug>-p<P>-mp`, child `00 merge point`; owned by the coordinator | `mp/xy-p1` |
-| SYNC branch | `sync/<slug>-p<P>` from `origin/main`, stack `<slug>-p<P>-sync`, child `00 sync`; not tracked by stax | `sync/z-p1` |
-| Spike branch | `<prefix><slug>-spike-<key>` from `origin/<target>`, under the `<slug>-core` coordinator; no PR | `wg/xy-spike-load` |
+| Merge-point branch | `mp/<slug>-p<P>` from `origin/<base>`, stack `<slug>-p<P>-mp`, child `<Effort>: 00 merge point`; owned by the coordinator | `mp/xy-p1` |
+| SYNC branch | `sync/<slug>-p<P>` from `origin/main`, stack `<slug>-p<P>-sync`, child `<Effort>: 00 sync`; not tracked by stax | `sync/z-p1` |
+| Spike branch | `<prefix><slug>-spike-<key>` from `origin/<target>`, under the `<slug>-core` coordinator, shown as `<Effort>: NN spike <key>`; no PR | `wg/xy-spike-load` |
+
+A display name is shorter than 40 characters. `wg` cuts a project name of more than 20 characters at a word, in the same way for each worktree of the effort. Use the name that `wg` gives to the coordinator worktree in the names that you set yourself.
+
+The coordinator's children (lane parents, spikes, and the nodes of a first-phase lane `core`) share one count. `wg dispatch` saves the number in the run row (`place`), so it never changes. A lane that you add later before a numbered lane gets a decimal: `00.1` between `00` and `01`; with no numbered lane before it, it gets the next free number. `wg` names a worktree one time and keeps a name that a person gave it.
 
 An adopted branch keeps its own name (jobs.md "Adopt an existing branch or PR").
 
@@ -116,13 +121,14 @@ The phase's graph, in order (graph.md "Merge-point branch plan.json"):
 
 `wg check` rejects an integration phase with no `ops` node between the merge point and the integration task, an `ops` node that is neither before nor after the integration task, and a SYNC task that does not come after it. `wg move <key> "Ready to Merge"` for the integration task, and its `ask-merge` line, wait until the repo-wide test run of the phase passed on a commit that holds each merge commit of the phase (`wait coordinator … merges after the repo-wide test run passes`).
 
-The coordinator creates the branch and its worktree once, at phase start, as the child `00 merge point` of the parent `<slug>-p<P>-mp`, which nests under `<slug>-core`, and owns it:
+The coordinator creates the branch and its worktree once, at phase start, as the child `<Effort>: 00 merge point` of the parent `<slug>-p<P>-mp`, which nests under `<slug>-core`, and owns it:
 
 ```bash
 orca worktree create --name <slug>-p<P>-mp --parent-worktree id:<core-id> --base-branch origin/<base> --setup skip --json
 orca worktree create --name <slug>-p<P>-mp-00-merge-point --branch mp/<slug>-p<P> \
   --base-branch origin/<base> --parent-worktree id:<parent-id> --setup skip --json
-orca worktree set --worktree id:<child-id> --display-name "00 merge point" --json
+orca worktree set --worktree id:<parent-id> --display-name "<Effort>: p<P> merge point" --json
+orca worktree set --worktree id:<child-id> --display-name "<Effort>: 00 merge point" --json
 cd <child-path> && git push -u origin mp/<slug>-p<P>
 ```
 

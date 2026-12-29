@@ -39,12 +39,15 @@ def scenario(binary, work):
     groups = {}
     active_labels = set()
     links = {}
+    updates = []
+    milestones = {}
     archives = []
     mutations = []
     comments = []
     fail_relation_once = True
     claim_reads = []
     refused = set()
+    crowd = []  # the first page of project labels, when it has no place for the labels of a hold
     archive_error = None
     paths = {k: work / k for k in ("clean", "dirty", "unrelated", "custom-coordinator-path")}
     for path in paths.values():
@@ -121,8 +124,21 @@ else:
             groups[uid] = {"id": uid, "name": inp["name"], "isGroup": inp.get("isGroup", False),
                            "parent": groups.get(inp.get("parentId")), "retiredAt": None}
             data = {"projectLabelCreate": {"projectLabel": {"id": uid}}}
+        elif "projectUpdateCreate(" in q:
+            assert v["i"]["projectId"] == "p" and v["i"]["health"] == "atRisk"
+            updates.append({"id": str(len(updates)), "body": v["i"]["body"], "comments": page([]),
+                            "createdAt": f"2026-01-0{len(updates) + 1}T00:00:00Z"})
+            data = {"projectUpdateCreate": {"success": True}}
+        elif "marks:labels(" in q:
+            on = [groups[uid] for uid in active_labels]
+            data = {"project": {"name": "Example", "labels": page(crowd or on), "projectUpdates": page(updates),
+                                "marks": page(label for label in on if label["name"] in ("paused", "on-hold"))}}
+        elif "labels(first:10,filter:{name:{eq:$n}})" in q:
+            data = {"project": {"labels": page(groups[uid] for uid in active_labels if groups[uid]["name"] == v["n"])}}
         elif "project(id:" in q and "labels(first:" in q:
-            data = {"project": {"labels": page(groups[uid] for uid in active_labels)}}
+            data = {"project": {"labels": page(crowd or [groups[uid] for uid in active_labels])}}
+        elif ("projectAddLabel(" in q or "projectRemoveLabel(" in q) and groups[v["l"]]["name"] in refused:
+            data = {q.split("{")[1].split("(")[0]: {"success": False}}
         elif "projectRemoveLabel(" in q:
             active_labels.remove(v["l"])
             data = {"projectRemoveLabel": {"success": True}}
@@ -140,13 +156,18 @@ else:
         elif "project(id:" in q and "issues(first:" in q:
             data = {"project": {"issues": page(issues.values())}}
         elif "project(id:" in q and "projectMilestones(first:" in q:
-            data = {"project": {"projectMilestones": page([{"id": "m", "name": "Build"}])}}
+            data = {"project": {"projectMilestones": page(milestones.values())}}
         elif "issue(id:" in q and "comments(first:" in q:
             data = {"issue": {"comments": page([])}}
         elif "projectCreate(" in q:
             data = {"projectCreate": {"project": {"id": "p", "url": "https://example.invalid/p"}}}
         elif "projectMilestoneCreate(" in q:
-            data = {"projectMilestoneCreate": {"projectMilestone": {"id": "m"}}}
+            uid = "m" * (1 + mutations.count("projectMilestoneCreate"))
+            milestones[uid] = {"id": uid, "name": v["i"]["name"], "description": v["i"]["description"]}
+            data = {"projectMilestoneCreate": {"projectMilestone": {"id": uid}}}
+        elif "projectMilestoneUpdate(" in q:
+            milestones[v["id"]].update(v["i"])
+            data = {"projectMilestoneUpdate": {"success": True}}
         elif "issueLabelCreate(" in q:
             name = v["i"]["name"]
             labels[name] = {"id": name, "name": name}
@@ -158,7 +179,7 @@ else:
             uid = str(len(issues) + 1)
             issues[uid] = {"id": uid, "identifier": "EX-" + uid, "title": inp["title"],
                            "state": {"name": inp["stateId"], "type": "unstarted"},
-                           "team": {"id": "team"}, "projectMilestone": {"id": "m"},
+                           "team": {"id": "team"}, "projectMilestone": {"id": v["i"]["projectMilestoneId"]},
                            "project": {"id": "p"}, "sortOrder": 0, "archivedAt": None,
                            "labels": page([{"name": "agent:codex", "id": "agent"}])}
             data = {"issueCreate": {"issue": {"id": uid, "identifier": "EX-" + uid}}}
@@ -182,6 +203,7 @@ else:
         elif "issueRelationCreate(" in q:
             pair = (v["i"]["issueId"], v["i"]["relatedIssueId"])
             assert pair not in links
+            assert not any(issues[uid]["archivedAt"] for uid in pair), "Linear refuses a relation of an archived issue"
             links[pair] = True
             if fail_relation_once:
                 fail_relation_once = False
@@ -193,6 +215,8 @@ else:
             issue = issues[v["id"]]
             if "o" in v:
                 issue["sortOrder"] = v["o"]
+            elif "projectMilestoneId" in v.get("i", {}):
+                issue["projectMilestone"] = {"id": v["i"]["projectMilestoneId"]}
             else:
                 state = v.get("s") or v["i"]["stateId"]
                 issue["state"] = {"name": state, "type": "completed" if state == "Done" else "started"}
@@ -231,8 +255,7 @@ else:
         run("load", "--apply", code=2)
         # Both adapters surface the injected GraphQL failure; their transport diagnostics differ.
         interrupted = outcomes.pop()
-        if len(binary) == 1:
-            assert ": created" not in interrupted[1]
+        assert ": created" not in interrupted[1]
         assert len(links) == 1
         run("load", "--apply")
         assert json.loads((work / ".claude/settings.local.json").read_text())["autoCompactWindow"] == 142000
@@ -242,6 +265,106 @@ else:
         before = list(mutations)
         run("load", "--apply")
         assert mutations == before
+        # A renamed phase and a removed soak reach the milestone that exists.
+        renamed = json.loads(json.dumps(plan))
+        renamed["phases"][0].update(name="Build it", soak="24h")
+        for phases in (renamed, plan):
+            (wgd(work) / "plan.json").write_text(json.dumps(phases))
+            before = list(mutations)
+            phase = phases["phases"][0]
+            assert f"update milestone '{phase['name']}'" in run("load")
+            assert mutations == before
+            run("load", "--apply")
+            assert mutations == [*before, "projectMilestoneUpdate"]
+            assert milestones["m"]["name"] == phase["name"]
+            assert milestones["m"]["description"].endswith(" · soak 24h") == ("soak" in phase)
+            milestones["m"]["description"] = milestones["m"]["description"].replace("target", "\\target")
+            assert "no changes to nodes" in run("load")
+        # Adoption and recovery match a milestone by its exact name, so the comparison is exact too.
+        milestones["m"]["name"] += "\\"
+        assert "update milestone" in run("load", "--apply") and milestones["m"]["name"] == phase["name"]
+        (wgd(work) / "plan.json").write_text(json.dumps(plan | {"phases": [phase | {"soak": ""}, *plan["phases"][1:]]}))
+        assert "no changes to nodes" in run("load")
+        (wgd(work) / "plan.json").write_text(json.dumps(plan))
+        # The keymap can miss a milestone that an interrupted load made. The next load finds it by its name.
+        def milestone_ids(ids=None):
+            km = json.loads((wgd(work) / "keymap.json").read_text())
+            if ids is not None:
+                km["milestones"] = ids
+                (wgd(work) / "keymap.json").write_text(json.dumps(km))
+            return km["milestones"]
+        mapped = milestone_ids()
+        milestone_ids({})
+        before = list(mutations)
+        assert f"map milestone '{phase['name']}' -> existing" in run("load") and milestone_ids() == {}
+        run("load", "--apply")
+        assert mutations == before and milestone_ids() == mapped
+        milestone_ids({})
+        milestones["copy"] = milestones["m"] | {"id": "copy"}
+        run("load", "--apply", code=2)
+        assert "2 milestones of the project have the name" in outcomes[-1][2]
+        assert mutations == before and milestone_ids() == {}
+        # A person deleted the mapped milestone: one load makes it again and moves the issues to it.
+        milestones.clear()
+        milestone_ids(mapped)
+        for issue in issues.values():
+            issue["projectMilestone"] = None
+        assert "create milestone" in run("load", "--apply")
+        assert mutations == [*before, "projectMilestoneCreate", *["issueUpdate"] * len(issues)]
+        assert set(milestone_ids().values()) == {"mm"} == {i["projectMilestone"]["id"] for i in issues.values()}
+        before = list(mutations)
+        run("load", "--apply")
+        assert mutations == before
+        # A phase that gets another key takes its milestone with it, so a new phase can use the old key.
+        files = {name: (wgd(work) / name).read_bytes() for name in ("keymap.json", "journal.jsonl", "plan.json")}
+        saved = json.loads(json.dumps(issues)), dict(links)
+        rekeyed = json.loads(json.dumps(plan))
+        rekeyed["phases"][0]["key"] = "9"
+        for node in rekeyed["nodes"]:
+            node["phase"] = "9"
+        (wgd(work) / "plan.json").write_text(json.dumps(rekeyed))
+        run("load", "--apply")
+        assert milestone_ids() == {"9": "mm"}
+        rekeyed["phases"].insert(0, plan["phases"][0] | {"name": "Prepare"})
+        rekeyed["nodes"] += [{"key": f"early-{kind}", "kind": f"{kind}-point", "phase": plan["phases"][0]["key"],
+                              "title": f"Early {kind}"} for kind in ("merge", "ship")]
+        rekeyed["edges"] += [{"from": "early-ship", "to": "early-merge"}, {"from": "a", "to": "early-ship"}]
+        (wgd(work) / "plan.json").write_text(json.dumps(rekeyed))
+        assert "create milestone 'Prepare'" in run("load", "--apply")
+        assert milestone_ids() == {"9": "mm", plan["phases"][0]["key"]: "mmm"}
+        assert [milestones[uid]["name"] for uid in ("mm", "mmm")] == [phase["name"], "Prepare"]
+        assert {i["title"] for i in issues.values() if i["projectMilestone"]["id"] == "mmm"} == {"Early merge", "Early ship"}
+        before = list(mutations)
+        run("load", "--apply")
+        assert mutations == before
+        # Two phases with one milestone would overwrite each other, so the load stops before a write.
+        milestone_ids(dict.fromkeys(milestone_ids(), "mm"))
+        for args in ((), ("--apply",)):
+            run("load", *args, code=2)
+            assert "have the same milestone in keymap.json" in outcomes[-1][2]
+        assert mutations == before
+        del milestones["mmm"]
+        for name, content in files.items():
+            (wgd(work) / name).write_bytes(content)
+        for held, value in zip((issues, links), saved):
+            held.clear()
+            held.update(value)
+        # Linear refuses a relation of an archived issue. A closed one blocks nothing, so the load goes on.
+        blocker = next(uid for uid, issue in issues.items() if issue["title"] == "Add a file")
+        blocked = next(b for a, b in links if a == blocker)
+        saved = dict(issues[blocker])
+        issues[blocker].update(state={"name": "Done", "type": "completed"}, archivedAt="2026-01-01T00:00:00Z")
+        del links[(blocker, blocked)]
+        before = list(mutations)
+        for args in ((), ("--apply",)):
+            assert (f"relation EX-{blocker} blocks EX-{blocked}: skipped (EX-{blocker} is closed and archived)\n"
+                    in run("load", *args))
+        assert mutations == before
+        # An archived issue that still waits for the human blocks its dependent, so the load does not call it closed.
+        issues[blocker]["labels"] = page([{"name": "needs-human", "id": "wait"}])
+        assert f"relation EX-{blocker} blocks EX-{blocked}: missing" in run("load")
+        issues[blocker] = saved
+        links[(blocker, blocked)] = True
         assert run("status").splitlines()[0].split("\t")[3] == "agent:codex"
         run("ready", "--apply")
         run("move", "a", "Merged", code=1)
@@ -284,6 +407,76 @@ else:
                 assert run(verb) == f"{title} {level}\n"
                 assert before == mutations
         assert {groups[uid]["name"] for uid in active_labels} == {"standard", "review:thorough"}
+        # The page reads the hold update that wg writes; its body is in contract.json `hold`.
+        before = set(active_labels)
+        assert run("hold") == "not on hold\n" == run("hold", "--clear")
+        first = "on hold: waits for Partner review"
+        assert run("hold", "--waiting-for", " Partner   review ") == first + "\n"
+        assert {groups[uid]["name"] for uid in active_labels - before} == {"on-hold", "paused"}
+        contract = json.loads((HERE.parents[1] / "skills/work-graph/contract.json").read_bytes())
+        sample = contract["hold"]["sample"]
+        # The sample has a date that came, so the hold ended, as on the page.
+        past = f"hold ended: {sample['until']} came; the effort waited for Partner review and stays paused until Human resumes it\n"
+        text = f"{first} · until 2999-01-31 · check every {sample['every_hours']} h: {sample['check']}"
+        assert run("hold", "--waiting-for", sample["waiting_for"], "--until", sample["until"], "--check", sample["check"],
+                   "--every-hours", str(sample["every_hours"])) == past
+        assert updates[-1]["body"] == sample["body"]
+        updates[-1]["body"] = sample["body"].replace(sample["until"], "2999-01-31")
+        assert run("hold") == text + "\n"
+        updates[-1]["comments"] = page([{"body": "Check not met: no answer", "createdAt": "2026-01-03T00:00:00Z"}])
+        assert run("hold") == text + " · last check not met: no answer\n"
+        updates[-1]["comments"] = page([
+            {"body": "Check not met: no answer", "createdAt": "2026-01-03T00:00:00Z"},
+            {"body": "Check met: approved", "createdAt": "2026-01-04T00:00:00Z"},
+            {"body": "a person writes", "createdAt": "2026-01-05T00:00:00Z"}])
+        assert run("hold") == past.replace(sample["until"] + " came", "check met: approved")
+        saved = list(updates)
+        updates.clear()
+        assert run("hold") == "on hold: Linear has no hold update\n"
+        updates.extend(saved)
+        assert run("hold", "--clear") == "hold ended; the effort is resumed\n"
+        assert active_labels == before and len(updates) == 2
+
+        def names():
+            return {groups[uid]["name"] for uid in active_labels - before}
+        # A change of the two labels that stops between them leaves the effort paused, and the same command ends it.
+        for name, left in (("paused", set()), ("on-hold", {"paused"})):
+            refused.add(name)
+            run("hold", "--waiting-for", "x", code=2)
+            assert "projectAddLabel" in outcomes.pop()[2] and names() == left
+            refused.clear()
+        run("hold", "--waiting-for", "x")
+        for name, left in (("paused", {"paused", "on-hold"}), ("on-hold", {"on-hold"})):
+            refused.add(name)
+            run("hold", "--clear", code=2)
+            assert "projectRemoveLabel" in outcomes.pop()[2] and names() == left
+            refused.clear()
+        # --clear also finds the labels behind a full first page, and it ends a pause that an old effort kept in its row.
+        run("hold", "--waiting-for", "x")
+        crowd.extend({"name": f"label {n}", "parent": None} for n in range(50))
+        keymap = json.loads((wgd(work) / "keymap.json").read_text())
+        keymap.setdefault("run", {}).setdefault("effort", {})["paused"] = "yes"
+        (wgd(work) / "keymap.json").write_text(json.dumps(keymap))
+        for args in (("--until", "2999-01-02"), ("--check", "xyz"), ("--every-hours", "5")):
+            run("hold", "--clear", *args, code=2)
+            outcomes.pop()
+        assert names() == {"paused", "on-hold"}
+        # The old pause ends before the last label, so a stop between the two does not hide the hold.
+        refused.add("on-hold")
+        run("hold", "--clear", code=2)
+        assert "projectRemoveLabel" in outcomes.pop()[2] and names() == {"on-hold"}
+        assert "paused" not in json.loads((wgd(work) / "keymap.json").read_text())["run"]["effort"]
+        refused.clear()
+        assert run("hold", "--clear") == "hold ended; the effort is resumed\n"
+        assert not names() and "paused" not in json.loads((wgd(work) / "keymap.json").read_text())["run"]["effort"]
+        crowd.clear()
+        made = len(updates)
+        for args in (("--waiting-for", "x", "--until", "2999- 1-02"), ("--until", "2026-01-31"), ("--waiting-for", " "), ("--waiting-for", "x", "--until", "2026-02-30"),
+                     ("--waiting-for", "x", "--every-hours", "5"), ("--waiting-for", "x", "--clear"),
+                     ("--waiting-for", "x", "--check", "y", "--every-hours", "337")):
+            run("hold", *args, code=2)
+            outcomes.pop()  # the two argument parsers word their errors differently
+        assert active_labels == before and len(updates) == made
         run("approve", "a", "--quote", "go ahead")
         assert comments[-1].endswith('Their words: "go ahead"')
         for key in ("dirty", "clean"):
@@ -647,7 +840,7 @@ print(json.dumps({'result': result}))
 
 candidate = str(Path(sys.argv[1]).resolve())
 frozen = json.loads((HERE / "expected.json").read_bytes())
-verbs = {"status", "load", "ready", "approve", "move", "archive", "autonomy", "review-effort"}
+verbs = {"status", "load", "ready", "approve", "move", "archive", "autonomy", "review-effort", "hold"}
 # Both parsers indent option definitions. The flag set catches omissions and additions.
 for indent in ("  ", "      "):
     definition = indent + "--apply  apply changes (see --ignored)"
@@ -660,7 +853,7 @@ for verb in sorted(verbs):
     assert help_flags(result["stdout"]) == frozen[f"{verb} --help"], (verb, result)
 cases = [case for case in frozen if case.removeprefix("service | ").split()[0] in verbs
          and not case.endswith(" --help")]
-assert len(cases) == 9
+assert len(cases) == 10
 for case in cases:
     result = run_case([candidate], case.removeprefix("service | ").split(), case.startswith("service | "))
     assert result == frozen[case], (case, result, frozen[case])

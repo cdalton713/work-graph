@@ -27,6 +27,7 @@ enum Verb {
         #[command(subcommand)]
         action: Option<super::plan_review::Action>,
     },
+    Hold(super::hold::Options),
     Move {
         dir: PathBuf,
         key: String,
@@ -110,6 +111,7 @@ fn execute(verb: Verb) -> Result<u8, String> {
         Verb::Autonomy { dir, .. }
         | Verb::ReviewEffort { dir, .. }
         | Verb::PlanReview { dir, .. }
+        | Verb::Hold(super::hold::Options { dir, .. })
         | Verb::Move { dir, .. }
         | Verb::Approve { dir, .. }
         | Verb::Load { dir, .. }
@@ -159,6 +161,7 @@ fn execute(verb: Verb) -> Result<u8, String> {
             }
             super::levels::Level::PlanReview.run(dir, &installation, &plan, level.as_deref())
         }
+        Verb::Hold(ref options) => super::hold::run(&installation, &plan, options),
         Verb::Move {
             ref dir,
             key,
@@ -310,7 +313,7 @@ fn array<'a>(v: &'a Value, k: &str) -> Result<&'a [Value], String> {
         .map(Vec::as_slice)
         .ok_or_else(|| format!("missing {k} array"))
 }
-pub(super) fn display(v: &Value) -> String {
+pub(crate) fn display(v: &Value) -> String {
     match v {
         Value::Null => "-".into(),
         Value::String(s) if s.is_empty() => "-".into(),

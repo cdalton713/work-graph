@@ -2,7 +2,7 @@
 use crate::host::{
     self,
     mailbox::{
-        self, Completion, Effect, EffectState, Job, Kind, Mailbox, Message, Worker, canonical,
+        self, Effect, EffectState, Job, JobState, Kind, Mailbox, Message, Worker, canonical,
     },
 };
 use clap::{Parser, Subcommand};
@@ -61,7 +61,25 @@ enum Mail {
         subject: String,
         #[arg(long)]
         body_file: PathBuf,
+        /// Send although the machine of the worker did not confirm that an earlier job is
+        /// closed. The worker can still do that job.
+        #[arg(long)]
+        unconfirmed: bool,
     },
+    /// Print the mail protocol number.
+    Version,
+    /// Print the outgoing mail of worker worktrees for a coordinator on another machine.
+    Export {
+        #[arg(long = "worktree", required = true)]
+        worktrees: Vec<PathBuf>,
+    },
+    /// Mark exported mail as sent.
+    Ack {
+        #[arg(required = true, value_name = "WORKTREE:ID")]
+        mail: Vec<String>,
+    },
+    /// Save mail from a coordinator on another machine: JSON lines on stdin.
+    Import,
 }
 
 pub fn command() -> Option<ExitCode> {
@@ -121,13 +139,21 @@ fn execute(verb: Mail) -> Result<(), String> {
             key,
             subject,
             body_file,
+            unconfirmed,
         } => {
             let dir = canonical(&dir)?;
             require_host()?;
             let _lock = crate::jobs::launch::lock_dir(&dir)?;
             coordinator_keymap(&dir)?;
-            crate::host::send_follow_up(&dir, &key, &subject, &body_file)
+            crate::host::send_follow_up(&dir, &key, &subject, &body_file, unconfirmed)
         }
+        Mail::Version => {
+            println!("{}", mailbox::PROTOCOL_VERSION);
+            Ok(())
+        }
+        Mail::Export { worktrees } => host::prepare::export(&worktrees),
+        Mail::Ack { mail } => host::prepare::ack(&mail),
+        Mail::Import => host::prepare::import(),
     }
 }
 
@@ -166,7 +192,7 @@ fn worker_command(send: Option<(Kind, String)>) -> Result<(), String> {
         let _lock = inbox.lock()?;
         let mut worker = Worker::at(&dir)?.ok_or("worker file was removed")?;
         if let Some((kind, body)) = send {
-            send_worker_mail(&inbox, &worker, kind, &body)?;
+            send_worker_mail(&dir, &inbox, &worker, kind, &body)?;
         } else {
             read_worker_mail(&dir, &inbox, &mut worker)?;
         }
@@ -193,7 +219,7 @@ fn read_worker_mail(dir: &Path, inbox: &Mailbox, worker: &mut Worker) -> Result<
             Kind::Job | Kind::FollowUp => {
                 let job: Job =
                     serde_json::from_value(msg.body.clone()).map_err(|e| e.to_string())?;
-                if job.protocol != 1
+                if job.protocol != mailbox::PROTOCOL_VERSION
                     || job.dispatch != worker.dispatch
                     || job.job != msg.id
                     || job.spec.parent() != Some(dir.join(".wg/specs").as_path())
@@ -210,7 +236,7 @@ fn read_worker_mail(dir: &Path, inbox: &Mailbox, worker: &mut Worker) -> Result<
                 )
                 .map_err(|e| e.to_string())?;
                 out.flush().map_err(|e| e.to_string())?;
-                let id = mailbox::stable_id(&["accepted", &worker.dispatch, &job.job]);
+                let id = mailbox::accepted_id(&worker.dispatch, &job.job);
                 let mut accepted = Message::new(
                     id,
                     Kind::Accepted,
@@ -239,6 +265,7 @@ fn read_worker_mail(dir: &Path, inbox: &Mailbox, worker: &mut Worker) -> Result<
 }
 
 fn send_worker_mail(
+    dir: &Path,
     inbox: &Mailbox,
     worker: &Worker,
     kind: Kind,
@@ -256,13 +283,13 @@ fn send_worker_mail(
     } else {
         mailbox::random_id()
     };
-    let message = Message::new(
-        id,
-        kind,
-        &worker.dispatch,
-        false,
-        json!({"job":job,"text":body}),
-    );
+    let mut content = json!({"job":job,"text":body});
+    if kind == Kind::WorkerDone
+        && let Some(receipt) = host::prepare::done_receipt(dir, &worker.node)?
+    {
+        content["receipt"] = receipt;
+    }
+    let message = Message::new(id, kind, &worker.dispatch, false, content);
     if inbox.enqueue(&message)? {
         println!("Queued mail {}", message.id);
     } else {
@@ -350,23 +377,39 @@ pub(crate) fn begin(
     if saved.as_ref().is_some_and(|entry| entry.effect != effect) {
         return Err(format!("mail {id} is already bound to another effect"));
     }
+    // Only wg done can settle the result of the current job. Refuse before the mail is bound: a
+    // claim that stops later would keep the result, and a restart would repeat the work.
+    if effect == Effect::Claim && message.kind == Kind::WorkerDone && saved.is_none() {
+        let step = match message.completion(row) {
+            JobState::Pending => {
+                Some("repeat the claim without this --mail, then run wg done for it")
+            }
+            JobState::Adopted => Some("run wg done for it before you claim the next job"),
+            JobState::Superseded | JobState::Settled => None,
+        };
+        if let Some(step) = step {
+            return Err(format!(
+                "mail {id} is the result of the current job of {key}: {step}"
+            ));
+        }
+    }
     let mut done = saved
         .as_ref()
         .is_some_and(|entry| entry.state == EffectState::Done);
     if effect == Effect::Done && !done {
         match message.completion(row) {
-            Completion::Current
+            JobState::Adopted
                 if saved
                     .as_ref()
                     .is_some_and(|entry| entry.state == EffectState::Stale) =>
             {
-                return Err(format!("{key}: mail {id}: job already settled"));
+                return Err(format!("{key}: mail {id}: {}", JobState::Settled.refusal()));
             }
-            Completion::Current => (),
-            Completion::Pending => {
-                return Err(format!("{key}: mail {id}: job start is still pending"));
+            JobState::Adopted => (),
+            state @ JobState::Pending => {
+                return Err(format!("{key}: mail {id}: {}", state.refusal()));
             }
-            Completion::Settled(_)
+            JobState::Settled
                 if saved
                     .as_ref()
                     .is_some_and(|entry| entry.state == EffectState::Acting) =>
@@ -374,14 +417,14 @@ pub(crate) fn begin(
                 mailbox.mark(id, effect, EffectState::Done)?;
                 done = true;
             }
-            Completion::Settled(reason) | Completion::Stale(reason) => {
+            state @ (JobState::Settled | JobState::Superseded) => {
                 if saved
                     .as_ref()
                     .is_none_or(|entry| entry.state != EffectState::Stale)
                 {
                     mailbox.mark(id, effect, EffectState::Stale)?;
                 }
-                return Err(format!("{key}: mail {id}: {reason}"));
+                return Err(format!("{key}: mail {id}: {}", state.refusal()));
             }
         }
     }

@@ -1,6 +1,7 @@
 //! Production services for a plan, with the same scoped credentials as the workflow commands.
 use super::{
     findings::{Findings, journal_changed},
+    hold,
     machine::{Result, capture, process_error, text},
     precheck::HealthReads,
 };
@@ -60,14 +61,10 @@ impl<'a> Effort<'a> {
         Ok(workflow::snapshot(self.install, &self.plan, &self.km)?)
     }
     pub fn labels(&self) -> Result<Vec<Value>> {
-        let data = self.linear()?.request(
-            "query($id:String!){project(id:$id){labels(first:50){nodes{name parent{name}}}}}",
-            json!({"id":self.project()?}),
-        )?;
-        data["project"]["labels"]["nodes"]
-            .as_array()
-            .cloned()
-            .ok_or_else(|| "invalid project labels".into())
+        let data = self
+            .linear()?
+            .request(hold::LABELS_QUERY, json!({"id":self.project()?}))?;
+        hold::project_labels(&data["project"])
     }
     pub fn ships_complete(&self, snapshot: &workflow::Snapshot) -> bool {
         let mut ships = self.plan["nodes"]
@@ -237,7 +234,7 @@ impl<'a> Effort<'a> {
             && self.install.config.settings()["notify"]
                 .as_array()
                 .is_some_and(|v| !v.is_empty())
-            && !self.labels()?.iter().any(|l| l["name"] == "paused")
+            && !hold::paused(&self.labels()?, &self.km["run"]["effort"])
         {
             super::notices::health(
                 self,
@@ -262,7 +259,7 @@ impl HealthReads for Effort<'_> {
     fn paused(&mut self) -> Result<bool> {
         let cached = &self.km["run"]["effort"];
         Ok(match self.labels() {
-            Ok(labels) => labels.iter().any(|l| l["name"] == "paused") || cached["paused"] == "yes",
+            Ok(labels) => hold::paused(&labels, cached),
             Err(_) => cached["paused_seen"] == "yes" || cached["paused"] == "yes",
         })
     }

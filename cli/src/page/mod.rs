@@ -38,6 +38,17 @@ pub struct Settings {
     pub workspaces: Vec<(String, String, Option<String>)>,
 }
 
+impl Settings {
+    /// Each page URL that the config names, without the slash at the end.
+    fn pages(&self) -> impl Iterator<Item = &str> {
+        self.workspaces
+            .iter()
+            .filter_map(|w| w.2.as_deref())
+            .chain(self.page.as_deref())
+            .map(|page| page.trim_end_matches('/'))
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "wg", infer_long_args = true)]
 struct Arguments {
@@ -222,6 +233,15 @@ fn json_response(req: reqwest::blocking::RequestBuilder) -> Result<Value> {
     serde_json::from_slice(&bytes).map_err(|_| "the page returned invalid JSON".into())
 }
 
+/// Is this URL an invitation? Its path holds a token, so no message shows it.
+fn is_join_link(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    percent_encoding::percent_decode_str(path)
+        .decode_utf8_lossy()
+        .to_lowercase()
+        .contains("/join/")
+}
+
 /// Parse the same arguments as the executable. An empty workspace selects the configured default.
 /// Credential service "page" refers only to the resolved workspace page.
 pub fn run<C, K>(
@@ -234,23 +254,22 @@ where
     C: ConfigProvider<Settings = Settings, Error = String>,
     K: CredentialProvider<Error = String>,
 {
-    if args
-        .first()
-        .is_some_and(|s| matches!(s.as_str(), "join" | "leave"))
+    let verb = args.first().map_or("", String::as_str);
+    if matches!(verb, "join" | "leave" | "logout")
         && args.iter().skip(1).any(|arg| {
-            let value = if arg.starts_with("--") {
+            is_join_link(if arg.starts_with("--") {
                 arg.split_once('=').map_or(arg.as_str(), |(_, v)| v)
             } else {
                 arg
-            };
-            let path = value.split(['?', '#']).next().unwrap_or("");
-            percent_encoding::percent_decode_str(path)
-                .decode_utf8_lossy()
-                .to_lowercase()
-                .contains("/join/")
+            })
         })
     {
-        return Err("Open the collab link in a browser. Give wg join the page URL.".into());
+        return Err(if verb == "logout" {
+            "This is a collab link. Give wg logout the page URL."
+        } else {
+            "Open the collab link in a browser. Give wg join the page URL."
+        }
+        .into());
     }
     let cmd = match Arguments::try_parse_from(
         std::iter::once("wg").chain(args.iter().map(String::as_str)),

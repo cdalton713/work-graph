@@ -1,5 +1,6 @@
 //! Read agent transcripts for the effort and its recorded worktrees.
 mod discovery;
+mod executed;
 mod table;
 mod transcript;
 use crate::local::time;
@@ -13,6 +14,9 @@ const ROLES: [&str; 4] = ["coordinator", "worker", "reviewer", "other"];
 static UTILITY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(chat|session|conversation|thread|tab)(?:'s)? (name|title)\b|\bbranch name\b|\bcommit message\b|^\s*reply with ok\b").unwrap()
 });
+/// The own session of a dispatched agent: Orca writes it into the commands of the worker preamble.
+static OWN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"--from orca_session_id:([A-Za-z0-9-]+)").unwrap());
 const HELP: &str = "usage: wg usage [-h] [--json] [--since SINCE] [--all] dir
 
 positional arguments:
@@ -29,7 +33,10 @@ options:
 struct Session {
     first_message: Option<String>,
     cwd: Option<String>,
-    coordinating: bool,
+    /// A tool call ran `wg next`.
+    ran_next: bool,
+    /// It read or loaded the work-graph skill.
+    read_skill: bool,
     models: Vec<(String, u64)>,
     calls: u64,
     fresh: u64,
@@ -67,17 +74,27 @@ impl Session {
         }
     }
 
-    fn row(self, agent: &str, file: &Path, key: &Option<String>) -> Value {
+    /// `recorded`: the coordinator session that `wg next` recorded in the run row of the effort.
+    fn row(self, agent: &str, file: &Path, key: &Option<String>, recorded: Option<&str>) -> Value {
         let first = self.first_message.as_deref().unwrap_or("").trim_start();
+        let core = key.is_none();
+        // Another agent can dispatch the coordinator. The record of the effort names its session. An effort without
+        // that record shows it only by a `wg next` that ran: workers read the skill too.
+        let dispatched_coordinator = || match (recorded, OWN.captures(first)) {
+            (Some(recorded), Some(own)) => own[1] == *recorded,
+            _ => self.ran_next,
+        };
         let role = if first
             .lines()
             .any(|line| line.split_whitespace().next() == Some("WG-PLAN-REVIEW"))
         {
             "reviewer"
+        } else if core && first.starts_with(WORKER) && dispatched_coordinator() {
+            "coordinator"
         } else if first.starts_with(WORKER) || first.contains("work-graph worker protocol") {
             "worker"
-        } else if key.is_none()
-            && self.coordinating
+        } else if core
+            && (self.ran_next || self.read_skill)
             && !UTILITY.is_match(&first.chars().take(300).collect::<String>())
         {
             "coordinator"

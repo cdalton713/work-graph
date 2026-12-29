@@ -69,6 +69,9 @@ def scenario(binary, root):
     tool("orca", """trees=root/'trees'
 if args[:2]==['worktree','list']: r={'worktrees':json.loads(trees.read_text()),'truncated':False}
 elif args[:2]==['worktree','set']: r={}
+elif args[:2]==['worktree','create']:  # a taken name: Orca adds a number to the branch
+    r={'worktree':{'id':'repo::new','path':str(root/'new'),'branch':'refs/heads/'+args[args.index('--branch')+1]+'-2',
+                   'parentWorktreeId':'core'}}
 elif args[:2]==['worktree','rm']:
     id=args[3].removeprefix('id:')
     trees.write_text(json.dumps([t for t in json.loads(trees.read_text()) if t['id']!=id]))
@@ -115,6 +118,8 @@ print(json.dumps(r))
     states = page({"id":s,"name":s} for s in ["Ready","In Progress","Done","In Review"])
     comments = []
     errors = []
+    first_issue = []
+    claim_calls = []
     actions = []
     label_ops = []
     project_updates = []
@@ -128,6 +133,7 @@ print(json.dumps(r))
         data = json.loads(h.rfile.read(int(h.headers["Content-Length"])))
         if h.path.endswith("/claims/a"):
             assert h.headers["Authorization"]=="Bearer token" and (data.get("takeover") or data["job"]=="dispatch")
+            claim_calls.append(data)
             action=actions.pop(0)
             if action=="unavailable":return h.send_error(503)
             if action=="refused":return h.send_error(409)
@@ -135,7 +141,7 @@ print(json.dumps(r))
             return h.reply({"action":action})
         q=data["query"];v=data["variables"]
         if "issues(first:25" in q:
-            r={"issues":page(i for i in [issue,below_issue] if i["id"] in v["ids"])}
+            r={"issues":page(i for i in [issue,below_issue,*first_issue] if i["id"] in v["ids"])}
             if "issue(id:$id)" in q:
                 assert v["id"] == issue["id"]
                 design_reads.append("snapshot")
@@ -211,7 +217,22 @@ print(json.dumps(r))
         excluded=work/git("rev-parse","--git-path","info/exclude")
         with excluded.open("a") as f:f.write("\n/.codex/config.toml\n")
         settings_file.write_text('model = "existing"\n')
-        run("dispatch","a","--model","fixture-model","--effort","high")
+        for worker,problem in (({"agent":None},"agent: must be claude or codex"),
+                               ({"agent":False},"agent: must be claude or codex"),
+                               ({"model":None},"model: must be nonempty text"),
+                               ({"model":False},"model: must be nonempty text"),
+                               ({"model":"m","effort":3},"effort: must be nonempty text"),
+                               ({"agent":"other"},"agent: must be claude or codex")):
+            plan["effort"]["agents"]={"worker":worker}
+            write(wgd(core) / "plan.json",plan)
+            refused=run("dispatch","a",code=2)
+            assert "agents.worker."+problem in refused.stderr,(worker,refused)
+            assert "a" not in read(wgd(core) / "keymap.json")["run"]["nodes"] and not label_ops,worker
+        # The flag replaces the bad agent of the plan.
+        run("dispatch","a","--agent","codex","--model","fixture-model","--effort","high")
+        assert row()["agent"]=="codex"
+        del plan["effort"]["agents"]
+        write(wgd(core) / "plan.json",plan)
         design_reads.clear()
         printed=run("dispatch","a","--worktree",str(work)).stdout.splitlines()
         assert design_reads == ["snapshot"], design_reads
@@ -302,6 +323,9 @@ print(json.dumps(r))
         cleanup_claims.clear()
         issue["labels"]=page([{"id":"old","name":"agent:claude"}])
         before=list(label_ops)
+        # A bad worker setting stops the takeover before the claim call.
+        assert "agents.worker.model" in run("claim","a","review","--takeover","--model","two words",code=2).stderr
+        assert not claim_calls
         actions.extend(["refused","uncertain","renewed","claimed","taken_over"])
         for _ in range(2):
             run("claim","a","review","--takeover",code=2)
@@ -362,7 +386,12 @@ print(json.dumps(r))
         issue.update(state={"type":"unstarted","name":"Ready"},labels=page([]))
         write(wgd(core) / "keymap.json",km)
         actions.append("claimed")
-        run("dispatch","a")
+        count=len(claim_calls)
+        assert "agents.worker.model" in run("dispatch","a","--model","two words",code=2).stderr
+        assert len(claim_calls)==count
+        printed=run("dispatch","a").stdout
+        assert "--worktree id:<parent-id> --display-name 'Example: 00 local' --json" in printed,printed
+        assert "--worktree id:<child-id> --display-name 'Example: 01 a' --json" in printed,printed
         assert row()["parent"]==lower and row()["lower"]==lower
         below_issue["state"]={"name":"Done","type":"completed"}
         del km["run"]["nodes"]["below"]
@@ -372,8 +401,17 @@ print(json.dumps(r))
         metadata=subprocess.check_output(["git","hash-object","-w","--stdin"],cwd=work,
                                          input=json.dumps({"parentBranchName":lower}).encode()).decode().strip()
         git("update-ref","refs/branch-metadata/topic",metadata)
+        km["run"]["nodes"]["a"].update(step="parent")
+        actions.append("claimed")
+        count=len(calls())
+        refused=run("dispatch","a","--run",code=2)
+        assert "on wg/wf-local-2, not wg/wf-local" in refused.stdout+refused.stderr,(refused.stdout,refused.stderr)
+        assert [c[:2] for c in calls()[count:]]==[["worktree","list"],["worktree","create"]]
+        released.clear()
+        write(wgd(core) / "keymap.json",km)
         inventory=read(trees)
-        inventory.extend([dict(inventory[0],id="lane",branch="wg/wf-local",parentWorktreeId="core",path=str(unrelated)),
+        inventory.extend([dict(inventory[0],id="lane",branch="wg/wf-local",parentWorktreeId="core",path=str(unrelated),
+                               displayName="wf-local"),
                           dict(inventory[0],id="child",branch="topic",parentWorktreeId="lane",path=str(work))])
         write(trees,inventory)
         actions.extend(["unavailable","refused","claimed","claimed"])
@@ -385,6 +423,8 @@ print(json.dumps(r))
         assert git("rev-parse",lower)==base
         assert git("rev-parse",lower+"@{upstream}") == base
         assert len(released)==2 and row()["retry_request"]=="request-id"
+        names={c[3]:c[5] for c in calls() if c[:2]==["worktree","set"]}
+        assert names=={"id:child":"Example: 01 a","id:lane":"Example: 00 local"},names
         run("dispatch","a","--run")
         assert len(released)==2 and row()["state"]=="running"
         starts=[a for a in calls() if a[:2]==["orchestration","worker-start"]]
@@ -490,6 +530,31 @@ print(json.dumps(r))
         assert row()["state"]=="running" and row()["dispatch"]=="confirmed"
         git(*emitted[1:])
         assert git("log","--reverse","--format=%s","origin/main..HEAD").splitlines()==["child one","child two"]
+        # The coordinator is the parent of a first-phase lane `core`; its nodes and the other lanes share one count.
+        for node in plan["nodes"]:node["lane"]="core"
+        plan["nodes"].insert(0,dict(plan["nodes"][0],key="first",lane="one"))
+        write(wgd(core) / "plan.json",plan)
+        km=read(wgd(core) / "keymap.json")
+        km["nodes"]["first"]={"id":"issue-c","identifier":"EX-3"}
+        km["run"]["nodes"]={"first":{"place":"00"},"below":{"place":"01"}}
+        write(wgd(core) / "keymap.json",km)
+        first_issue.append(dict(below_issue,id="issue-c",identifier="EX-3"))
+        issue.update(state={"type":"unstarted","name":"Ready"},labels=page([]))
+        below_issue["state"]={"name":"Done","type":"completed"}
+        printed=run("dispatch","a").stdout
+        assert "--display-name 'Example: 00.1 a' --json" in printed and row()["place"]=="00.1",printed
+        assert "wf-core " not in printed and printed.count("worktree create")==1,printed
+        # Cleanup removes only the lane parent under this coordinator, not a worktree of another repository.
+        issue["state"]={"name":"Done","type":"completed"}
+        for node in plan["nodes"]:node["lane"]="local"
+        write(wgd(core) / "plan.json",plan)
+        km["run"]["nodes"]={}
+        write(wgd(core) / "keymap.json",km)
+        lane=dict(next(t for t in read(trees) if t["id"]=="lane"),childWorktreeIds=[])
+        home=next(t for t in read(trees) if t["id"]=="core")
+        write(trees,[dict(lane,id="foreign",repoId="other"),dict(lane,id="stray",parentWorktreeId=None),home,lane])
+        run("cleanup")
+        assert [t["id"] for t in read(trees)]==["foreign","stray","core"]
         assert not errors,errors
 
 

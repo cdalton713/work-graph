@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone)]
 pub struct Config {
     pub path: PathBuf,
     values: Value,
@@ -13,7 +14,7 @@ pub struct Config {
     agent_args: BTreeMap<String, Vec<String>>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct SkillSettings {
     pub auto_update: bool,
@@ -29,7 +30,7 @@ impl Default for SkillSettings {
     }
 }
 
-#[derive(Default, serde::Deserialize)]
+#[derive(Clone, Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct SkillPins {
     #[serde(deserialize_with = "egm_pin")]
@@ -120,7 +121,9 @@ pub fn validate_agents(settings: &Value) -> io::Result<()> {
                     "must be claude or codex"
                 }
                 "model" | "effort" if !safe_value(value) => VALUE_ERROR,
-                "agent" | "model" | "effort" => continue,
+                "machine" if role == "worker" && !safe_value(value) => VALUE_ERROR,
+                "machine" if role != "worker" => "unknown field",
+                "agent" | "model" | "effort" | "machine" => continue,
                 _ => "unknown field",
             };
             errors.push(format!("{path}.{field}: {message}"));
@@ -147,6 +150,31 @@ fn has_value(v: &Value) -> bool {
     }
 }
 
+/// Put the settings of a higher level over the lower ones. Another agent drops the lower model and effort.
+pub(crate) fn merge_agent(lower: &mut Value, higher: &Value) -> io::Result<()> {
+    if has_value(&lower["agent"])
+        && higher
+            .get("agent")
+            .is_some_and(|agent| *agent != lower["agent"])
+    {
+        *lower = json!({});
+    }
+    overlay(lower, higher)
+}
+
+/// The rules of the resolved settings of a role.
+pub(crate) fn check_agent(role: &str, settings: &Value) -> io::Result<()> {
+    for field in ["model", "effort"] {
+        if settings.get(field).is_some_and(|v| !safe_value(v)) {
+            return Err(invalid(format!("agents.{role}.{field}: {VALUE_ERROR}")));
+        }
+    }
+    if has_value(&settings["effort"]) && !has_value(&settings["model"]) {
+        return Err(invalid(format!("agents.{role}.effort: needs a model")));
+    }
+    Ok(())
+}
+
 fn resolved_agents(config: &Value, plan: &Value) -> io::Result<Value> {
     let mut roles = json!({"coordinator":{},"worker":{"agent":"codex"}});
     for role in ["coordinator", "worker", "reviewer"] {
@@ -161,23 +189,9 @@ fn resolved_agents(config: &Value, plan: &Value) -> io::Result<Value> {
             overlay(result, settings)?;
         }
         if let Some(settings) = plan.get(role) {
-            if has_value(&result["agent"])
-                && settings
-                    .get("agent")
-                    .is_some_and(|agent| *agent != result["agent"])
-            {
-                *result = json!({});
-            }
-            overlay(result, settings)?;
+            merge_agent(result, settings)?;
         }
-        for field in ["model", "effort"] {
-            if result.get(field).is_some_and(|v| !safe_value(v)) {
-                return Err(invalid(format!("agents.{role}.{field}: {VALUE_ERROR}")));
-            }
-        }
-        if has_value(&result["effort"]) && !has_value(&result["model"]) {
-            return Err(invalid(format!("agents.{role}.effort: needs a model")));
-        }
+        check_agent(role, result)?;
     }
     Ok(roles)
 }
@@ -224,7 +238,60 @@ fn parse_agent_args(args: &Value) -> io::Result<BTreeMap<String, Vec<String>>> {
         .collect()
 }
 
+/// A herdr machine that can run workers: its SSH host alias and its clone of the repository.
+pub(crate) struct HerdrMachine {
+    pub label: String,
+    pub ssh: String,
+    pub repo: PathBuf,
+}
+
+fn herdr_machine(label: &str, value: &Value) -> io::Result<HerdrMachine> {
+    let path = format!("herdr_machines.{label}");
+    if !safe_value(&json!(label)) {
+        return Err(invalid(format!("{path}: the label {VALUE_ERROR}")));
+    }
+    let fields = value
+        .as_object()
+        .ok_or_else(|| invalid(format!("{path}: must be an object")))?;
+    if let Some(field) = fields
+        .keys()
+        .find(|field| !matches!(field.as_str(), "ssh" | "repo"))
+    {
+        return Err(invalid(format!("{path}.{field}: unknown field")));
+    }
+    if !safe_value(&value["ssh"]) {
+        return Err(invalid(format!("{path}.ssh: {VALUE_ERROR}")));
+    }
+    let repo = value["repo"]
+        .as_str()
+        .map(PathBuf::from)
+        .filter(|repo| repo.is_absolute() && repo.parent().is_some())
+        .ok_or_else(|| {
+            invalid(format!(
+                "{path}.repo: must be the absolute path of the clone on that machine"
+            ))
+        })?;
+    Ok(HerdrMachine {
+        label: label.into(),
+        ssh: value["ssh"].as_str().unwrap_or_default().into(),
+        repo,
+    })
+}
+
 fn validate(config: &Value) -> io::Result<()> {
+    if let Some(machines) = config.get("herdr_machines") {
+        for (label, value) in machines
+            .as_object()
+            .ok_or_else(|| invalid("herdr_machines: must be an object"))?
+        {
+            herdr_machine(label, value)?;
+        }
+    }
+    if config["agents"]["worker"].get("machine").is_some() {
+        return Err(invalid(
+            "agents.worker.machine: set it in plan.json or use wg dispatch --machine",
+        ));
+    }
     if config.get("plan_review_minutes").is_some_and(|v| {
         !v.as_u64()
             .is_some_and(|n| (1..=i64::MAX as u64 / 60).contains(&n))
@@ -434,6 +501,25 @@ impl Config {
 
     pub fn settings(&self) -> &Value {
         &self.values
+    }
+
+    pub(crate) fn herdr_machine(&self, label: &str) -> io::Result<HerdrMachine> {
+        match self.values["herdr_machines"].get(label) {
+            Some(value) => herdr_machine(label, value),
+            None => Err(invalid(format!(
+                "herdr_machines.{label} is missing in {}: add its ssh and repo",
+                self.path.display()
+            ))),
+        }
+    }
+
+    pub(crate) fn herdr_machines(&self) -> Vec<HerdrMachine> {
+        self.values["herdr_machines"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(label, value)| herdr_machine(label, value).ok())
+            .collect()
     }
 
     pub(crate) fn agents(&self, plan: &Value) -> io::Result<Value> {

@@ -7,6 +7,8 @@ use crate::{
         fill::{
             duties,
             mailbox::{Kind, Mailbox, Message, Worker, stable_id},
+            nudge,
+            remote::{self, Failure, Route},
         },
         open_hosts,
     },
@@ -131,7 +133,7 @@ fn pass(
     args: &Agents,
     machine: &str,
     state: &mut Value,
-    remote: &mut RemoteChecks,
+    remote: &mut RemoteChecks<Contact>,
 ) -> SenderResult<()> {
     let install = Installation::load()?;
     let settings = install.config.settings();
@@ -173,7 +175,8 @@ fn pass(
         }
     }
     state["unavailable"] = json!(unavailable);
-    let mut machines = BTreeSet::new();
+    let mut machines = BTreeMap::<String, Vec<Route>>::new();
+    let mut remote_plans = Vec::new();
     let now = Utc::now();
     for dir in &dirs {
         let effort = match Effort::read_local(&install, dir) {
@@ -189,12 +192,12 @@ fn pass(
         if publishing(effort.dir, km, &sessions, session_count) != Some(true) {
             continue;
         }
-        machines.extend(crate::host::rows(km).filter_map(|(host, _, row)| {
-            (host == NAME)
-                .then(|| row["binding"]["herdr_machine"].as_str())
-                .flatten()
-                .map(str::to_owned)
-        }));
+        for (label, route) in remote_routes(dir, km) {
+            machines.entry(label).or_default().push(route);
+            if !remote_plans.contains(&dir) {
+                remote_plans.push(dir);
+            }
+        }
         // Run local mail and each due duty before any WebSocket exchanges.
         if let Err(error) = watch_local_mail(dir, km, now) {
             eprintln!("warn mail: {key}: {error}");
@@ -256,17 +259,182 @@ fn pass(
             eprintln!("warn link: {key}: {error}");
         }
     }
-    for (machine, result) in remote.run(machines, Duration::from_secs(20), |machine| {
-        Error::outcome(Target::Machine(machine).agent_list())
-            .into_result()
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+    let config = std::sync::Arc::new(install.config.clone());
+    for (label, result) in remote.run(machines, Duration::from_secs(20), move |label, routes| {
+        visit(&config, label, routes)
     }) {
-        if let Err(error) = result {
-            eprintln!("warn agents: herdr machine {machine}: {error}");
+        record_contact(state, &label, result);
+    }
+    // The question of a remote worker wakes its coordinator in the pass that brings it.
+    for dir in remote_plans {
+        if let Err(error) = wake_coordinator(dir, &sessions, now.timestamp()) {
+            eprintln!("warn mail: {}: {error}", dir.display());
         }
     }
     Ok(())
+}
+
+/// The workers of a plan on other machines that have open work or waiting mail.
+fn remote_routes(dir: &Path, km: &Value) -> Vec<(String, Route)> {
+    crate::host::rows(km)
+        .filter(|(host, _, _)| *host == NAME)
+        .filter_map(|(_, _, row)| {
+            let label = remote::placed(NAME, row)?;
+            match remote::open(dir, row) {
+                Ok(true) => Some((label.to_owned(), Route::new(dir, row)?)),
+                Ok(false) => None,
+                Err(error) => {
+                    eprintln!("warn mail: {}: {error}", dir.display());
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+/// What one pass learned from a machine that answered.
+struct Contact {
+    agents: Value,
+    /// The worktrees whose mail is not exchanged. They do not hold the other workers.
+    failures: remote::Failures,
+}
+
+/// All work with one machine in a pass: its mail, its agent list, and the nudges.
+fn visit(
+    config: &crate::state::Config,
+    label: &str,
+    routes: &[Route],
+) -> std::result::Result<Contact, Failure> {
+    let failed = |stage| move |error: String| Failure::new(stage, error);
+    let machine = config
+        .herdr_machine(label)
+        .map_err(|error| failed("config")(error.to_string()))?;
+    let mut failures = remote::exchange(&machine, routes)?;
+    let agents = Error::outcome(Target::Machine(label.into()).agent_list())
+        .into_result()
+        .map_err(|error| failed("agent list")(error.to_string()));
+    let agents = agents?;
+    for route in routes {
+        if failures.contains_key(&route.path) {
+            continue;
+        }
+        if let Err(error) = remote::nudge(super::ENTRY.host, route, Utc::now().timestamp()) {
+            failures.insert(route.path.clone(), Failure::new("agent prompt", error));
+        }
+    }
+    Ok(Contact {
+        agents: agents
+            .iter()
+            .map(|agent| json!([agent["name"], agent["pane_id"]]))
+            .collect(),
+        failures,
+    })
+}
+
+fn record_contact(state: &mut Value, label: &str, result: std::result::Result<Contact, Failure>) {
+    let entry = &mut state["machines"][label];
+    match result {
+        Ok(contact) => {
+            let mut worktrees = json!({});
+            for (path, failure) in contact.failures {
+                eprintln!("warn agents: herdr machine {label}: {failure}");
+                worktrees[path] = json!({"stage":failure.stage,"error":failure.error});
+            }
+            *entry = json!({
+                "contact": Utc::now().to_rfc3339(), "agents": contact.agents, "worktrees": worktrees,
+            });
+        }
+        Err(failure) => {
+            eprintln!("warn agents: herdr machine {label}: {failure}");
+            if !entry.is_object() {
+                *entry = json!({});
+            }
+            entry["stage"] = json!(failure.stage);
+            entry["error"] = json!(failure.error);
+        }
+    }
+}
+
+fn wake_coordinator(
+    dir: &Path,
+    sessions: &BTreeMap<String, SessionAgents>,
+    now: i64,
+) -> SenderResult<()> {
+    let mut here = sessions.iter().flat_map(|(session, inventory)| {
+        inventory
+            .rows
+            .iter()
+            .filter(|agent| {
+                cwd_matches(&Target::Session(session.clone()), &agent["cwd"], dir)
+                    && agent["name"].is_string()
+            })
+            .map(move |agent| (session, agent))
+    });
+    let (Some((session, agent)), None) = (here.next(), here.next()) else {
+        return Ok(());
+    };
+    let binding = json!({
+        "host": NAME, "herdr_session": session, "agent_name": agent["name"],
+        "pane": agent["pane_id"], "workspace": agent["workspace_id"],
+    });
+    nudge::nudge(
+        super::ENTRY.host,
+        dir,
+        nudge::Target::Coordinator,
+        &binding,
+        now,
+    )?;
+    Ok(())
+}
+
+/// What the sender last saw of a worker on another machine. `wg next` makes no SSH call.
+pub(crate) enum RemoteWorker {
+    Running,
+    Exited,
+    /// The last contact failed or is old. The text gives the stage, the reason, and the age.
+    Unknown(String),
+}
+
+pub(crate) fn remote_worker(row: &Value) -> Option<RemoteWorker> {
+    let label = remote::label(row)?;
+    let state = state_path().and_then(|path| read_state(&path));
+    let entry = state.map_or(Value::Null, |mut state| state["machines"][label].take());
+    let time = |value: &Value| DateTime::parse_from_rfc3339(text(value)).ok();
+    let contact = time(&entry["contact"]);
+    let age = contact.map(|at| (Utc::now().timestamp() - at.timestamp()).max(0));
+    let seen = age.map_or_else(
+        || "no contact yet".into(),
+        |age| {
+            format!(
+                "last contact {} ago",
+                crate::automation::precheck::duration(age)
+            )
+        },
+    );
+    // The machine did not answer, or it did not exchange the mail of this worker.
+    let failure = if entry["error"].is_string() {
+        &entry
+    } else {
+        &entry["worktrees"][text(&row["path"])]
+    };
+    Some(if let Some(error) = failure["error"].as_str() {
+        RemoteWorker::Unknown(format!(
+            "machine {label}: {} failed ({}); {seen}",
+            text(&failure["stage"]),
+            activity::shortened(error, 200)
+        ))
+    } else if age.is_none_or(|age| age > 120) || contact < time(&row["started_at"]) {
+        RemoteWorker::Unknown(format!("machine {label}: {seen}"))
+    } else if entry["agents"].as_array().is_some_and(|agents| {
+        agents.contains(&json!([
+            row["binding"]["agent_name"],
+            row["binding"]["pane"]
+        ]))
+    }) {
+        RemoteWorker::Running
+    } else {
+        RemoteWorker::Exited
+    })
 }
 
 /// An unreadable session cannot prove that the last coordinator left.
@@ -308,37 +476,47 @@ fn publication(publisher: Option<bool>, entry: &Value) -> Option<bool> {
     publisher.filter(|&publisher| publisher || entry["published"] == true)
 }
 
-type RemoteResult = (String, std::result::Result<(), String>);
+type RemoteResult<T> = (String, std::result::Result<T, Failure>);
 
-#[derive(Default)]
-struct RemoteChecks {
+/// One thread for each machine, so that a slow machine holds no other machine. A machine that does
+/// not finish in the budget stays pending, and no second visit starts before the first one ends.
+struct RemoteChecks<T> {
     pending: BTreeSet<String>,
-    channel: Option<(mpsc::Sender<RemoteResult>, Receiver<RemoteResult>)>,
+    channel: (mpsc::Sender<RemoteResult<T>>, Receiver<RemoteResult<T>>),
 }
 
-impl RemoteChecks {
-    fn run(
+impl<T> Default for RemoteChecks<T> {
+    fn default() -> Self {
+        Self {
+            pending: BTreeSet::new(),
+            channel: mpsc::channel(),
+        }
+    }
+}
+
+impl<T: Send + 'static> RemoteChecks<T> {
+    fn run<W: Send + 'static>(
         &mut self,
-        machines: BTreeSet<String>,
+        work: BTreeMap<String, W>,
         budget: Duration,
-        probe: impl Fn(String) -> std::result::Result<(), String> + Clone + Send + 'static,
-    ) -> Vec<RemoteResult> {
-        let (tx, rx) = self.channel.get_or_insert_with(mpsc::channel);
+        visit: impl Fn(&str, &W) -> std::result::Result<T, Failure> + Clone + Send + 'static,
+    ) -> Vec<RemoteResult<T>> {
+        let (tx, rx) = &self.channel;
         let mut results = Vec::new();
         while let Ok((machine, result)) = rx.try_recv() {
             self.pending.remove(&machine);
             results.push((machine, result));
         }
-        for machine in machines {
+        for (machine, work) in work {
             if results.iter().any(|(finished, _)| finished == &machine)
                 || !self.pending.insert(machine.clone())
             {
                 continue;
             }
             let send = tx.clone();
-            let probe = probe.clone();
+            let visit = visit.clone();
             thread::spawn(move || {
-                let result = probe(machine.clone());
+                let result = visit(&machine, &work);
                 let _ = send.send((machine, result));
             });
         }
@@ -359,7 +537,7 @@ impl RemoteChecks {
 fn watch_local_mail(dir: &Path, km: &Value, now: DateTime<Utc>) -> SenderResult<()> {
     let mut local = km.clone();
     if let Some(nodes) = local["run"]["hosted"][NAME]["nodes"].as_object_mut() {
-        nodes.retain(|_, row| row["binding"]["herdr_machine"].is_null());
+        nodes.retain(|_, row| remote::placed(NAME, row).is_none());
     }
     crate::host::watch_mail(super::ENTRY.host, dir, &local)?;
     Mailbox::at(dir).prune_page_replies(now)?;
@@ -718,7 +896,65 @@ pub(crate) fn diagnostics(config: &crate::state::Config) -> crate::diagnostics::
     if open_work {
         lines.extend(check_wg_versions(config.settings()));
     }
+    lines.extend(remote_diagnostics(config));
     lines
+}
+
+/// Check each configured machine at the same time, so that one that is down adds 10 s at most.
+fn remote_diagnostics(config: &crate::state::Config) -> crate::diagnostics::Lines {
+    let checks: Vec<_> = config
+        .herdr_machines()
+        .into_iter()
+        .map(|machine| thread::spawn(move || diagnose(&machine)))
+        .collect();
+    checks
+        .into_iter()
+        .filter_map(|check| check.join().ok())
+        .collect()
+}
+
+fn diagnose(machine: &crate::state::HerdrMachine) -> (String, String) {
+    let name = format!("herdr machine {}", machine.label);
+    let saved = Error::outcome(find_machine(&machine.label)).into_result();
+    let target = match &saved {
+        Ok(saved) => text(&saved["target"]).to_owned(),
+        Err(error) => return ("FAIL".into(), format!("{name}: {error}")),
+    };
+    let host = match remote::hostname(&machine.ssh) {
+        Ok(host) => host,
+        Err(error) => return ("warn".into(), format!("{name}: not reachable: {error}")),
+    };
+    // herdr reports no host name, so ask through the address that herdr uses.
+    if target != machine.ssh {
+        match remote::hostname(&target) {
+            Ok(other) if other == host => (),
+            Ok(other) => {
+                return (
+                    "FAIL".into(),
+                    format!(
+                        "{name}: herdr uses {other}, but herdr_machines.{}.ssh is {host}",
+                        machine.label
+                    ),
+                );
+            }
+            Err(error) => {
+                return (
+                    "warn".into(),
+                    format!("{name}: {target} not reachable: {error}"),
+                );
+            }
+        }
+    }
+    match remote::check_version(machine, true) {
+        Ok(()) => (
+            "ok".into(),
+            format!("{name}: {host}, the same mail protocol"),
+        ),
+        Err(failure) if failure.unreachable => {
+            ("warn".into(), format!("{name}: not reachable: {failure}"))
+        }
+        Err(failure) => ("FAIL".into(), format!("{name}: {failure}")),
+    }
 }
 
 fn check_wg_versions(settings: &Value) -> crate::diagnostics::Lines {
@@ -929,21 +1165,23 @@ mod tests {
         let gate = release.clone();
         let mut checks = RemoteChecks::default();
         let results = checks.run(
-            ["fast".into(), "slow".into()].into(),
+            [("fast".into(), ()), ("slow".into(), ())].into(),
             Duration::from_millis(250),
-            move |machine| {
+            move |machine, ()| {
                 if machine == "slow" {
                     gate.wait();
                 }
                 Ok(())
             },
         );
-        assert_eq!(results, [("fast".into(), Ok(()))]);
+        assert!(matches!(&results[..], [(machine, Ok(()))] if machine == "fast"));
         assert_eq!(checks.pending, ["slow".into()].into());
         release.wait();
-        let completed = checks.run(["slow".into()].into(), Duration::from_secs(2), |_| {
-            panic!("a pending check must finish before a second one starts")
-        });
-        assert_eq!(completed, [("slow".into(), Ok(()))]);
+        let completed = checks.run(
+            [("slow".into(), ())].into(),
+            Duration::from_secs(2),
+            |_, ()| panic!("a pending check must finish before a second one starts"),
+        );
+        assert!(matches!(&completed[..], [(machine, Ok(()))] if machine == "slow"));
     }
 }

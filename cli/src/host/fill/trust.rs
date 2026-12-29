@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
@@ -30,8 +29,8 @@ pub(in crate::host) fn arguments(
                     machine::quote(path)
                 );
                 machine::output(
-                    Command::new("ssh").args(["--", alias, &remote]),
-                    Duration::from_secs(15),
+                    &mut super::remote::ssh(alias, &remote),
+                    Duration::from_secs(30),
                 )
                 .map_err(|error| format!("remote Claude trust failed: {error}"))?;
             } else {
@@ -89,7 +88,7 @@ fn trust_claude(config: &Path, path: &Path) -> machine::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::{os::unix::fs::symlink, process::Command};
 
     #[test]
     fn arguments_use_canonical_paths_or_fall_back_to_missing_paths() {

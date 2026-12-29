@@ -258,6 +258,30 @@ sys.exit(main([sys.argv[1], *sys.argv[3:]]))
         collab = json.loads(files["keymap.json"])["collab"]
         assert collab["plan_sha"] == hashlib.sha256(files["plan.json"]).hexdigest()
         assert json.loads(files["keymap.json"])["nodes"]["a"]["card"] == {"id": "card"}
+        # Without a coordinator worktree, join makes one through Orca and gives it the display name.
+        fresh = root / "fresh"
+        subprocess.run(["git", "clone", "-q", str(repo), str(fresh)], env=env, check=True)
+        subprocess.run(["git", "-C", str(fresh), "fetch", "-q", "origin", "refs/stax/trunk:refs/stax/trunk"], env=env, check=True)
+        subprocess.run(["git", "-C", str(fresh), "update-ref", "refs/remotes/origin/main", "HEAD"], env=env, check=True)
+        orca, asked = tools / "orca", root / "orca-calls"
+        orca.write_text(f"""#!{sys.executable}
+import json, subprocess, sys
+args = sys.argv[1:]
+with open({str(asked)!r}, "a") as f: print(json.dumps(args), file=f)
+tree = {{"id": "repo::core", "path": {str(root / "fresh-core")!r}}}
+if args[1] == "create":
+    subprocess.run(["git", "-C", args[args.index("--repo") + 1].removeprefix("path:"), "worktree", "add", "-q", "-b",
+                    args[args.index("--branch") + 1], tree["path"]], check=True)
+elif {preflight}: sys.exit("no name")
+print(json.dumps({{"result": {{"worktree": tree}}}}))
+""")
+        orca.chmod(0o755)
+        env.update(ORCA_CLI_COMMAND=str(orca), ORCA_AGENT_SESSION_ID="fixture")
+        run([BIN], "join", "--repo", fresh, code=preflight, error="has no display name (no name)" if preflight else None)
+        del env["ORCA_CLI_COMMAND"], env["ORCA_AGENT_SESSION_ID"]
+        made, named = [args for line in asked.read_text().splitlines() if (args := json.loads(line))[0] == "worktree"][:2]
+        assert made[1:4] == ["create", "--name", "sample-core"], made
+        assert named == ["worktree", "set", "--worktree", "id:repo::core", "--display-name", "Example: core", "--json"], named
         run([BIN], *join, code=2)
         assert snapshot() == files
         count = len(requests)

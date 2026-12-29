@@ -82,6 +82,10 @@ class Services:
         gh = tools / "gh"
         gh.write_text(f"#!{sys.executable}\n" + GH)
         gh.chmod(0o755)
+        agent = tools / "claude"
+        agent.write_text('#!/bin/sh\necho run >> "$HOME/agent-runs"\n'
+                         """cat "$HOME/agent-answer" 2>/dev/null || echo '{"met": true, "evidence": "approved"}'\n""")
+        agent.chmod(0o755)
         orca = tools / "orca"
         orca.write_text("#!/bin/sh\nexit 1\n")
         orca.chmod(0o755)
@@ -133,6 +137,9 @@ class Services:
         self.moves = []
         self.autonomy_label = None
         self.plan_review_on = None
+        self.project_labels = []  # besides the level labels, before them
+        self.updates = []
+        self.replies_refused = False
 
     def node(self, key, status="Ready", kind="task", labels=(), lane=None, **row):
         node = {"key": key, "kind": kind, "title": key, "phase": "1"}
@@ -232,7 +239,10 @@ class Services:
         if "issues(first:25" in query:
             result = {"issues": page(self.live[k] for k in v["ids"])}
         elif "labels:{some:" in query:
-            result = {"issues": page([])}
+            result = {"issues": page(
+                issue | {"comments": page([{"body": "old answer", "createdAt": "2026-01-01T00:00:00Z"}])}
+                for issue in self.live.values() if any(l["name"] == v["n"] for l in issue["labels"]["nodes"])
+            )}
         elif "project(id:" in query and "issues(first:" in query:
             if self.triage_error:
                 return h.reply({"errors": [{"message": "fixture triage unavailable"}]})
@@ -241,6 +251,10 @@ class Services:
             effort = self.km["run"]["effort"]
             result = {
                 "project": {
+                    "name": "Example",
+                    "projectUpdates": page(self.updates),
+                    # Linear filters `marks` by name, so they come also when the first page of labels is full.
+                    "marks": page(l for l in self.project_labels if l["name"] in ("paused", "on-hold")),
                     "labels": page(
                         [
                             {
@@ -255,6 +269,7 @@ class Services:
                         ] + ([{"name": "plan-review:on", "parent": {"name": "plan-review"}}]
                              if (self.plan_review_on if self.plan_review_on is not None
                                  else effort.get("plan_review_seen") == "on") else [])
+                        + [l for l in self.project_labels[:47]]
                     )
                 }
             }
@@ -264,6 +279,11 @@ class Services:
         elif "issue(id:" in query and "comments(" in query:
             result = {"issue": {"comments": page([])}}
         elif "commentCreate(" in query:
+            if v["i"].get("projectUpdateId") and self.replies_refused:
+                return h.reply({"data": {"commentCreate": {"success": False}}})
+            if update := v["i"].get("projectUpdateId"):
+                next(u for u in self.updates if u["id"] == update)["comments"]["nodes"].append(
+                    {"body": v["i"]["body"], "createdAt": "2026-01-02T00:00:00Z"})
             self.cards.append(v["i"]["body"])
             result = {"commentCreate": {"success": True, "comment": {"id": "card"}}}
         elif "team(id:" in query and "states(" in query:
@@ -742,6 +762,97 @@ def plan_review_decisions(f):
     assert "wait worker older EX-older: job=dispatch dispatch=old-worker" in actual.stdout
 
 
+def answers_of_open_waits_only(f):
+    f.reset()
+    f.node("ship", "Todo", "ship-point")
+    f.node("live", "Todo", labels=["needs-operator", "answered"])
+    for key, kind in (("dropped", "canceled"), ("copy", "duplicate")):
+        f.node(key, "Closed", labels=["needs-operator", "answered"])
+        f.live[key]["state"]["type"] = kind
+    actual, _ = f.compare(expected=["do answer live EX-live: old answer"])
+    assert actual.stdout.count("do answer") == 1, actual.stdout
+
+
+def each_label_of_a_hold_stops_the_effort(f):
+    def plain(name, parent=None):
+        return {"name": name, "parent": parent}
+    f.reset()
+    f.node("ship", "Todo", "ship-point")
+    f.node("a", "Ready")
+    f.km["run"]["effort"]["wave"] = "a"
+    actual, _ = f.compare(expected=["do dispatch a"])
+    many = [plain(f"label {n}") for n in range(60)]
+    for labels in ([plain("on-hold")], [plain("paused")], many + [plain("on-hold")], many + [plain("paused")]):
+        f.km["run"]["effort"].pop("paused_seen", None)
+        f.project_labels = labels
+        actual, _ = f.compare(expected=["wait paused @effort -: Operator paused this effort on the page"])
+        assert "\ndo " not in actual.stdout, actual.stdout
+    # A child of a label group with that name is not a pause, as on the page.
+    f.project_labels = [plain("paused", {"name": "state"}), plain("on-hold", {"name": "state"})]
+    actual, _ = f.compare(expected=["do dispatch a"])
+    assert "paused @effort" not in actual.stdout
+
+
+def tick_checks_a_hold_once(f):
+    state = f.root / ".local/state/work-graph/tick.json"
+    runs = f.root / "agent-runs"
+    for binary in (REFERENCE, CANDIDATE):
+        f.reset()
+        f.node("ship", "Todo", "ship-point")
+        f.project_labels = [{"name": name, "parent": None} for name in ("on-hold", "paused")]
+        f.updates = [{"id": "hold", "createdAt": "2026-01-01T00:00:00Z", "comments": page([]),
+                      "body": "On hold. Waiting for: Partner review\n\nCheck every 24 h: Did the partner answer?"}]
+        write(state, {})
+        runs.unlink(missing_ok=True)
+        tick = ["tick", "--root", str(f.root), "--channel", "none"]
+        first, _ = f.execute(binary, tick)
+        assert "; hold: check met" in first.stdout, (binary, first.stdout, first.stderr)
+        second, _ = f.execute(binary, tick)
+        assert "; hold: no check due" in second.stdout, (binary, second.stdout, second.stderr)
+        assert runs.read_text() == "run\n"
+        assert [c["body"] for c in f.updates[0]["comments"]["nodes"]] == ["Check met: approved"]
+        shown, _ = f.execute(binary, ["hold", str(f.dir)])
+        assert shown.stdout == ("hold ended: check met: approved; the effort waited for Partner review "
+                                "and stays paused until Operator resumes it\n")
+
+
+def tick_keeps_a_check_result_until_linear_has_it(f):
+    state = f.root / ".local/state/work-graph/tick.json"
+    runs, answer = f.root / "agent-runs", f.root / "agent-answer"
+    tick = ["tick", "--root", str(f.root), "--channel", "none"]
+
+    def reply(result, year):
+        return {"body": f"Check {result}", "createdAt": f"{year}-01-02T00:00:00Z"}
+    # The replies that Linear shows at the next tick, and the replies after it.
+    for binary in (REFERENCE, CANDIDATE):
+        for found, after in (([], ["Check met: approved"]),
+                             ([reply("not met: no", 2025)], ["Check not met: no", "Check met: approved"]),
+                             ([reply("met: approved", 2999)], ["Check met: approved"]),
+                             ([reply("not met: withdrawn", 2999)], ["Check not met: withdrawn"])):
+            f.reset()
+            f.node("ship", "Todo", "ship-point")
+            f.project_labels = [{"name": name, "parent": None} for name in ("on-hold", "paused")]
+            f.updates = [{"id": "hold", "createdAt": "2026-01-01T00:00:00Z", "comments": page([]),
+                          "body": "On hold. Waiting for: Partner review\n\nCheck every 24 h: Did the partner answer?"}]
+            write(state, {})
+            runs.unlink(missing_ok=True)
+            answer.unlink(missing_ok=True)
+            f.replies_refused = True
+            for _ in range(2):
+                refused, _ = f.execute(binary, tick)
+                assert "Linear did not save the result of the hold check" in refused.stdout, (binary, refused.stdout)
+            # The answer changes, but the kept result reaches Linear with no new check.
+            answer.write_text('{"met": false, "evidence": "changed"}\n')
+            f.replies_refused = False
+            f.updates[0]["comments"] = page(found)
+            f.execute(binary, tick)
+            quiet, _ = f.execute(binary, tick)
+            assert "; hold: no check due" in quiet.stdout, (binary, quiet.stdout, quiet.stderr)
+            assert [c["body"] for c in f.updates[0]["comments"]["nodes"]] == after, (binary, found)
+            assert runs.read_text() == "run\n"
+    answer.unlink()
+
+
 def tick_keeps_the_coordinator_level_change(f):
     f.reset()
     f.node("ship", "Todo", "ship-point")
@@ -777,4 +888,8 @@ with (
     publication(f)
     collaboration(f)
     plan_review_decisions(f)
+    answers_of_open_waits_only(f)
+    each_label_of_a_hold_stops_the_effort(f)
+    tick_checks_a_hold_once(f)
+    tick_keeps_a_check_result_until_linear_has_it(f)
     tick_keeps_the_coordinator_level_change(f)

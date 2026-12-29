@@ -72,15 +72,13 @@ fn levels(e: &mut Effort, a: &mut Actions, labels: &[Value], record: bool) -> Re
         if old != Some(value) {
             if matches!(level, Level::PlanReview) {
                 if record {
-                    crate::jobs::lifecycle::Context {
-                        dir: e.dir,
-                        install: e.install,
-                        plan: &e.plan,
-                    }
-                    .save("plan-review", |km| {
-                        workflow::plan_review::set_mode(km, value);
-                        Ok(())
-                    })?;
+                    crate::jobs::lifecycle::Context::new(e.dir, e.install, &e.plan).save(
+                        "plan-review",
+                        |km| {
+                            workflow::plan_review::set_mode(km, value);
+                            Ok(())
+                        },
+                    )?;
                 }
             } else {
                 fields.push((field, json!(value)));
@@ -122,8 +120,7 @@ fn levels(e: &mut Effort, a: &mut Actions, labels: &[Value], record: bool) -> Re
             lines.push(("note".into(), format!("plan-review @effort -: {value}")));
         }
     }
-    let paused =
-        labels.iter().any(|l| l["name"] == "paused") || e.km["run"]["effort"]["paused"] == "yes";
+    let paused = super::hold::paused(labels, &e.km["run"]["effort"]);
     let seen = if paused { "yes" } else { "no" };
     if e.km["run"]["effort"]["paused_seen"] != seen {
         fields.push(("paused_seen", json!(seen)));
@@ -226,25 +223,11 @@ fn answers(e: &Effort) -> Result<Vec<(String, String)>> {
     let mut lines = vec![];
     let human = text(&e.install.config.settings()["human"]);
     let waiting = format!("Needs {human}");
-    let label = format!(
-        "needs-{}",
-        human
-            .to_lowercase()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join("-")
-    );
     for issue in result["issues"]["nodes"]
         .as_array()
         .ok_or("missing answered issues")?
     {
-        if issue["state"]["name"] != waiting
-            && !issue["labels"]["nodes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|l| l["name"] == label)
-        {
+        if workflow::status(issue, human)? != waiting {
             continue;
         }
         if let Some((key, _)) = e.km["nodes"]

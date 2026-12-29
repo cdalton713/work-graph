@@ -585,6 +585,15 @@ def check(root, binary, settings, part):
             write(state_file, {"tabs": {}})
             run(*dispatch)
             assert show_job("Read the new draft.") != new
+            # A job that is closed after its delivery and before the read never reaches it either.
+            run(*settle)
+            old = send("Print the last page.")
+            run(*next_cmd)
+            assert (outbox / f"{old}.json").exists()
+            run(*settle)
+            new = send("Print the last page.")
+            run(*next_cmd)
+            assert old not in (output := run("mail", "read", worker=True)) and new in output, output
 
         if part == "session_restart":
             session_restart()

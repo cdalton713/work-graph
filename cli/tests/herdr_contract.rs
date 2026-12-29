@@ -33,6 +33,21 @@ fn a_closed_job_never_reaches_or_wakes_a_remote_worker() {
 }
 
 #[test]
+fn a_job_closed_during_its_import_never_reaches_a_remote_worker() {
+    herdr_remote("cancelled_import");
+}
+
+#[test]
+fn other_mail_does_not_wake_a_remote_worker_with_a_closed_job() {
+    herdr_remote("cancelled_reply");
+}
+
+#[test]
+fn a_path_saved_during_a_remote_call_stays_and_stops_the_start() {
+    herdr_remote("path_during_call");
+}
+
+#[test]
 fn a_restarted_remote_worker_gets_the_exact_spec_of_its_job() {
     herdr_remote("restart_spec");
 }

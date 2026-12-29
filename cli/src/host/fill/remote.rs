@@ -3,7 +3,9 @@
 //! The mail lock and the job lock of the coordinator are never held during an SSH call. Every
 //! message has an ID, so a call whose reply was lost can run again without a second effect.
 use super::{
-    mailbox::{self, COORDINATOR, JobFiles, Kind, Mailbox, Message, PROTOCOL_VERSION, PlanCopy},
+    mailbox::{
+        self, COORDINATOR, Closed, JobFiles, Kind, Mailbox, Message, PROTOCOL_VERSION, PlanCopy,
+    },
     nudge::RETRY_SECONDS,
     prepare::{self, Envelope, Receipt, Reply, WorkerJob},
 };
@@ -371,8 +373,11 @@ pub(in crate::host) fn open(effort: &Path, row: &Value) -> Result<bool> {
     }
     match row["dispatch"].as_str() {
         Some(dispatch) => {
-            let (messages, problems) = Mailbox::at(effort).queued(COORDINATOR, dispatch)?;
-            Ok(!messages.is_empty() || !problems.is_empty())
+            let coordinator = Mailbox::at(effort);
+            let (messages, problems) = coordinator.queued(COORDINATOR, dispatch)?;
+            Ok(!messages.is_empty()
+                || !problems.is_empty()
+                || row["worktree_removed"].is_null() && !coordinator.closing(row)?.is_empty())
         }
         None => Ok(false),
     }
@@ -475,31 +480,35 @@ pub(in crate::host) fn exchange(
             }
         }
     }
-    let mut lines = String::new();
-    let mut sent = Vec::new();
-    for route in routes {
-        match outgoing(route) {
-            Ok(messages) => {
-                for message in messages {
-                    lines.push_str(&json!({"worktree":route.path,"message":message}).to_string());
-                    lines.push('\n');
-                    sent.push((route, message.id));
-                }
+    // No lock can span the call, so a job can close while the machine saves it. The second round
+    // sends what changed during the first one, before anything wakes the worker.
+    for round in 0..2 {
+        let mut lines = String::new();
+        let mut sent = Vec::new();
+        for route in routes {
+            if round > 0 && failures.contains_key(&route.path) {
+                continue;
             }
-            Err(error) => keep(&mut failures, &route.path, "read mail", error),
+            match outgoing(route) {
+                Ok(outgoing) => {
+                    for (line, item) in outgoing.lines(route) {
+                        lines.push_str(&line.to_string());
+                        lines.push('\n');
+                        sent.push((route, item));
+                    }
+                }
+                Err(error) => keep(&mut failures, &route.path, "read mail", error),
+            }
         }
-    }
-    if !lines.is_empty() {
+        if sent.is_empty() {
+            break;
+        }
         let mut replies = import(machine, &lines);
-        for (route, id) in sent {
+        for (route, item) in sent {
             let result = match &mut replies {
                 Err(failure) => Err((failure.stage, failure.error.clone())),
-                Ok(replies) => confirmation(replies, &route.path, &id)
-                    .and_then(|()| {
-                        let coordinator = Mailbox::at(&route.effort);
-                        let _lock = coordinator.lock()?;
-                        coordinator.mark_sent(&id)
-                    })
+                Ok(replies) => confirmation(replies, &route.path, item.id())
+                    .and_then(|()| item.confirm(route))
                     .map_err(|error| ("wg mail import", error)),
             };
             if let Err((stage, error)) = result {
@@ -510,22 +519,73 @@ pub(in crate::host) fn exchange(
     Ok(failures)
 }
 
-/// The queued mail that the worker needs. Its closed jobs leave the outbox without a delivery.
-fn outgoing(route: &Route) -> Result<Vec<Message>> {
+/// What one worker needs now: first which of its jobs are closed, then its mail.
+struct Outgoing {
+    closed: Option<Closed>,
+    messages: Vec<Message>,
+}
+
+enum Item {
+    Closed(Closed),
+    Mail(String),
+}
+
+impl Outgoing {
+    fn lines(self, route: &Route) -> Vec<(Value, Item)> {
+        let closed = self.closed.map(|jobs| {
+            let line = json!({"worktree":route.path,"dispatch":route.dispatch,prepare::JOBS:jobs});
+            (line, Item::Closed(jobs))
+        });
+        let mail = self.messages.into_iter().map(|message| {
+            let line = json!({"worktree":route.path,"message":message});
+            (line, Item::Mail(message.id))
+        });
+        closed.into_iter().chain(mail).collect()
+    }
+}
+
+impl Item {
+    fn id(&self) -> &str {
+        match self {
+            Self::Closed(_) => prepare::JOBS,
+            Self::Mail(id) => id,
+        }
+    }
+
+    /// The machine confirmed it.
+    fn confirm(&self, route: &Route) -> Result<()> {
+        let coordinator = Mailbox::at(&route.effort);
+        let _lock = coordinator.lock()?;
+        match self {
+            Self::Mail(id) => coordinator.mark_sent(id),
+            Self::Closed(jobs) => coordinator.record_closed(&route.dispatch, &jobs.closed),
+        }
+    }
+}
+
+/// Read the row and the outbox again for each call. An answered job needs no delivery. A closed
+/// job stays in the outbox until the machine confirms that its worker cannot read it.
+fn outgoing(route: &Route) -> Result<Outgoing> {
     let coordinator = Mailbox::at(&route.effort);
     let _lock = coordinator.lock()?;
-    let (messages, problems) = coordinator.queued(COORDINATOR, &route.dispatch)?;
+    let (queued, problems) = coordinator.queued(COORDINATOR, &route.dispatch)?;
     for problem in problems {
         eprintln!("warn mail: {problem}");
     }
-    if messages.is_empty() {
-        return Ok(messages);
+    let row = route.row()?;
+    let (messages, unwanted) = coordinator.for_worker(&row, queued)?;
+    let closing = coordinator.closing(&row)?;
+    for message in unwanted {
+        if !closing.contains(&message.id) {
+            coordinator.mark_sent(&message.id)?;
+        }
     }
-    let (messages, closed) = coordinator.for_worker(&route.row()?, messages)?;
-    for message in closed {
-        coordinator.mark_sent(&message.id)?;
-    }
-    Ok(messages)
+    Ok(Outgoing {
+        closed: (!closing.is_empty())
+            .then(|| Closed::new(&row, closing))
+            .flatten(),
+        messages,
+    })
 }
 
 /// The error of each imported message, by its path and ID.
@@ -578,8 +638,12 @@ pub(in crate::host) fn nudge(host: &dyn Host, route: &Route, now: i64) -> Result
         if coordinator
             .remote_nudged_at(&route.dispatch)?
             .is_some_and(|at| now.saturating_sub(at) < RETRY_SECONDS)
-            || !coordinator.unread_by(&route.row()?)?
         {
+            return Ok(());
+        }
+        let row = route.row()?;
+        // With a closed job in its inbox, a prompt could start that job.
+        if !coordinator.unread_by(&row)? || !coordinator.closing(&row)?.is_empty() {
             return Ok(());
         }
     }

@@ -155,14 +155,13 @@ def ssh(root, *argv):
         print("ssh: connection reset", file=sys.stderr)
         return 255
     data = sys.stdin.read()
-    if command == "wg host prepare-worker":
-        if "wait" in mode:
-            data = json.dumps(dict(json.loads(data), wait=mode["wait"]))
-        if during := mode.get("during"):
-            # Another command of the coordinator runs while the machine prepares the worker.
-            write(root / "ssh.json", {})
-            subprocess.run(during, env=read(root / "local-env.json"), cwd=root / "sample-core",
-                           check=True, stdout=subprocess.DEVNULL, timeout=20)
+    if command == "wg host prepare-worker" and "wait" in mode:
+        data = json.dumps(dict(json.loads(data), wait=mode["wait"]))
+    if command == mode.get("at", "wg host prepare-worker") and (during := mode.get("during")):
+        # Another command of the coordinator runs before the machine does this one.
+        write(root / "ssh.json", {key: value for key, value in mode.items() if key not in ("at", "during")})
+        subprocess.run(during, env=read(root / "local-env.json"), cwd=root / "sample-core",
+                       check=True, stdout=subprocess.DEVNULL, timeout=20)
     result = subprocess.run(["/bin/sh", "-c", command], env=read(root / "remote-env.json"),
                             cwd=root / "remote-home", input=data, capture_output=True, text=True)
     lost = mode.get("lose") and command.startswith(mode["lose"])
@@ -820,6 +819,84 @@ def cancelled_jobs(box):
     assert not box.messages("out", "follow_up")
 
 
+def cancelled_import(box):
+    """A job that is closed while the machine saves it never reaches the worker."""
+    core = box.fixture.core
+    box.coordinator()
+    box.dispatch()
+    box.worker("mail", "read")
+    box.settle()
+    cancel = [str(box.fixture.launcher), "done", str(core), "a", "--failed", "Try again."]
+    instructions = "Read the new draft."
+
+    def closed(prompts=0):
+        """One replacement arrives, the closed job does not, and one result settles the work."""
+        old = box.row()["mail_settled"]
+        before = box.prompts("remote")
+        box.nudge_is_due()
+        box.pass_()
+        assert box.prompts("remote") == before, "a closed job woke the worker"
+        assert old not in box.worker("mail", "read")
+        new = box.send("Request", instructions)
+        box.nudge_is_due()
+        box.pass_()
+        output = box.worker("mail", "read", contains=f".wg/specs/{new}.md")
+        assert old not in output, output
+        box.worker("mail", "done", "Completed.")
+        box.pass_()
+        jobs = [message["body"]["job"] for message in box.messages("in", "worker_done")]
+        assert old not in jobs and jobs.count(new) == 1, jobs
+        box.settle()
+
+    # The coordinator closes the job after the sender selected it and before the machine has it.
+    box.send("Request", instructions)
+    box.link(at="wg mail import", during=cancel)
+    box.pass_()
+    closed()
+    # The same, and the confirmation of the import is lost too.
+    box.send("Request", instructions)
+    box.link(at="wg mail import", during=cancel, lose="wg mail import")
+    box.pass_()
+    closed()
+    # The machine has the job, the confirmation is lost, and then the coordinator closes the job.
+    box.send("Request", instructions)
+    box.link(lose="wg mail import")
+    box.pass_()
+    box.settle()
+    closed()
+    # The job is delivered and not read yet.
+    box.send("Request", instructions)
+    box.pass_()
+    box.settle()
+    closed()
+
+
+def cancelled_reply(box):
+    """Other mail does not wake the worker while a closed job can still be unread there."""
+    core = box.fixture.core
+    box.coordinator()
+    box.dispatch()
+    box.worker("mail", "read")
+    box.worker("mail", "ask", "Which part?")
+    box.pass_()
+    question, = box.messages("in", "question")
+    box.settle()
+    old = box.send("Request", "Read the new draft.")
+    box.reply(question, "Part two.")
+    before = box.prompts("remote")
+    # The machine has both messages, but the retraction of the closed job does not arrive.
+    box.link(at="wg mail import", lose="wg mail import",
+             during=[str(box.fixture.launcher), "done", str(core), "a", "--failed", "Try again."])
+    box.nudge_is_due()
+    box.pass_()
+    assert box.prompts("remote") == before, "the worker woke with a closed job in its inbox"
+    box.nudge_is_due()
+    box.pass_()
+    assert box.prompts("remote") == before + 1
+    output = box.worker("mail", "read", contains="Part two.")
+    assert old not in output, output
+
+
 def restart_spec(box):
     """A replacement worker gets the exact text of its job, and never the text of another job."""
     box.dispatch()
@@ -907,6 +984,15 @@ def command_during_call(box):
     assert row["state"] == "failed" and row["step"] == "prepare" and not box.starts(), row
 
 
+def path_during_call(box):
+    """A path that another command saved during the preparation stays, and no agent starts."""
+    core, other = box.fixture.core, box.path.with_name("another-worktree")
+    box.link(during=[str(box.fixture.launcher), "run", "set", str(core), "a", f"path={other}"])
+    box.dispatch(code=2, contains="another command changed the job")
+    row = box.row()
+    assert row["path"] == str(other) and row["step"] == "prepare" and not box.starts(), row
+
+
 def missing_worktree(box):
     """One worktree that is gone does not keep a prompt from another worker."""
     box.coordinator()
@@ -931,8 +1017,8 @@ def missing_worktree(box):
 SEQUENCE = (check_refusals, check_start, check_mail, check_restart, check_done, check_follow_up,
             check_interrupted, check_doctor, check_cleanup)
 PARTS = {part.__name__: (part,) for part in (
-    lost_start_reply, unreadable_outbox, cancelled_jobs, restart_spec, base_checks, one_preparation,
-    command_during_call, missing_worktree)} | {"sequence": SEQUENCE}
+    lost_start_reply, unreadable_outbox, cancelled_jobs, cancelled_import, cancelled_reply, restart_spec, base_checks,
+    one_preparation, command_during_call, path_during_call, missing_worktree)} | {"sequence": SEQUENCE}
 
 
 def check(root, binary, settings, part):

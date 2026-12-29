@@ -134,7 +134,13 @@ fn start_remote(
         let setup = matches!(request.kind, StartKind::Dispatch);
         let receipt = remote::prepare(ctx, key, machine, &row, request.spec, host.name(), setup)?;
         // The other machine resolved the links in its path.
-        ctx.change(key, command, |row| {
+        ctx.change(key, command, |saved| {
+            if saved["path"] != row["path"] || saved["step"] != row["step"] {
+                return Err(format!(
+                    "{key}: another command changed the job: run wg next"
+                ));
+            }
+            let row = saved;
             row["path"] = json!(receipt.path);
             row["step"] = json!("workspace");
             Ok(())

@@ -1,8 +1,8 @@
 //! The commands that a coordinator on another machine runs here through SSH. Each one can run
 //! again after a lost reply: it reads the state of this machine first and repeats no effect.
 use super::mailbox::{
-    self, COORDINATOR, JobFiles, Kind, Mailbox, Message, PROTOCOL_VERSION, PlanCopy, Worker,
-    canonical,
+    self, COORDINATOR, Closed, JobFiles, Kind, Mailbox, Message, PROTOCOL_VERSION, PlanCopy,
+    Worker, canonical,
 };
 use crate::{
     automation::machine,
@@ -494,7 +494,8 @@ pub(crate) fn import() -> Result<()> {
             continue;
         }
         let input: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-        let mut reply = json!({"worktree":input["worktree"],"id":input["message"]["id"]});
+        let id = input["message"]["id"].as_str().unwrap_or(JOBS);
+        let mut reply = json!({"worktree":input["worktree"],"id":id});
         if let Err(error) = save(&input) {
             reply["error"] = json!(error);
         }
@@ -503,8 +504,22 @@ pub(crate) fn import() -> Result<()> {
     Ok(())
 }
 
+/// The confirmation name of a line that closes jobs. It has no message ID.
+pub(super) const JOBS: &str = "jobs";
+
 fn save(input: &Value) -> Result<()> {
     let path = Path::new(input["worktree"].as_str().ok_or("missing worktree")?);
+    if input["message"].is_null() {
+        let jobs: Closed =
+            serde_json::from_value(input[JOBS].clone()).map_err(|e| e.to_string())?;
+        let worker = worker(path)?;
+        if input["dispatch"] != worker.dispatch {
+            return Err("the worktree has another worker".into());
+        }
+        let mailbox = Mailbox::at(path);
+        let _lock = mailbox.lock()?;
+        return mailbox.close_jobs(&worker.dispatch, &jobs);
+    }
     let mut message: Message =
         serde_json::from_value(input["message"].clone()).map_err(|e| e.to_string())?;
     let mailbox = Mailbox::at(path);
@@ -516,7 +531,8 @@ fn save(input: &Value) -> Result<()> {
     {
         return Err(format!("mail {} is for another worker", message.id));
     }
-    if mailbox.has_received(&message.id)? {
+    // A closed job has its read receipt before it arrives.
+    if mailbox.has_received(&message.id)? || message.kind.is_job() && mailbox.was_read(&message)? {
         return Ok(());
     }
     // A job names its files before the message can be read.
@@ -528,6 +544,14 @@ fn save(input: &Value) -> Result<()> {
         let files: JobFiles = serde_json::from_value(files).map_err(|e| e.to_string())?;
         files.plan.save(path)?;
         mailbox::write_job_text(path, &files.spec, &message.id)?;
+    }
+    if message.kind.is_job() {
+        // Only the last job of a worker is open. It never reads two at the same time.
+        let jobs = Closed {
+            open: Some(message.id.clone()),
+            closed: Default::default(),
+        };
+        mailbox.close_jobs(&worker.dispatch, &jobs)?;
     }
     mailbox.receive(&message)
 }

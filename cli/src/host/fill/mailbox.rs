@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -38,6 +38,11 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    /// A message that starts work.
+    pub(crate) fn is_job(self) -> bool {
+        matches!(self, Self::Job | Self::FollowUp)
+    }
+
     pub(crate) fn gets_read_receipt(self) -> bool {
         matches!(
             self,
@@ -101,8 +106,7 @@ impl Message {
     /// Whether the worker still needs this message. A job that is settled, replaced or already
     /// answered starts no work. Other mail always goes to the worker.
     fn wanted(&self, row: &Value, answered: Option<&str>) -> bool {
-        !matches!(self.kind, Kind::Job | Kind::FollowUp)
-            || job_state(row, &self.id).is_open() && answered != Some(&self.id)
+        !self.kind.is_job() || job_state(row, &self.id).is_open() && answered != Some(&self.id)
     }
 
     /// The state of the job that this result is from.
@@ -142,6 +146,23 @@ impl JobState {
             Self::Superseded => "from an earlier job",
             Self::Settled => "job already settled",
         }
+    }
+}
+
+/// What a worker must know about its jobs before it reads its mail.
+#[derive(Deserialize, Serialize)]
+pub(super) struct Closed {
+    pub open: Option<String>,
+    pub closed: BTreeSet<String>,
+}
+
+impl Closed {
+    /// None: the row names no job, so nothing is known about the inbox of its worker.
+    pub(super) fn new(row: &Value, closed: BTreeSet<String>) -> Option<Self> {
+        current_job(row).map(|job| Self {
+            open: job.state.is_open().then(|| job.id.to_owned()),
+            closed,
+        })
     }
 }
 
@@ -407,6 +428,59 @@ impl Mailbox {
         Ok(Some(self.spec_file(job)?).filter(|path| path.is_file()))
     }
 
+    /// The closed jobs of a worker on another machine that it can still find unread there: a
+    /// command can close a job while the machine saves it or after a lost confirmation.
+    pub(super) fn closing(&self, row: &Value) -> Result<BTreeSet<String>> {
+        let mut jobs: BTreeSet<_> = self
+            .outgoing()?
+            .into_iter()
+            .filter(|message| message.to == row["dispatch"] && message.kind.is_job())
+            .map(|message| message.id)
+            .chain(row["mail_settled"].as_str().map(str::to_owned))
+            .filter(|job| !job_state(row, job).is_open())
+            .collect();
+        let mut unread = BTreeSet::new();
+        while let Some(job) = jobs.pop_first() {
+            if !self.has_received(&format!("r-{job}"))? {
+                unread.insert(job);
+            }
+        }
+        Ok(unread)
+    }
+
+    /// The machine of the worker confirmed that these jobs are closed there.
+    pub(super) fn record_closed(&self, worker: &str, jobs: &BTreeSet<String>) -> Result<()> {
+        for job in jobs {
+            let mut receipt =
+                Message::new(format!("r-{job}"), Kind::Read, worker, false, Value::Null);
+            receipt.in_reply_to = Some(job.clone());
+            self.receive(&receipt)?;
+            if self.has("out", job)? {
+                self.mark_sent(job)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Close jobs in the inbox of a worker: each named job, and each unread one that is not the
+    /// open job. The read receipt is the mark, so a job that arrives later stays closed too.
+    pub(super) fn close_jobs(&self, worker: &str, jobs: &Closed) -> Result<()> {
+        let unread = self
+            .inbox()?
+            .into_iter()
+            .filter(|message| message.to == worker && message.kind.is_job());
+        let named = jobs
+            .closed
+            .iter()
+            .map(|job| Message::new(job.clone(), Kind::FollowUp, worker, true, Value::Null));
+        for message in unread.chain(named) {
+            if jobs.open.as_ref() != Some(&message.id) {
+                self.receipt(&message)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Move a delivered message out of the outbox. A repeated call has no effect.
     pub(super) fn mark_sent(&self, id: &str) -> Result<()> {
         if !self.has("out", id)? {
@@ -434,7 +508,7 @@ impl Mailbox {
         for message in self.messages("sent")? {
             if message.to == row["dispatch"]
                 && message.kind.gets_read_receipt()
-                && !matches!(message.kind, Kind::Job | Kind::FollowUp)
+                && !message.kind.is_job()
                 && !self.has_received(&format!("r-{}", message.id))?
             {
                 return Ok(true);
@@ -731,7 +805,7 @@ pub(crate) fn deliver_pending(effort: &Path, km: &Value, host: &str) -> Result<(
         };
         // The row reserves a job before its message is queued, so a row that is read now
         // names every job of the outbox.
-        if matches!(message.kind, Kind::Job | Kind::FollowUp) {
+        if message.kind.is_job() {
             let km = crate::state::load_keymap(effort).map_err(|e| e.to_string())?;
             let row = worker_row(&km, host, &message.dispatch);
             let answered = coordinator.unsettled_done(row)?.map(|done| done.job);
@@ -747,6 +821,11 @@ pub(crate) fn deliver_pending(effort: &Path, km: &Value, host: &str) -> Result<(
     for (dispatch, path) in workers {
         let worker = Mailbox::at(path);
         let _worker_lock = worker.lock()?;
+        // A job can close between its delivery and the read.
+        let km = crate::state::load_keymap(effort).map_err(|e| e.to_string())?;
+        if let Some(jobs) = Closed::new(worker_row(&km, host, dispatch), BTreeSet::new()) {
+            worker.close_jobs(dispatch, &jobs)?;
+        }
         worker.deliver(dispatch, |message| {
             if message.to != COORDINATOR || message.dispatch != dispatch {
                 return Ok(false);

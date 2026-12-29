@@ -59,7 +59,8 @@ fn patch(dir: &Path, lower: &str, tip: &str) -> Result<String, String> {
 
 pub(super) fn run(ctx: &Context, key: &str, cwd: &Path) -> Result<u8, String> {
     let node = ctx.node(key)?;
-    let km = ctx.km()?;
+    let stored = ctx.stored()?;
+    let km = crate::host::view(&stored);
     let row = &km["run"]["nodes"][key];
     let required = |f| field(row, f).map_err(|_| format!("{key}: missing run field {f}"));
     let pr = required("pr")?;
@@ -73,7 +74,7 @@ pub(super) fn run(ctx: &Context, key: &str, cwd: &Path) -> Result<u8, String> {
     }
     // For a worker on another machine, compare the pushed branch in this clone. The receipt of its
     // last job gives the state of the checkout there.
-    let machine = remote::label(row);
+    let machine = remote::of_node(&stored, key);
     let cwd = if machine.is_some() { ctx.dir } else { cwd };
     let mut tip = "HEAD".to_owned();
     if machine.is_some() {

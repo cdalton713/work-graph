@@ -71,6 +71,13 @@ pub(crate) fn label(row: &Value) -> Option<&str> {
     placed(row["host"].as_str()?, row)
 }
 
+/// The machine of the worker of one node, from the stored rows. Use this where an Orca row can
+/// arrive: `label` trusts the `host` field, which an Orca row can have with its own meaning.
+pub(crate) fn of_node<'a>(stored: &'a Value, key: &str) -> Option<&'a str> {
+    let (host, row) = crate::host::selected_row(stored, key);
+    placed(host, row)
+}
+
 /// The machine of the row that a job command changes. An Orca command changes only Orca rows, and
 /// such a row can have `host` and `machine` fields of its own meaning.
 pub(crate) fn of_job(row: &Value) -> Option<&str> {
@@ -693,8 +700,7 @@ pub(super) fn record_nudge(effort: &Path, dispatch: &str) -> Result<()> {
 /// Save the receipt of a finished job: the head that the worker tested and its test record.
 /// `wg verify` uses it in place of the checkout, which is on the other machine.
 pub(crate) fn save_receipt(ctx: &Context<'_>, key: &str, message: &Message) -> Result<()> {
-    let km = ctx.km()?;
-    if label(&km["run"]["nodes"][key]).is_none() {
+    if of_node(&ctx.stored()?, key).is_none() {
         return Ok(());
     }
     let receipt = &message.body["receipt"];

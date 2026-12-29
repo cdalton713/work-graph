@@ -558,8 +558,9 @@ impl Actions {
                     row["job"].as_str().unwrap_or("?"),
                     row["dispatch"].as_str().unwrap_or("?")
                 );
-                let remote = crate::host::remote_worker(row);
-                if let Some(machine) = crate::host::remote::label(row) {
+                let machine = crate::host::remote::of_node(&e.km, key);
+                let remote = machine.and_then(|_| crate::host::remote_worker(row));
+                if let Some(machine) = machine {
                     detail.push_str(&match &remote {
                         Some(RemoteWorker::Unknown(reason)) => format!("; {reason}"),
                         _ => format!(" machine={machine}"),

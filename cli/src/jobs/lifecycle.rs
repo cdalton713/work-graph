@@ -104,15 +104,19 @@ impl<'a> Context<'a> {
         Ok(saved)
     }
 
+    /// The saved keymap, with the rows of each host in their own store.
+    pub(crate) fn stored(&self) -> Result<Value, String> {
+        load_keymap(self.dir).map_err(|e| e.to_string())
+    }
     pub fn km(&self) -> Result<Value, String> {
-        let km = load_keymap(self.dir).map_err(|e| e.to_string())?;
+        let km = self.stored()?;
         Ok(match crate::host::view(&km) {
             std::borrow::Cow::Owned(view) => view,
             std::borrow::Cow::Borrowed(_) => km,
         })
     }
     pub(super) fn admitted_keymap(&self) -> Result<Value, String> {
-        let km = load_keymap(self.dir).map_err(|e| e.to_string())?;
+        let km = self.stored()?;
         crate::host::check_caller(&km)?;
         Ok(km)
     }
@@ -478,7 +482,8 @@ pub(super) fn done(
             crate::local::mail::begin(ctx.dir, &stored, k, id, mailbox::Effect::Done)
         })
         .transpose()?;
-    let km = ctx.km()?;
+    let stored = ctx.stored()?;
+    let km = crate::host::view(&stored);
     let row = &km["run"]["nodes"][k];
     if effect.as_ref().is_some_and(|effect| effect.done) {
         return Ok(0);
@@ -503,7 +508,7 @@ pub(super) fn done(
         dispatch.or_else(|| effect.as_ref().map(|e| e.message.dispatch.as_str())),
         failed,
         worktree,
-        &km,
+        &stored,
         effect.as_ref(),
     )?;
     if result == 0 {
@@ -528,9 +533,12 @@ fn finish_job(
     dispatch: Option<&str>,
     failed: Option<&str>,
     worktree: Option<&Path>,
-    km: &Value,
+    stored: &Value,
     effect: Option<&crate::local::mail::MailEffect>,
 ) -> Result<u8, String> {
+    let km = &*crate::host::view(stored);
+    let hosted = crate::host::selected_row(stored, k).0 != "orca";
+    let remote_machine = crate::host::remote::of_node(stored, k);
     ctx.lease(km, k)?;
     let snap = crate::workflow::snapshot(ctx.install, ctx.plan, km)?;
     let node = ctx.node(k)?;
@@ -572,7 +580,7 @@ fn finish_job(
         ));
     }
     // The result can arrive before an interrupted start wrote its claim comment.
-    if row["host"].is_string() && row["state"] == "running" && row["step"] == "receipt" {
+    if hosted && row["state"] == "running" && row["step"] == "receipt" {
         crate::host::finish_receipt(ctx, k, "done")?;
     }
     if !labels.is_empty() {
@@ -636,7 +644,7 @@ fn finish_job(
                 .map(|(_, p)| Path::new(p))
         })
         .filter(|p| !p.as_os_str().is_empty())
-        .filter(|_| crate::host::remote::label(row).is_none());
+        .filter(|_| remote_machine.is_none());
     let gh_dir = cwd.unwrap_or(ctx.dir);
     let pr = if let Some(pr) = row["pr"].as_str() {
         pr.to_owned()

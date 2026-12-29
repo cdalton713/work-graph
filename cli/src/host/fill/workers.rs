@@ -659,10 +659,11 @@ pub(crate) fn send_follow_up(
     let plan = install.config.load_plan(dir).map_err(|e| e.to_string())?;
     let ctx = Context::new(dir, &install, &plan);
     ctx.node(key)?;
-    let km = ctx.km()?;
-    let row = &km["run"]["nodes"][key];
+    let stored = ctx.stored()?;
+    let selected = host::selected_row(&stored, key);
+    let (store, row) = selected;
     let host = host::for_caller();
-    if row["host"] != host.name() {
+    if store != host.name() {
         return Err(format!("{key}: no worker of this host"));
     }
     field(row, "dispatch")?;
@@ -685,8 +686,7 @@ pub(crate) fn send_follow_up(
     use std::io::Write;
     writeln!(spec, "# {subject}\n\n{body}").map_err(|e| e.to_string())?;
     if !pending {
-        let stored = crate::state::load_keymap(dir).map_err(|e| e.to_string())?;
-        remote::check_new_work(&ctx, key, host::selected_row(&stored, key), unconfirmed)?;
+        remote::check_new_work(&ctx, key, selected, unconfirmed)?;
         ctx.change(key, "claim", |r| {
             r["step"] = json!("mail-send");
             r["state"] = json!("starting");

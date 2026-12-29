@@ -895,6 +895,15 @@ def closed_offline(box):
         write(box.keymap, state)
         with patch.dict(box.fixture.env, env):
             box.wg("dispatch", core, "a", code=1, contains="node already claimed")
+    # No sender delivers mail for a row of the Orca store, so a follow-up for it is refused.
+    full = dict(orca_row["run"]["nodes"]["a"], mail_settled=first)
+    assert {"host", "machine", "mail_job"} <= full.keys()
+    for fields in (full, {field: full[field] for field in full if not field.startswith("mail_")}):
+        orca_row["run"]["nodes"]["a"] = fields
+        write(box.keymap, orca_row)
+        before = read(box.keymap), box.messages("out", "follow_up")
+        box.wg(*send, code=2, contains="a: no worker of this host")
+        assert (read(box.keymap), box.messages("out", "follow_up")) == before
     write(box.keymap, km)
     box.set("state=running")
     box.link(down=True)

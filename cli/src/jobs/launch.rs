@@ -723,10 +723,8 @@ pub(super) fn dispatch(
                     && (km["collab"].is_object()
                         && km["nodes"][b]["branch"] == n.lower
                         && !km["run"]["nodes"][b]["branch"].is_string()
-                        || {
-                            let (host, row) = crate::host::selected_row(&stored, b);
-                            remote::placed(host, row).is_some()
-                        } && km["run"]["nodes"][b]["branch"] == n.lower)
+                        || remote::of_node(&stored, b).is_some()
+                            && km["run"]["nodes"][b]["branch"] == n.lower)
                 {
                     worktree::fetch_shared_parent(ctx.dir, &n.lower)?;
                 }

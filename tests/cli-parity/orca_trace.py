@@ -358,6 +358,10 @@ class Service:
             data = {"issueLabels": labels}
         elif "issueLabelCreate(" in query:
             data = {"issueLabelCreate": {"issueLabel": {"id": v["i"]["name"]}}}
+        elif "attachmentLinkGitHubPR(" in query:
+            data = {"attachmentLinkGitHubPR": {"success": True}}
+        elif "attachmentCreate(" in query:
+            data = {"attachmentCreate": {"success": True}}
         elif "issueRelationCreate(" in query:
             data = {"issueRelationCreate": {"success": True}}
         elif "issues(first:25" in query:
@@ -871,6 +875,13 @@ LEGACY_HOST_CASES = (
                     "row": {"state": "failed"}}),
     ("claim-send", {"commands": [["mail", "send", "{plan}", "a", "--subject", "Request", "--body-file",
                                   "{tmp}/work-file"]], "exit": [2], "orca": {}, "row": {"state": "failed"}}),
+    # With a `host` field, `wg done` settles the `mail_job` of any row. The other fields do nothing.
+    ("claim-send", {"commands": [["done", "{plan}", "a", "--dispatch", "fixture-id-dispatch"]], "exit": [1],
+                    "orca": {}, "row": {"state": "running", "step": "receipt", "job": "work",
+                                          "path": "../sample-core"},
+                    "without": "mail_job"}),
+    ("claim-send", {"commands": [["verify", "{plan}", "a"]], "exit": [1], "orca": {}}),
+    ("next", {}),
 )
 
 
@@ -879,7 +890,8 @@ def check_legacy_fields(runs, cases, contract):
 
     def compare(case, binary, expected, host):
         name = f"{case['name']} {case['commands'][0][0]}"
-        legacy = run_case(dict(case, legacy=LEGACY_FIELDS | host), binary, None, contract=contract)
+        fields = {field: value for field, value in LEGACY_FIELDS.items() if field != case.get("without")}
+        legacy = run_case(dict(case, legacy=fields | host), binary, None, contract=contract)
         text = json.dumps(legacy, ensure_ascii=False)
         assert "previous-office" in text, f"{name}: the fixture has no legacy fields"
         # The fields stay in the saved rows, and nowhere else.

@@ -7,7 +7,7 @@ pub(super) const RETRY_SECONDS: i64 = 120;
 pub(super) const WORKER_LINE: &str = "wg: new mail. Run wg mail read.";
 
 pub(in crate::host) enum Target<'a> {
-    Coordinator,
+    Coordinator(&'a Value),
     /// The worktree and the run row of the worker.
     Worker(&'a Path, &'a Value),
 }
@@ -16,12 +16,11 @@ pub(in crate::host) fn nudge(
     host: &(impl Host + ?Sized),
     effort: &Path,
     target: Target<'_>,
-    binding: &Value,
     now: i64,
 ) -> Result<(), String> {
     let _lock = Mailbox::at(effort).lock()?;
     let mailbox = Mailbox::at(match target {
-        Target::Coordinator => effort,
+        Target::Coordinator(_) => effort,
         Target::Worker(path, _) => path,
     });
     if mailbox
@@ -31,7 +30,7 @@ pub(in crate::host) fn nudge(
         return Ok(());
     }
     let (messages, handled) = match target {
-        Target::Coordinator => {
+        Target::Coordinator(_) => {
             // Delivery may have copied a completion after the caller last read the run rows.
             let km = crate::state::load_keymap(effort).map_err(|e| e.to_string())?;
             mailbox.coordinator_inbox(&km, host.name())?
@@ -47,7 +46,7 @@ pub(in crate::host) fn nudge(
                         || job_state(row, &message.id).is_open())
                     && !mailbox.was_read(&message)?
             }
-            Target::Coordinator => match message.kind {
+            Target::Coordinator(_) => match message.kind {
                 Kind::Question | Kind::Escalation | Kind::PageReply => {
                     !mailbox.was_read(&message)?
                 }
@@ -55,7 +54,14 @@ pub(in crate::host) fn nudge(
                 _ => false,
             },
         };
-        if unread && host.ready_for_input(binding) {
+        if !unread {
+            continue;
+        }
+        let binding = match target {
+            Target::Worker(_, row) => host.worker_binding(row).ok().flatten(),
+            Target::Coordinator(binding) => Some(binding.clone()),
+        };
+        if let Some(binding) = binding.filter(|binding| host.ready_for_input(binding)) {
             let line = if matches!(target, Target::Worker(..)) {
                 WORKER_LINE.into()
             } else {
@@ -64,16 +70,13 @@ pub(in crate::host) fn nudge(
                     crate::jobs::launch::quote(&effort.to_string_lossy())
                 )
             };
-            match host.prompt(binding, &line) {
+            match host.prompt(&binding, &line) {
                 Outcome::Done(()) | Outcome::Unconfirmed(_, _) => mailbox.record_nudge(now)?,
                 Outcome::Refused(_) => (),
                 Outcome::Unavailable(error) => return Err(error.to_string()),
             }
-            break;
         }
-        if unread {
-            break;
-        }
+        break;
     }
     Ok(())
 }
@@ -120,12 +123,12 @@ mod tests {
                     json!({"text":"private result","job":"aaaaaaaaaaaa"}),
                 ))
                 .unwrap();
-            nudge(&host, effort.path(), Target::Coordinator, &Value::Null, 10).unwrap();
+            nudge(&host, effort.path(), Target::Coordinator(&Value::Null), 10).unwrap();
         }
         assert_eq!(host.0.borrow().len(), 1);
-        nudge(&host, effort.path(), Target::Coordinator, &Value::Null, 129).unwrap();
+        nudge(&host, effort.path(), Target::Coordinator(&Value::Null), 129).unwrap();
         assert_eq!(host.0.borrow().len(), 1);
-        nudge(&host, effort.path(), Target::Coordinator, &Value::Null, 130).unwrap();
+        nudge(&host, effort.path(), Target::Coordinator(&Value::Null), 130).unwrap();
         assert_eq!(host.0.borrow().len(), 2);
         assert!(
             host.0
@@ -139,7 +142,7 @@ mod tests {
                 .mark(&format!("{i:012x}"), Effect::Done, EffectState::Done)
                 .unwrap();
         }
-        nudge(&host, effort.path(), Target::Coordinator, &Value::Null, 250).unwrap();
+        nudge(&host, effort.path(), Target::Coordinator(&Value::Null), 250).unwrap();
         assert_eq!(host.0.borrow().len(), 2);
     }
 
@@ -172,7 +175,7 @@ mod tests {
                 ))
                 .unwrap();
             for now in [0, RETRY_SECONDS, 2 * RETRY_SECONDS] {
-                nudge(&host, effort.path(), Target::Coordinator, &Value::Null, now).unwrap();
+                nudge(&host, effort.path(), Target::Coordinator(&Value::Null), now).unwrap();
             }
             assert!(host.0.borrow().is_empty());
             assert_eq!(mailbox.handled().unwrap()[id].state, EffectState::Stale);
@@ -199,8 +202,7 @@ mod tests {
         nudge(
             &host,
             effort.path(),
-            Target::Coordinator,
-            &Value::Null,
+            Target::Coordinator(&Value::Null),
             RETRY_SECONDS,
         )
         .unwrap();
@@ -225,33 +227,12 @@ mod tests {
         );
         mailbox.receive(&job).unwrap();
         mailbox.record_nudge(10).unwrap();
-        nudge(
-            &host,
-            effort.path(),
-            Target::Worker(&worker, &row),
-            &Value::Null,
-            129,
-        )
-        .unwrap();
+        nudge(&host, effort.path(), Target::Worker(&worker, &row), 129).unwrap();
         assert!(host.0.borrow().is_empty());
-        nudge(
-            &host,
-            effort.path(),
-            Target::Worker(&worker, &row),
-            &Value::Null,
-            130,
-        )
-        .unwrap();
+        nudge(&host, effort.path(), Target::Worker(&worker, &row), 130).unwrap();
         assert_eq!(*host.0.borrow(), ["wg: new mail. Run wg mail read."]);
         mailbox.receipt(&job).unwrap();
-        nudge(
-            &host,
-            effort.path(),
-            Target::Worker(&worker, &row),
-            &Value::Null,
-            250,
-        )
-        .unwrap();
+        nudge(&host, effort.path(), Target::Worker(&worker, &row), 250).unwrap();
         assert_eq!(host.0.borrow().len(), 1);
 
         // Mail of a job that is settled or replaced never wakes the worker.
@@ -265,7 +246,7 @@ mod tests {
         mailbox.receive(&follow_up).unwrap();
         let nudge_at = |row: &Value, now| {
             let target = Target::Worker(&worker, row);
-            nudge(&host, effort.path(), target, &Value::Null, now).unwrap();
+            nudge(&host, effort.path(), target, now).unwrap();
             host.0.borrow().len()
         };
         let mut row = json!({"state":"running","dispatch":dispatch,"mail_job":"cccccccccccc"});

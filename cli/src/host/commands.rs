@@ -51,10 +51,7 @@ impl Commands {
                     return Err(format!("{key}: use the Orca worker controls"));
                 }
                 let agent_host = for_row(&json!({"host":host})).ok_or("unknown worker host")?;
-                agent_host
-                    .stop_worker(&row["binding"])
-                    .into_result()
-                    .map_err(|e| e.to_string())
+                super::stop_worker(agent_host, row).map_err(|error| format!("{key}: {error}"))
             }
             Self::Trust { agent, path } => {
                 let args = super::fill::trust::arguments(&agent, &canonical(&path)?, None)?;

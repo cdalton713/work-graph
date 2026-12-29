@@ -781,6 +781,8 @@ elif command == ['pane', 'process-info']:
 elif command in (['agent', 'get'], ['agent', 'list']):
     saved = json.loads(state.read_text()) if state.exists() else {}
     agent = dict(saved, pane_id='pane', agent_status='working')
+    if saved.get('checked') and not saved.get('prompted'):
+        agent.update(agent_status='idle', interactive_ready=True)
     if command[1] == 'list':
         result['agents'] = [agent] if saved.get('started') else []
     elif saved.get('started'):
@@ -795,9 +797,14 @@ elif command in (['agent', 'get'], ['agent', 'list']):
 elif command == ['agent', 'start']:
     saved = json.loads(state.read_text())
     assert not saved.get('started') and args[:3] == [saved['name'], '--kind', 'claude']
-    assert args[-1].startswith('WG-PLAN-REVIEW\\n') and 'wg mail read' in args[-1]
+    assert 'wg mail read' not in args[-1]
     state.write_text(json.dumps(dict(saved, started=True)))
     result['agent'] = dict(saved, pane_id='pane', agent_status='unknown', launch_pending=True)
+elif command == ['agent', 'prompt']:
+    saved = json.loads(state.read_text())
+    assert not saved.get('prompted') and args[0] == saved['name']
+    assert args[1].startswith('WG-PLAN-REVIEW\\n') and 'wg mail read' in args[1]
+    state.write_text(json.dumps(dict(saved, prompted=True)))
 else:
     raise AssertionError(command)
 print(json.dumps({'result': result}))
@@ -816,6 +823,8 @@ print(json.dumps({'result': result}))
             assert "startup is pending" in outcomes[-1][2], outcomes[-1]
             reserved = json.loads(keymap_path.read_bytes())["run"]["effort"]["graph_review_mail_start"]
             assert f"started @effort dispatch={reserved}" in run("plan-review", "start", "graph", "--run")
+            # The agent of the interrupted start gets its first prompt one time.
+            assert json.loads((wgd(work) / "herdr-fixture.json").read_text())["prompted"]
             assert before_herdr == mutations
             assert graph_report([])["graph_review_state"] == "clean"
             run("plan-review", "off")

@@ -1,7 +1,9 @@
 """Run a herdr worker on another machine: a second home and clone behind a stand-in for ssh."""
 
 from contextlib import ExitStack
+from datetime import datetime, timezone
 import fcntl
+from functools import partial
 import hashlib
 from io import BytesIO
 import json
@@ -9,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -27,6 +30,7 @@ NO_ACCESS = "git on that machine cannot read origin in an SSH session"
 SECRET = "SAMPLETOKEN"
 SECRET_ORIGIN = f"https://{SECRET}@example.invalid/owner/app.git?key={SECRET}"
 BRANCH = "wg/sample-local-00-a"
+PROMPT = "wg: new job (work-graph worker protocol). Run wg mail read."
 
 
 def herdr(root, *argv):
@@ -53,8 +57,21 @@ def herdr(root, *argv):
         write(path, state)
         run_during(root, run)
 
+    if place == "remote" and [noun, verb] == state.get("slow"):
+        del state["slow"]
+        write(path, state)
+        time.sleep(6)
+
     def option(name):
         return args[args.index(name) + 1]
+
+    def lost():
+        print("connection lost", file=sys.stderr)
+        return 1
+
+    def addressed():
+        """The agent with this name, or the agent in this pane."""
+        return next((agent for agent in side["agents"] if args[0] in (agent["name"], agent["pane_id"])), None)
 
     def result(**fields):
         write(path, state)
@@ -70,8 +87,8 @@ def herdr(root, *argv):
                            "session": "main", "enabled": True, "selected": False}]))
         return 0
     if op == ("worktree", "list"):
-        return result(source={"repo_key": "/remote/app/.git"}, worktrees=[
-            {"path": space["cwd"], "branch": BRANCH, "open_workspace_id": key,
+        return result(source={"repo_key": side.get("repo_key", "/remote/app/.git")}, worktrees=[
+            {"path": space["cwd"], "branch": space.get("branch", BRANCH), "open_workspace_id": key,
              "is_linked_worktree": True} for key, space in side["workspaces"].items()])
     if op == ("workspace", "create"):
         key = f"w{len(side['workspaces']) + 1}"
@@ -90,9 +107,13 @@ def herdr(root, *argv):
     if op == ("agent", "list"):
         return result(agents=side["agents"])
     if op == ("agent", "get"):
-        for agent in side["agents"]:
-            if agent["name"] == args[0]:
-                return result(agent=agent)
+        if state.get("lose_prompt") == "unready" and any(agent["name"] == args[0] for agent in side["agents"]):
+            # The agent runs, but no call after its start gets an answer.
+            del state["lose_prompt"]
+            write(path, state)
+            return lost()
+        if agent := addressed():
+            return result(agent=agent)
         print(json.dumps({"error": {"code": "agent_not_found", "message": "Agent not found"}}), file=sys.stderr)
         return 1
     if op == ("tab", "list"):
@@ -112,9 +133,11 @@ def herdr(root, *argv):
                                     "foreground_processes": [{"pid": 1, "cwd": tab["cwd"]}]})
     if op == ("agent", "start"):
         tab, = (tab for tab in side["tabs"] if tab["pane"] == option("--pane"))
+        # herdr drops the name when a first turn from the command line passes the start limit.
+        assert not args[-1].startswith("wg: "), args
         agent = {"name": args[0], "agent": option("--kind"), "agent_status": "idle", "interactive_ready": True,
                  "cwd": tab["cwd"], "pane_id": tab["pane"], "tab_id": tab["tab_id"],
-                 "terminal_id": "term1", "workspace_id": tab["tab_id"].split(":")[0]}
+                 "terminal_id": f"term-{tab['pane']}", "workspace_id": tab["tab_id"].split(":")[0]}
         if state.pop("lose_start", None):
             # The agent reads its job, finishes it and exits. The start reply never arrives.
             write(path, state)
@@ -126,9 +149,22 @@ def herdr(root, *argv):
         side["agents"].append(agent)
         return result(agent=agent)
     if op == ("agent", "prompt"):
+        agent = addressed()
+        assert agent, args
+        fault = state.pop("lose_prompt", None) if args[1] == PROMPT else None
+        if fault != "before":
+            agent["completion_seq"] = (agent.get("completion_seq") or 0) + 1
+        if fault:
+            write(path, state)
+            return lost()
         return result()
     if op == ("agent", "send-keys"):
-        side["agents"] = []
+        agent = addressed()
+        assert agent, args
+        # Claude needs two keys, and a second call to another machine comes too late.
+        keys = agent["keys"] = len(args[1:]) + (agent.get("keys", 0) if place == "local" else 0)
+        if agent["agent"] != "claude" or keys > 1:
+            side["agents"].remove(agent)
         return result()
     raise AssertionError(argv)
 
@@ -374,8 +410,8 @@ class Machines:
     def set(self, field):
         self.wg("run", "set", self.fixture.core, "a", field)
 
-    def starts(self):
-        return len(self.herdr_calls("remote", "agent", "start"))
+    def starts(self, place="remote"):
+        return len(self.herdr_calls(place, "agent", "start"))
 
     def dispatch(self, *flags, code=0, contains=None):
         return self.wg("dispatch", self.fixture.core, "a", "--run", *flags, code=code, contains=contains)
@@ -396,11 +432,33 @@ class Machines:
         body.write_text(text)
         self.wg("mail", "reply", self.fixture.core, question["id"], "--body-file", body)
 
+    def localize(self):
+        """Run the worker of this plan on this computer, in a worktree that herdr lists."""
+        write(self.config, {key: value for key, value in read(self.config).items() if key != "herdr_machines"})
+        plan = read(self.fixture.core / ".wg/plan.json")
+        del plan["effort"]["agents"]
+        write(self.fixture.core / ".wg/plan.json", plan)
+        path = self.root / self.path.name
+        self.fixture.git("worktree", "add", "-qb", BRANCH, str(path), "origin/main")
+        self.tool(self.fixture.tools, "st")
+        state = read(self.root / "herdr.json")
+        state["local"].update(repo_key=str(self.root / "work/.git"), workspaces={
+            "w1": {"cwd": str(self.fixture.core), "branch": "wg/sample-core"}, "w2": {"cwd": str(path)}})
+        write(self.root / "herdr.json", state)
+
+    def change_worker(self, place, **fields):
+        """Change what herdr says about the agent that started last."""
+        state = read(self.root / "herdr.json")
+        state[place]["agents"][-1].update(fields)
+        write(self.root / "herdr.json", state)
+        return state[place]["agents"][-1]
+
     def nudge_is_due(self):
         write(self.fixture.core / f".wg/mail/nudged_at-{self.row()['dispatch']}.json", 0)
 
     def prompts(self, place):
-        return len(self.herdr_calls(place, "agent", "prompt"))
+        """The wakes for new mail, without the first prompt of a start."""
+        return sum(call[4].startswith("wg: new mail") for call in self.herdr_calls(place, "agent", "prompt"))
 
     def coordinator(self):
         state = read(self.root / "herdr.json")
@@ -482,7 +540,9 @@ def check_start(box):
     assert (row["binding"]["herdr_machine"], row["binding"]["herdr_session"]) == (LABEL, "main")
     start, = box.herdr_calls("remote", "agent", "start")
     assert f'projects={{{json.dumps(row["path"])}={{trust_level="trusted"}}}}' in start
-    assert start[-1].startswith("wg: new job")
+    assert "--" in start, start
+    prompt, = box.herdr_calls("remote", "agent", "prompt")
+    assert prompt[3:] == [dispatched, PROMPT]
     assert not box.herdr_calls("local", "agent", "start") and not box.herdr_calls("local", "workspace", "create")
     assert box.git(box.path, "branch", "--show-current") == BRANCH
     assert not box.git(box.path, "status", "--porcelain")
@@ -870,6 +930,243 @@ def cancelled_jobs(box):
     box.pass_()
     assert box.prompts("remote") == before, "a closed job woke the worker"
     assert not box.messages("out", "follow_up")
+
+
+def dropped_name(box):
+    """herdr can drop the name of an agent that goes on. The worker still runs, so nothing starts another one."""
+    core = box.fixture.core
+    box.coordinator()
+    box.dispatch()
+    assert box.herdr_calls("remote", "agent", "prompt")[0][3:] == [box.row()["dispatch"], PROMPT]
+    state = read(box.root / "herdr.json")
+    agent, = state["remote"]["agents"]
+    agent["name"] = None
+    write(box.root / "herdr.json", state)
+    box.pass_()
+    steps = box.wg("next", core, "--no-publish")
+    assert "worker exited" not in steps and "wait worker" in steps, steps
+    box.dispatch()
+    assert box.starts() == 1
+    # The worker gets its wake in its pane, and only after a completed turn.
+    box.worker("mail", "read")
+    box.pass_()
+    box.settle()
+    box.pass_()
+    box.send("Request", "Read the new draft.")
+    box.nudge_is_due()
+    before = box.prompts("remote")
+    seq = agent["completion_seq"]
+    box.change_worker("remote", completion_seq=None, interactive_ready=None)
+    box.pass_()
+    assert box.prompts("remote") == before
+    box.change_worker("remote", completion_seq=seq)
+    box.pass_()
+    assert box.prompts("remote") == before + 1
+    assert box.herdr_calls("remote", "agent", "prompt")[-1][3] == agent["pane_id"]
+    # Without the agent, the same command starts the job again. A new SSH connection of herdr can
+    # need more than 5 seconds.
+    box.exit_agent()
+    box.fake(slow=["agent", "list"])
+    box.pass_()
+    box.wg("next", core, "--no-publish", contains="the herdr worker exited: run wg dispatch")
+    assert "slow" not in read(box.root / "herdr.json")
+
+
+def replaced_worker(box, place):
+    """Another agent in the pane of the worker is not the worker. It gets no prompt and no stop,
+    and the job starts again in a free pane."""
+    core = box.fixture.core
+    box.coordinator()
+    box.dispatch()
+    row = box.row()
+    calls = lambda verb: len(box.herdr_calls(place, "agent", verb))
+    other = box.change_worker(place, name=None, agent="claude", cwd=str(box.home), completion_seq=4)
+    box.pass_()
+    box.wg("next", core, "--no-publish", contains="the herdr worker exited: run wg dispatch")
+    sent = calls("prompt")
+    box.wg("host", "stop", core, "a")
+    assert (calls("prompt"), calls("send-keys")) == (sent, 0)
+    box.set("state=running")
+    box.dispatch()
+    agents = read(box.root / "herdr.json")[place]["agents"]
+    new = agents[-1]
+    assert other in agents and new["name"] == row["dispatch"], agents
+    assert new["pane_id"] != other["pane_id"] and box.starts(place) == 2, agents
+    assert box.row()["binding"]["pane"] == new["pane_id"]
+    box.pass_()
+    box.wg("next", core, "--no-publish", contains="wait worker")
+
+
+def older_worker(box, place):
+    """A worker that an older release started has no saved identity. Its pane, agent kind and worktree
+    show whether it goes on. When they are not clear, it gets no wake and no other worker starts."""
+    core = box.fixture.core
+    dispatch = ("dispatch", core, "a", "--run")
+
+    def forget():
+        km = read(box.keymap)
+        km["run"]["hosted"]["herdr"]["nodes"]["a"]["binding"].pop("identity", None)
+        write(box.keymap, km)
+
+    def step(text):
+        steps = box.wg("next", core, "--no-publish")
+        assert "worker exited" not in steps and "wait worker" in steps and text in steps, steps
+
+    box.coordinator()
+    box.dispatch()
+    row = box.row()
+    identity, job = row["binding"]["identity"], row["mail_job"]
+    own = box.change_worker(place, name=None, agent_status="working", interactive_ready=None, completion_seq=None).copy()
+    forget()
+    if place == "remote":
+        file = box.fixture.home / ".local/state/work-graph/agents-herdr.json"
+        write(file, {"machines": {LABEL: {
+            "contact": datetime.now(timezone.utc).isoformat(), "agents": [[row["dispatch"], own["pane_id"]]]}}})
+        step("its agents are not known")
+    box.pass_()
+    assert box.row()["binding"]["identity"] == identity, box.row()
+    step("dispatch=")
+    # The direct check has the same result, and it saves the identity too.
+    forget()
+    box.dispatch()
+    assert box.row()["binding"]["identity"] == identity and box.row()["mail_job"] == job, box.row()
+    # The worker had a turn, and its job is not read.
+    due = box.fixture.core / f".wg/mail/nudged_at-{row['dispatch']}.json" if place == "remote" else (
+        Path(row["path"]) / ".wg/mail/nudged_at.json")
+    box.change_worker(place, agent_status="done", completion_seq=1)
+    for other in ({"agent": "claude"}, {"cwd": str(box.home)}, {"name": "other"}, {"agent": None}):
+        forget()
+        box.change_worker(place, **other)
+        write(due, 0)
+        box.pass_()
+        step("possibly not the worker")
+        box.wg(*dispatch, code=2, contains="possibly not the worker")
+        assert (box.prompts(place), box.starts(place)) == (0, 1), other
+        assert "identity" not in box.row()["binding"] and box.row()["mail_job"] == job, box.row()
+        box.change_worker(place, **own | {"agent_status": "done", "completion_seq": 1})
+    box.pass_()
+    assert box.prompts(place) == 1 and box.herdr_calls(place, "agent", "prompt")[-1][3] == own["pane_id"]
+    # Without an agent in the pane, the job starts again.
+    forget()
+    state = read(box.root / "herdr.json")
+    state[place]["agents"].pop()
+    write(box.root / "herdr.json", state)
+    box.pass_()
+    box.wg("next", core, "--no-publish", contains="the herdr worker exited: run wg dispatch")
+    box.dispatch()
+    assert box.starts(place) == 2
+
+
+def older_worker_stop(box, place):
+    """`wg host stop` and a claim with another model or agent end the worker that an older release
+    started, also after herdr dropped its name. When it is not clear, both refuse."""
+    core = box.fixture.core
+    work = box.root / "next-work"
+    work.write_text("Check the next change.")
+    stops = lambda: len(box.herdr_calls(place, "agent", "send-keys"))
+    workers = lambda: [agent for agent in read(box.root / "herdr.json")[place]["agents"]
+                       if agent["name"] != "wgc-0123456789"]
+
+    def older():
+        """The identity is not saved, and herdr dropped the name."""
+        km = read(box.keymap)
+        km["run"]["hosted"]["herdr"]["nodes"]["a"]["binding"].pop("identity", None)
+        write(box.keymap, km)
+        return box.change_worker(place, name=None, interactive_ready=None)
+
+    box.coordinator()
+    box.dispatch()
+    # The trust call of a Claude start on another machine holds a lock, which `check_locks` refuses.
+    for flags in (("--model", "other"), ("--agent", "claude"))[:2 if place == "local" else 1]:
+        own = older()
+        claim = ("claim", core, "a", "dispatch", "--send", *flags, "--work-file", work)
+        box.settle()
+        box.pass_()
+        # A sender pass saves the identity also after the job closed.
+        assert box.row()["binding"]["identity"]["terminal_id"] == own["terminal_id"], box.row()
+        for other in ({"agent": "gemini"}, {"cwd": str(box.home)}):
+            older()
+            before, sent, row = workers(), stops(), box.row()
+            box.change_worker(place, **other)
+            for command in (("host", "stop", core, "a"), claim):
+                box.wg(*command, code=2, contains="possibly not the worker")
+            assert (len(workers()), stops(), box.row()) == (len(before), sent, row), other
+            box.change_worker(place, **own)
+        # The claim itself stops the worker, and only then starts the other one.
+        sent = stops()
+        box.wg(*claim)
+        new, = workers()
+        assert stops() > sent and new["pane_id"] != own["pane_id"], (own, new)
+        assert box.row()["dispatch"] == new["name"] and box.row()["state"] == "running", box.row()
+    older()
+    box.wg("host", "stop", core, "a")
+    assert not workers()
+
+
+def lost_first_prompt(box, place):
+    """A dispatch after a lost reply sends the first prompt when the agent had none, and only then."""
+    box.coordinator()
+    prompts = lambda: [call[4] for call in box.herdr_calls(place, "agent", "prompt")].count(PROMPT)
+    restart, lines, starts = False, 0, 0
+    # The connection breaks after the start, before the prompt, or after it. herdr then has the turn.
+    for fault, tries in (("unready", 1), ("before", 2), ("after", 1), ("before", 2)):
+        box.fake(lose_prompt=fault)
+        box.dispatch(code=2)
+        lines, starts = lines + tries, starts + 1
+        step = "restart-agent" if restart else "agent"
+        assert (box.row()["state"], box.row()["step"]) == ("starting", step), box.row()
+        for _ in range(2):
+            box.dispatch()
+        assert (prompts(), box.starts(place)) == (lines, starts), (fault, restart)
+        assert box.row()["state"] == "running"
+        agent = box.change_worker(place)
+        assert agent["completion_seq"] == 1, (fault, agent)
+        # A restart uses the other recovery.
+        state = read(box.root / "herdr.json")
+        state[place]["agents"].pop()
+        write(box.root / "herdr.json", state)
+        restart = True
+
+
+def stop_nameless(box, place):
+    """`wg host stop` stops the worker also after herdr dropped its name."""
+    box.coordinator()
+    box.dispatch()
+    box.change_worker(place, name=None)
+    box.wg("host", "stop", box.fixture.core, "a")
+    agents = read(box.root / "herdr.json")[place]["agents"]
+    assert all(agent["name"] == "wgc-0123456789" for agent in agents), agents
+
+
+def stop_claude(box):
+    """`wg host stop` stops a Claude worker on another machine."""
+    box.coordinator()
+    box.dispatch()
+    state = read(box.root / "herdr.json")
+    state["remote"]["agents"][0]["agent"] = "claude"
+    write(box.root / "herdr.json", state)
+    box.wg("host", "stop", box.fixture.core, "a")
+    assert not read(box.root / "herdr.json")["remote"]["agents"]
+
+
+def close_without_coordinator(box):
+    """The machine confirms a close also when the coordinator finished its turn or is gone."""
+    box.coordinator()
+    box.dispatch()
+    for agents in ("done", None):
+        state = read(box.root / "herdr.json")
+        if agents:
+            state["local"]["agents"][0]["agent_status"] = agents
+        else:
+            state["local"]["agents"] = []
+        write(box.root / "herdr.json", state)
+        box.link(down=True)
+        box.settle()
+        refused = box.wg("mail", "send", box.fixture.core, "a", "--subject", "Request", "--body-file", __file__, code=2)
+        assert "has not confirmed that job" in refused
+        box.link()
+        box.pass_()
+        box.send("Request", "Read the new draft.")
 
 
 def closed_offline(box):
@@ -1410,8 +1707,12 @@ def missing_worktree(box):
 SEQUENCE = (check_refusals, check_start, check_mail, check_restart, check_done, check_follow_up,
             check_interrupted, check_doctor, check_cleanup)
 PARTS = {part.__name__: (part,) for part in (
-    lost_start_reply, unreadable_outbox, cancelled_jobs, closed_offline, read_before_close, closed_unread, late_import,
+    lost_start_reply, unreadable_outbox, cancelled_jobs, closed_offline, read_before_close, closed_unread, late_import, dropped_name, stop_claude,
+    close_without_coordinator,
     restart_spec, base_checks, one_preparation, reserved_row, overlapping_dispatch, missing_worktree)} | {"sequence": SEQUENCE}
+for part in (replaced_worker, older_worker, older_worker_stop, lost_first_prompt, stop_nameless):
+    PARTS[part.__name__] = (partial(part, place="remote"),)
+    PARTS[f"{part.__name__}_here"] = (Machines.localize, partial(part, place="local"))
 
 PARTS["other_version"] = (other_version,)
 
@@ -1420,7 +1721,7 @@ def check(root, binary, settings, part):
     box = Machines(root, binary, settings)
     with patch.object(Handler, "do_POST", lambda h: box.service.post(h)):
         for step in (*PARTS[part], check_locks):
-            print(step.__name__, flush=True)
+            print(getattr(step, "__name__", part), flush=True)
             step(box)
     assert not box.service.errors, box.service.errors
 

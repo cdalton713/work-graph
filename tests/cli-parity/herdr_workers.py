@@ -81,7 +81,8 @@ def check(root, binary, settings, part):
         assert start[:5] == [NAME, "--kind", "codex", "--pane", PANE]
         assert f'projects={{{json.dumps(str(fixture.work))}={{trust_level="trusted"}}}}' in start
         assert "check_for_update_on_startup=false" in start
-        assert start[-2:] == ["--no-alt-screen", PROMPT]
+        assert start[-1] == "--no-alt-screen"
+        assert calls("agent", "prompt") == [[NAME, PROMPT]]
         first_job = show_job("Review the changes.")
         next_cmd = ("next", fixture.core, "--no-publish")
         dispatch = ("dispatch", fixture.core, "a", "--run")
@@ -195,7 +196,7 @@ def check(root, binary, settings, part):
             run(*claim)
             assert calls("agent", "start") == [start]
             assert "wait worker a EX-1" in run(*next_cmd)
-            assert calls("agent", "prompt") == [[NAME, "wg: new mail. Run wg mail read."]]
+            assert calls("agent", "prompt")[1:] == [[NAME, "wg: new mail. Run wg mail read."]]
             live_job = show_job("Use the live agent.")
             assert live_job != first_job
 

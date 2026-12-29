@@ -20,8 +20,10 @@ use std::{
 
 const NAME: &str = "herdr";
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// herdr reaches another machine through SSH, and a new connection can take more than 5 seconds.
+const REMOTE_READ_TIMEOUT: Duration = Duration::from_secs(20);
 mod sender;
-pub(crate) use sender::{RemoteWorker, diagnostics, remote_worker, run_sender, sender_health};
+pub(crate) use sender::{diagnostics, remote_worker, run_sender, sender_health};
 pub(super) const ENTRY: HostEntry = HostEntry {
     name: NAME,
     detect: || env::var_os("HERDR_ENV").is_some_and(|flag| flag == "1"),
@@ -113,6 +115,13 @@ impl Target {
         command
     }
 
+    fn read_timeout(&self) -> Duration {
+        match self {
+            Self::Session(_) => READ_TIMEOUT,
+            Self::Machine(_) => REMOTE_READ_TIMEOUT,
+        }
+    }
+
     fn wire(&self, args: &[&str], timeout: Duration, mutation: bool) -> Result<String> {
         let output = machine::capture(self.command().args(args), timeout).map_err(|error| {
             let detail = format!("herdr {} {}: {error}", args[0], args[1]);
@@ -152,7 +161,7 @@ impl Target {
     }
 
     fn read(&self, args: &[&str]) -> Result<Value> {
-        let result = self.json(args, READ_TIMEOUT, false);
+        let result = self.json(args, self.read_timeout(), false);
         match result {
             Err(Error::Rejected { code, reason }) if code != "agent_not_found" => {
                 Err(Error::Unavailable(reason))
@@ -173,7 +182,7 @@ impl Target {
     }
 
     fn invoke(&self, args: &[&str]) -> Result<Value> {
-        self.json(args, READ_TIMEOUT, true)
+        self.json(args, self.read_timeout(), true)
     }
 
     fn agent(&self, name: &str) -> Result<Option<Value>> {
@@ -204,7 +213,7 @@ impl Target {
     fn tail(&self, agent: &str, source: &str) -> Result<String> {
         self.wire(
             &["agent", "read", agent, "--source", source, "--lines", "40"],
-            READ_TIMEOUT,
+            self.read_timeout(),
             false,
         )
     }
@@ -221,6 +230,17 @@ struct Binding {
     workspace: Option<String>,
     tab: Option<String>,
     pane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<Identity>,
+}
+
+/// What herdr recorded of the agent when `wg` confirmed it. A terminal belongs to a pane, and the
+/// name goes away with an agent, so another agent in the pane has no name and can differ here.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct Identity {
+    terminal_id: String,
+    agent: String,
+    cwd: String,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -255,17 +275,118 @@ impl Binding {
         }
     }
 
+    /// The binding with the identity of the agent that the caller confirmed.
+    fn confirmed(&self, agent: &Value) -> Value {
+        let mut binding = self.clone();
+        binding.identity = Identity::deserialize(agent).ok();
+        binding.value()
+    }
+
     fn matches(&self, agent: &Value) -> bool {
         agent["name"] == self.name && agent["pane_id"].as_str() == self.pane.as_deref()
     }
+
+    /// Whether this agent is the confirmed one. herdr can drop the name of an agent that goes on:
+    /// then its whole identity must agree. An agent that herdr resumed has a new terminal.
+    fn is(&self, agent: &Value) -> bool {
+        let found = Identity::deserialize(agent).ok();
+        if self.matches(agent) {
+            return match (&self.identity, found) {
+                (None, _) => true,
+                (Some(own), Some(found)) => {
+                    own.terminal_id == found.terminal_id
+                        || (&own.agent, &own.cwd) == (&found.agent, &found.cwd)
+                }
+                (Some(_), None) => false,
+            };
+        }
+        agent["name"].is_null()
+            && agent["pane_id"].as_str() == self.pane.as_deref()
+            && self.identity.is_some()
+            && self.identity == found
+    }
+
+    /// The agent with this name, which the caller compares with `is`, or the confirmed agent
+    /// without its name.
+    fn find(&self, target: &Target) -> Result<Option<Value>> {
+        let named = target.agent(&self.name)?;
+        if named.is_some() || self.identity.is_none() {
+            return Ok(named);
+        }
+        Ok(target
+            .agent_list()?
+            .into_iter()
+            .find(|agent| agent["name"].is_null() && self.is(agent)))
+    }
+
+    /// herdr takes a name or a pane as the target of a command.
+    fn address<'a>(&'a self, agent: &'a Value) -> &'a str {
+        match agent["pane_id"].as_str() {
+            Some(pane) if agent["name"].is_null() => pane,
+            _ => &self.name,
+        }
+    }
 }
 
-pub(crate) fn worker_live(row: &Value) -> std::result::Result<bool, String> {
-    let result = (|| {
-        let binding = Binding::read(&row["binding"])?;
-        let agents = binding.target().agent_list()?;
-        Ok(agents.iter().any(|agent| binding.matches(agent)))
-    })();
+pub(crate) enum WorkerState {
+    /// The worker goes on. A row of an older release gets this identity.
+    Running(Option<Value>),
+    Exited,
+    /// The text gives the reason. No other worker may start.
+    Unknown(String),
+}
+
+/// Decide from a list of agents whether the worker of a run row goes on. The direct check, the
+/// saved list of another machine, and the wakes all use this.
+fn worker_in(row: &Value, agents: &[Value]) -> Result<WorkerState> {
+    let binding = Binding::read(&row["binding"])?;
+    if binding.identity.is_some() {
+        return Ok(if agents.iter().any(|agent| binding.is(agent)) {
+            WorkerState::Running(None)
+        } else {
+            WorkerState::Exited
+        });
+    }
+    // An older release saved no identity, but the row gives the agent kind and the worktree. The
+    // row of an interrupted start has no pane: then only the name shows the worker.
+    let target = binding.target();
+    let mut path = PathBuf::from(row["path"].as_str().unwrap_or_default());
+    if matches!(target, Target::Session(_)) {
+        path = path.canonicalize().unwrap_or(path);
+    }
+    let here = |agent: &Value| cwd_matches(&target, &agent["cwd"], &path);
+    let in_pane = |agent: &Value| match &binding.pane {
+        Some(pane) => agent["pane_id"] == pane.as_str(),
+        None => here(agent),
+    };
+    let found: Vec<_> = agents
+        .iter()
+        .filter(|agent| in_pane(agent) || agent["name"] == binding.name)
+        .collect();
+    if found.is_empty() {
+        return Ok(WorkerState::Exited);
+    }
+    if let [agent] = found[..]
+        && in_pane(agent)
+        && (agent["name"] == binding.name || agent["name"].is_null() && binding.pane.is_some())
+        && agent["agent"] == row["agent"]
+        && here(agent)
+        && let Ok(identity) = Identity::deserialize(agent)
+    {
+        return Ok(WorkerState::Running(
+            binding.pane.is_some().then(|| json!(identity)),
+        ));
+    }
+    Ok(WorkerState::Unknown(format!(
+        "herdr pane {} has an agent that is possibly not the worker: look at it, and close it if it is not",
+        found[0]["pane_id"].as_str().unwrap_or_default()
+    )))
+}
+
+pub(crate) fn worker_state(row: &Value) -> std::result::Result<WorkerState, String> {
+    let result = Binding::read(&row["binding"])
+        .and_then(|binding| binding.target().agent_list())
+        .and_then(|agents| worker_in(row, &agents));
     Error::outcome(result)
         .into_result()
         .map_err(|error| error.to_string())
@@ -283,6 +404,20 @@ pub(crate) fn worker_restarted(
         .map_err(|error| error.to_string())
 }
 
+/// Send the first prompt to the agent of a start that lost its reply, unless it had a turn.
+pub(crate) fn worker_first_prompt(
+    binding: &Value,
+    prompt: &str,
+) -> std::result::Result<(), String> {
+    Error::outcome(
+        Binding::read(binding).and_then(|binding| {
+            startup::send_first_prompt(&binding.target(), &binding, prompt, None)
+        }),
+    )
+    .into_result()
+    .map_err(|error| error.to_string())
+}
+
 fn state(agent: &Value) -> Result<&str> {
     let state = field(agent, "agent_status")?;
     match state {
@@ -295,6 +430,12 @@ fn state(agent: &Value) -> Result<&str> {
 
 fn ready(agent: &Value) -> bool {
     inactive(agent) && agent["interactive_ready"] == true
+}
+
+/// herdr says nothing about readiness after it dropped a name. A completed turn shows it.
+fn worker_ready(agent: &Value) -> bool {
+    ready(agent)
+        || (agent["name"].is_null() && inactive(agent) && !agent["completion_seq"].is_null())
 }
 
 fn inactive(agent: &Value) -> bool {
@@ -638,6 +779,19 @@ impl Host for Herdr {
         })())
     }
 
+    fn worker_binding(&self, row: &Value) -> std::result::Result<Option<Value>, String> {
+        let mut binding = row["binding"].clone();
+        if binding["identity"].is_null() {
+            match worker_state(row)? {
+                WorkerState::Running(Some(identity)) => binding["identity"] = identity,
+                WorkerState::Running(None) => (),
+                WorkerState::Exited => return Ok(None),
+                WorkerState::Unknown(reason) => return Err(reason),
+            }
+        }
+        Ok(Some(binding))
+    }
+
     fn trust_worker(&self, kind: &str, path: &Path) -> std::result::Result<(), String> {
         super::fill::trust::arguments(kind, path, None).map(|_| ())
     }
@@ -702,9 +856,8 @@ impl Host for Herdr {
         Error::outcome((|| {
             let binding = Binding::read(row)?;
             let agent = binding
-                .target()
-                .agent(&binding.name)?
-                .filter(|agent| binding.matches(agent))
+                .find(&binding.target())?
+                .filter(|agent| binding.is(agent))
                 .ok_or_else(|| {
                     Error::Refused("the expected herdr agent is not in its pane".into())
                 })?;
@@ -713,22 +866,20 @@ impl Host for Herdr {
     }
 
     fn ready_for_input(&self, row: &Value) -> bool {
-        matches!(self.agent_state(row), Outcome::Done(agent) if ready(&agent))
+        matches!(self.agent_state(row), Outcome::Done(agent) if worker_ready(&agent))
     }
 
     fn prompt(&self, row: &Value, line: &str) -> Outcome<()> {
         Error::outcome((|| {
             let binding = Binding::read(row)?;
             let target = binding.target();
-            if !target
-                .agent(&binding.name)?
-                .is_some_and(|agent| binding.matches(&agent) && ready(&agent))
-            {
-                return Err(Error::Refused(
-                    "the expected herdr agent is not ready for input".into(),
-                ));
-            }
-            target.invoke(&["agent", "prompt", &binding.name, line])?;
+            let agent = binding
+                .find(&target)?
+                .filter(|agent| binding.is(agent) && worker_ready(agent))
+                .ok_or_else(|| {
+                    Error::Refused("the expected herdr agent is not ready for input".into())
+                })?;
+            target.invoke(&["agent", "prompt", binding.address(&agent), line])?;
             Ok(())
         })())
     }

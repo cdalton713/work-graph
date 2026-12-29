@@ -60,6 +60,7 @@ pub(in crate::host::herdr) fn recoverable_launch_ms(
         workspace: Some(workspace.into()),
         tab: Some(tab),
         pane: Some(pane),
+        identity: None,
     };
     let coordinator = Coordinator {
         target,
@@ -429,7 +430,7 @@ impl<'a> Coordinator<'a> {
     }
 }
 
-fn reason(error: &Error) -> &str {
+pub(super) fn reason(error: &Error) -> &str {
     match error {
         Error::Refused(reason)
         | Error::Rejected { reason, .. }

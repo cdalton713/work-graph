@@ -4,7 +4,7 @@ use std::time::Instant;
 
 pub(super) mod coordinator;
 pub(super) mod setup;
-use coordinator::Coordinator;
+use coordinator::{Coordinator, reason};
 
 const CLAUDE_INTERRUPT_DELAY: Duration = Duration::from_millis(300);
 
@@ -12,6 +12,8 @@ const CLAUDE_INTERRUPT_DELAY: Duration = Duration::from_millis(300);
 /// The request adds a worktree path, agent kind, arguments, and optional first prompt.
 pub(super) fn start(request: &Value) -> Result<Value> {
     let mut binding = Binding::read(request)?;
+    // Only the agent that this start confirms counts.
+    binding.identity = None;
     let target = binding.target();
     let kind = request["agent"].as_str().unwrap_or_default();
     if super::super::shared_agent_kind(kind).is_none() {
@@ -151,13 +153,6 @@ pub(super) fn start(request: &Value) -> Result<Value> {
                 command.extend(["-c", "check_for_update_on_startup=false"]);
             }
             command.extend(config.agent_args(kind).iter().map(String::as_str));
-            // A long first prompt keeps Claude working past the start limit, and
-            // herdr then drops the name. A coordinator gets it after readiness.
-            if let Some(prompt) = request["prompt"].as_str()
-                && coordinator.is_none()
-            {
-                command.push(prompt);
-            }
             confirm_empty(&target, &pane)?;
             launched.replace(Some(None));
             let reply = target.json(&command, Duration::from_secs(65), true);
@@ -226,6 +221,9 @@ pub(super) fn start(request: &Value) -> Result<Value> {
                     .send_first_prompt(prompt, terminal)
                     .map(|()| binding)
             }),
+        (None, Some(prompt)) => result.and_then(|value| {
+            send_first_prompt(&target, &binding, prompt, launched.as_ref()).map(|()| value)
+        }),
         _ => result,
     };
     let lost_name = result
@@ -235,6 +233,47 @@ pub(super) fn start(request: &Value) -> Result<Value> {
         Some(coordinator) => coordinator.finish(result, recovered || lost_name, launched.is_some()),
         None => result,
     }
+}
+
+/// An agent gets its first prompt after readiness, not with `agent start`. A first turn that is
+/// longer than the start limit makes herdr drop the name, and `wg` then finds no agent.
+/// `launched` has the terminal of the agent that this call started, if herdr named it. An agent
+/// from an interrupted start gets the prompt too, unless it already had a turn.
+pub(super) fn send_first_prompt(
+    target: &Target,
+    binding: &Binding,
+    prompt: &str,
+    launched: Option<&Option<String>>,
+) -> Result<()> {
+    let unsent = |detail: &str| {
+        Error::Unconfirmed(
+            format!("agent step: the first prompt was not sent ({detail})"),
+            Some(binding.name.clone()),
+        )
+    };
+    let agent = target
+        .agent(&binding.name)
+        .map_err(|error| unsent(reason(&error)))?
+        .filter(|agent| {
+            binding.matches(agent)
+                && launched
+                    .and_then(Option::as_deref)
+                    .is_none_or(|terminal| agent["terminal_id"] == terminal)
+        })
+        .ok_or_else(|| unsent("the launched agent is no longer in its pane"))?;
+    // herdr counts the completed turns of an agent, but shows no count during a turn.
+    if launched.is_none()
+        && (agent["agent_status"] == "working" || !agent["completion_seq"].is_null())
+    {
+        return Ok(());
+    }
+    if !ready(&agent) {
+        return Err(unsent("the agent is not ready for input"));
+    }
+    target
+        .invoke(&["agent", "prompt", &binding.name, prompt])
+        .map(|_| ())
+        .map_err(|error| unsent(reason(&error)))
 }
 
 fn stop_finished_health(
@@ -289,13 +328,13 @@ fn repeat_claude_interrupt(
     }
     let terminal = field(agent, "terminal_id")?;
     thread::sleep(CLAUDE_INTERRUPT_DELAY);
-    if let Some(current) = target.agent(&binding.name)?
-        && binding.matches(&current)
+    if let Some(current) = binding.find(target)?
+        && binding.is(&current)
         && current["agent"] == "claude"
         && current["terminal_id"] == terminal
         && eligible(&current)
     {
-        target.invoke(&["agent", "send-keys", &binding.name, "ctrl+c"])?;
+        target.invoke(&["agent", "send-keys", binding.address(&current), "ctrl+c"])?;
     }
     Ok(())
 }
@@ -337,7 +376,7 @@ pub(super) fn restarted(row: &Value, job: &str, finished: bool) -> Result<Option
     binding.tab = Some(tab.into());
     binding.pane = Some(pane.into());
     if finished {
-        return Ok(Some(binding.value()));
+        return Ok(Some(binding.confirmed(&agent)));
     }
     existing(&target, &binding, &agent).map(Some)
 }
@@ -365,7 +404,7 @@ fn recovery_location(
                 return Ok(Some((tab.clone(), pane.clone())));
             }
             if !pane_has_agent(target, pane)? {
-                match shell(target, pane, cwd, READ_TIMEOUT) {
+                match shell(target, pane, cwd, target.read_timeout()) {
                     Ok(true) => return Ok(Some((tab.clone(), pane.clone()))),
                     Ok(false) | Err(Error::Refused(_)) => (),
                     Err(error) => return Err(error),
@@ -458,7 +497,7 @@ fn wait_shell(target: &Target, pane: &str, cwd: &str, wait: Duration) -> Result<
                 "agent step: pane {pane} did not return to its shell"
             )));
         }
-        if shell(target, pane, cwd, left.min(READ_TIMEOUT))? {
+        if shell(target, pane, cwd, left.min(target.read_timeout()))? {
             return Ok(());
         }
         thread::sleep(Duration::from_secs(1).min(until.saturating_duration_since(Instant::now())));
@@ -505,7 +544,26 @@ fn existing(target: &Target, binding: &Binding, agent: &Value) -> Result<Value> 
             "herdr agent startup is pending".into(),
             Some(binding.name.clone()),
         )),
-        _ => Ok(binding.value()),
+        _ => Ok(binding.confirmed(agent)),
+    }
+}
+
+fn asks_for_trust(kind: &str, screen: &str) -> bool {
+    match kind {
+        // Claude Code 2.1.358 has the second text.
+        "claude" => [
+            "Is this a project you created or one you trust",
+            "Trust this repository?",
+        ]
+        .iter()
+        .any(|question| screen.contains(question)),
+        "codex" => {
+            screen.contains("Do you trust the contents of this directory")
+                || (screen.contains("Folder access")
+                    && screen.contains("Trust this folder?")
+                    && screen.contains("Back to Agent Command Center"))
+        }
+        _ => false,
     }
 }
 
@@ -532,16 +590,7 @@ fn retry_trust(
         return existing(target, binding, &agent);
     }
     let screen = target.tail(&binding.name, "detection")?;
-    let trusted_dialog = match kind {
-        "claude" => screen.contains("Is this a project you created or one you trust"),
-        "codex" => {
-            screen.contains("Do you trust the contents of this directory")
-                || (screen.contains("Folder access")
-                    && screen.contains("Trust this folder?")
-                    && screen.contains("Back to Agent Command Center"))
-        }
-        _ => false,
-    };
+    let trusted_dialog = asks_for_trust(kind, &screen);
     let refused = || Error::Refused(format!("agent step: {} is blocked\n{screen}", binding.name));
     if !trusted_dialog || agent["agent_status"] != "blocked" {
         return Err(refused());
@@ -556,7 +605,7 @@ fn retry_trust(
         if wait.is_zero() {
             return Err(refused());
         }
-        let at_shell = shell(target, pane, cwd, wait.min(READ_TIMEOUT))?;
+        let at_shell = shell(target, pane, cwd, wait.min(target.read_timeout()))?;
         let agent = target.agent(&binding.name)?;
         if !at_shell
             && coordinator
@@ -595,7 +644,7 @@ fn retry_trust(
 
 pub(super) fn stop(mut binding: Binding) -> Result<()> {
     let target = binding.target();
-    let Some(mut agent) = target.agent(&binding.name)? else {
+    let Some(mut agent) = binding.find(&target)? else {
         return Ok(());
     };
     if binding.pane.is_none()
@@ -605,15 +654,33 @@ pub(super) fn stop(mut binding: Binding) -> Result<()> {
         binding.pane = Some(pane);
     }
     for _ in 0..4 {
-        if !binding.matches(&agent) {
+        if !binding.is(&agent) {
             return Err(Error::Refused(
-                "the herdr agent name belongs to another pane".into(),
+                "the herdr agent name belongs to another agent".into(),
             ));
         }
-        let sent = target.invoke(&["agent", "send-keys", &binding.name, "ctrl+c"]);
-        let sent = sent.and_then(|_| repeat_claude_interrupt(&target, &binding, &agent, |_| true));
+        let address = binding.address(&agent);
+        let interrupt = ["agent", "send-keys", address, "ctrl+c", "ctrl+c"];
+        let sent = if binding.machine.is_some() && agent["agent"] == "claude" {
+            // Claude exits on a second key that comes soon. A second call to another machine is
+            // too late.
+            target.invoke(&interrupt).map(|_| ())
+        } else {
+            target
+                .invoke(&interrupt[..4])
+                .and_then(|_| repeat_claude_interrupt(&target, &binding, &agent, |_| true))
+        };
         thread::sleep(Duration::from_secs(2));
-        let Some(current) = target.agent(&binding.name)? else {
+        let Some(current) = binding.find(&target)? else {
+            // An agent in the pane can still be this one, in a state that herdr shows differently.
+            let pane = binding.pane.as_deref().or(agent["pane_id"].as_str());
+            if target
+                .agent_list()?
+                .iter()
+                .any(|other| other["pane_id"].as_str() == pane)
+            {
+                break;
+            }
             return Ok(());
         };
         sent?;
@@ -623,4 +690,21 @@ pub(super) fn stop(mut binding: Binding) -> Result<()> {
         "stop_unknown: herdr still lists the agent".into(),
         Some(binding.name),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asks_for_trust;
+
+    #[test]
+    fn both_trust_questions_of_claude_are_known() {
+        for screen in [
+            " Is this a project you created or one you trust? (Like your own code)",
+            " Trust this repository?\n\n /code/app\n Opened from /code/app-00\n",
+        ] {
+            assert!(asks_for_trust("claude", screen));
+        }
+        assert!(!asks_for_trust("claude", " Allow the proposed command?"));
+        assert!(!asks_for_trust("codex", " Trust this repository?"));
+    }
 }

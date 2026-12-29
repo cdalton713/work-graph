@@ -326,7 +326,13 @@ fn visit(
     Ok(Contact {
         agents: agents
             .iter()
-            .map(|agent| json!([agent["name"], agent["pane_id"]]))
+            .map(|agent| {
+                let fields = ["name", "pane_id", "terminal_id", "agent", "cwd"];
+                fields
+                    .map(|name| (name, agent[name].clone()))
+                    .into_iter()
+                    .collect::<Value>()
+            })
             .collect(),
         failures,
     })
@@ -342,7 +348,7 @@ fn record_contact(state: &mut Value, label: &str, result: std::result::Result<Co
                 worktrees[path] = json!({"stage":failure.stage,"error":failure.error});
             }
             *entry = json!({
-                "contact": Utc::now().to_rfc3339(), "agents": contact.agents, "worktrees": worktrees,
+                "contact": Utc::now().to_rfc3339(), "workers": contact.agents, "worktrees": worktrees,
             });
         }
         Err(failure) => {
@@ -426,15 +432,17 @@ pub(crate) fn remote_worker(row: &Value) -> Option<RemoteWorker> {
         ))
     } else if age.is_none_or(|age| age > 120) || contact < time(&row["started_at"]) {
         RemoteWorker::Unknown(format!("machine {label}: {seen}"))
-    } else if entry["agents"].as_array().is_some_and(|agents| {
-        // herdr can drop the name of an agent that goes on.
-        [&row["binding"]["agent_name"], &Value::Null]
-            .iter()
-            .any(|name| agents.contains(&json!([name, row["binding"]["pane"]])))
-    }) {
-        RemoteWorker::Running
+    } else if let (Some(agents), Ok(binding)) =
+        (entry["workers"].as_array(), Binding::read(&row["binding"]))
+    {
+        if agents.iter().any(|agent| binding.is(agent)) {
+            RemoteWorker::Running
+        } else {
+            RemoteWorker::Exited
+        }
     } else {
-        RemoteWorker::Exited
+        // The sender of an older release saved less.
+        RemoteWorker::Unknown(format!("machine {label}: its agents are not known; {seen}"))
     })
 }
 

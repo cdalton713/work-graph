@@ -14,7 +14,8 @@ pub(crate) use herdr::{
 };
 pub(crate) use herdr::{herdr_live_health_paths, herdr_recoverable_launch_ms};
 pub(crate) use herdr::{
-    worker_live as herdr_worker_live, worker_restarted as herdr_worker_restarted,
+    worker_first_prompt as herdr_worker_first_prompt, worker_live as herdr_worker_live,
+    worker_restarted as herdr_worker_restarted,
 };
 
 pub(crate) enum SenderHealth {

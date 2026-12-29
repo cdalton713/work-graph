@@ -60,6 +60,7 @@ pub(in crate::host::herdr) fn recoverable_launch_ms(
         workspace: Some(workspace.into()),
         tab: Some(tab),
         pane: Some(pane),
+        identity: None,
     };
     let coordinator = Coordinator {
         target,

@@ -12,6 +12,8 @@ const CLAUDE_INTERRUPT_DELAY: Duration = Duration::from_millis(300);
 /// The request adds a worktree path, agent kind, arguments, and optional first prompt.
 pub(super) fn start(request: &Value) -> Result<Value> {
     let mut binding = Binding::read(request)?;
+    // Only the agent that this start confirms counts.
+    binding.identity = None;
     let target = binding.target();
     let kind = request["agent"].as_str().unwrap_or_default();
     if super::super::shared_agent_kind(kind).is_none() {
@@ -237,7 +239,7 @@ pub(super) fn start(request: &Value) -> Result<Value> {
 /// longer than the start limit makes herdr drop the name, and `wg` then finds no agent.
 /// `launched` has the terminal of the agent that this call started, if herdr named it. An agent
 /// from an interrupted start gets the prompt too, unless it already had a turn.
-fn send_first_prompt(
+pub(super) fn send_first_prompt(
     target: &Target,
     binding: &Binding,
     prompt: &str,
@@ -259,8 +261,10 @@ fn send_first_prompt(
                     .is_none_or(|terminal| agent["terminal_id"] == terminal)
         })
         .ok_or_else(|| unsent("the launched agent is no longer in its pane"))?;
-    // herdr counts the completed turns of an agent.
-    if launched.is_none() && !(ready(&agent) && agent["completion_seq"].is_null()) {
+    // herdr counts the completed turns of an agent, but shows no count during a turn.
+    if launched.is_none()
+        && (agent["agent_status"] == "working" || !agent["completion_seq"].is_null())
+    {
         return Ok(());
     }
     if !ready(&agent) {
@@ -324,13 +328,13 @@ fn repeat_claude_interrupt(
     }
     let terminal = field(agent, "terminal_id")?;
     thread::sleep(CLAUDE_INTERRUPT_DELAY);
-    if let Some(current) = target.agent(&binding.name)?
-        && binding.matches(&current)
+    if let Some(current) = binding.find(target)?
+        && binding.is(&current)
         && current["agent"] == "claude"
         && current["terminal_id"] == terminal
         && eligible(&current)
     {
-        target.invoke(&["agent", "send-keys", &binding.name, "ctrl+c"])?;
+        target.invoke(&["agent", "send-keys", binding.address(&current), "ctrl+c"])?;
     }
     Ok(())
 }
@@ -372,7 +376,7 @@ pub(super) fn restarted(row: &Value, job: &str, finished: bool) -> Result<Option
     binding.tab = Some(tab.into());
     binding.pane = Some(pane.into());
     if finished {
-        return Ok(Some(binding.value()));
+        return Ok(Some(binding.confirmed(&agent)));
     }
     existing(&target, &binding, &agent).map(Some)
 }
@@ -540,7 +544,7 @@ fn existing(target: &Target, binding: &Binding, agent: &Value) -> Result<Value> 
             "herdr agent startup is pending".into(),
             Some(binding.name.clone()),
         )),
-        _ => Ok(binding.value()),
+        _ => Ok(binding.confirmed(agent)),
     }
 }
 
@@ -640,7 +644,7 @@ fn retry_trust(
 
 pub(super) fn stop(mut binding: Binding) -> Result<()> {
     let target = binding.target();
-    let Some(mut agent) = target.agent(&binding.name)? else {
+    let Some(mut agent) = binding.find(&target)? else {
         return Ok(());
     };
     if binding.pane.is_none()
@@ -650,12 +654,13 @@ pub(super) fn stop(mut binding: Binding) -> Result<()> {
         binding.pane = Some(pane);
     }
     for _ in 0..4 {
-        if !binding.matches(&agent) {
+        if !binding.is(&agent) {
             return Err(Error::Refused(
-                "the herdr agent name belongs to another pane".into(),
+                "the herdr agent name belongs to another agent".into(),
             ));
         }
-        let interrupt = ["agent", "send-keys", &binding.name, "ctrl+c", "ctrl+c"];
+        let address = binding.address(&agent);
+        let interrupt = ["agent", "send-keys", address, "ctrl+c", "ctrl+c"];
         let sent = if binding.machine.is_some() && agent["agent"] == "claude" {
             // Claude exits on a second key that comes soon. A second call to another machine is
             // too late.
@@ -666,7 +671,7 @@ pub(super) fn stop(mut binding: Binding) -> Result<()> {
                 .and_then(|_| repeat_claude_interrupt(&target, &binding, &agent, |_| true))
         };
         thread::sleep(Duration::from_secs(2));
-        let Some(current) = target.agent(&binding.name)? else {
+        let Some(current) = binding.find(&target)? else {
             return Ok(());
         };
         sent?;

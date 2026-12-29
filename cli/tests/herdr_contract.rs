@@ -43,6 +43,24 @@ fn a_remote_worker_whose_name_herdr_dropped_still_runs() {
 }
 
 #[test]
+fn another_agent_in_the_pane_of_a_worker_is_not_the_worker() {
+    herdr_remote("replaced_worker");
+    herdr_remote("replaced_worker_here");
+}
+
+#[test]
+fn a_dispatch_after_a_lost_reply_sends_the_first_prompt_one_time() {
+    herdr_remote("lost_first_prompt");
+    herdr_remote("lost_first_prompt_here");
+}
+
+#[test]
+fn a_worker_whose_name_herdr_dropped_stops() {
+    herdr_remote("stop_nameless");
+    herdr_remote("stop_nameless_here");
+}
+
+#[test]
 fn a_claude_worker_on_another_machine_stops() {
     herdr_remote("stop_claude");
 }

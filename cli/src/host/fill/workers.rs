@@ -446,6 +446,7 @@ fn recover_start(ctx: &Context<'_>, key: &str, command: &str, row: &Value) -> Re
     let Some(binding) = live else {
         return Ok(false);
     };
+    host::herdr_worker_first_prompt(&binding, FIRST_PROMPT)?;
     settle_start(ctx, key, command, row, Some(binding), None)?;
     Ok(true)
 }
@@ -572,6 +573,7 @@ fn restart_if_dead(
     }
     drop(lock);
     if let Some(binding) = restarted {
+        host::herdr_worker_first_prompt(&binding, FIRST_PROMPT)?;
         settle_start(ctx, key, command, &reserved, Some(binding), Some(&id))?;
         return Ok(true);
     }

@@ -230,6 +230,17 @@ struct Binding {
     workspace: Option<String>,
     tab: Option<String>,
     pane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<Identity>,
+}
+
+/// What herdr recorded of the agent when `wg` confirmed it. A terminal belongs to a pane, and the
+/// name goes away with an agent, so another agent in the pane has no name and can differ here.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct Identity {
+    terminal_id: String,
+    agent: String,
+    cwd: String,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -264,14 +275,56 @@ impl Binding {
         }
     }
 
+    /// The binding with the identity of the agent that the caller confirmed.
+    fn confirmed(&self, agent: &Value) -> Value {
+        let mut binding = self.clone();
+        binding.identity = Identity::deserialize(agent).ok();
+        binding.value()
+    }
+
     fn matches(&self, agent: &Value) -> bool {
         agent["name"] == self.name && agent["pane_id"].as_str() == self.pane.as_deref()
     }
 
-    /// Whether the worker can still run: herdr can drop the name of an agent that goes on.
-    fn occupied_by(&self, agent: &Value) -> bool {
-        (agent["name"].is_null() || agent["name"] == self.name)
+    /// Whether this agent is the confirmed one. herdr can drop the name of an agent that goes on:
+    /// then its whole identity must agree. An agent that herdr resumed has a new terminal.
+    fn is(&self, agent: &Value) -> bool {
+        let found = Identity::deserialize(agent).ok();
+        if self.matches(agent) {
+            return match (&self.identity, found) {
+                (None, _) => true,
+                (Some(own), Some(found)) => {
+                    own.terminal_id == found.terminal_id
+                        || (&own.agent, &own.cwd) == (&found.agent, &found.cwd)
+                }
+                (Some(_), None) => false,
+            };
+        }
+        agent["name"].is_null()
             && agent["pane_id"].as_str() == self.pane.as_deref()
+            && self.identity.is_some()
+            && self.identity == found
+    }
+
+    /// The agent with this name, which the caller compares with `is`, or the confirmed agent
+    /// without its name.
+    fn find(&self, target: &Target) -> Result<Option<Value>> {
+        let named = target.agent(&self.name)?;
+        if named.is_some() || self.identity.is_none() {
+            return Ok(named);
+        }
+        Ok(target
+            .agent_list()?
+            .into_iter()
+            .find(|agent| agent["name"].is_null() && self.is(agent)))
+    }
+
+    /// herdr takes a name or a pane as the target of a command.
+    fn address<'a>(&'a self, agent: &'a Value) -> &'a str {
+        match agent["pane_id"].as_str() {
+            Some(pane) if agent["name"].is_null() => pane,
+            _ => &self.name,
+        }
     }
 }
 
@@ -279,7 +332,7 @@ pub(crate) fn worker_live(row: &Value) -> std::result::Result<bool, String> {
     let result = (|| {
         let binding = Binding::read(&row["binding"])?;
         let agents = binding.target().agent_list()?;
-        Ok(agents.iter().any(|agent| binding.occupied_by(agent)))
+        Ok(agents.iter().any(|agent| binding.is(agent)))
     })();
     Error::outcome(result)
         .into_result()
@@ -298,6 +351,20 @@ pub(crate) fn worker_restarted(
         .map_err(|error| error.to_string())
 }
 
+/// Send the first prompt to the agent of a start that lost its reply, unless it had a turn.
+pub(crate) fn worker_first_prompt(
+    binding: &Value,
+    prompt: &str,
+) -> std::result::Result<(), String> {
+    Error::outcome(
+        Binding::read(binding).and_then(|binding| {
+            startup::send_first_prompt(&binding.target(), &binding, prompt, None)
+        }),
+    )
+    .into_result()
+    .map_err(|error| error.to_string())
+}
+
 fn state(agent: &Value) -> Result<&str> {
     let state = field(agent, "agent_status")?;
     match state {
@@ -310,6 +377,12 @@ fn state(agent: &Value) -> Result<&str> {
 
 fn ready(agent: &Value) -> bool {
     inactive(agent) && agent["interactive_ready"] == true
+}
+
+/// herdr says nothing about readiness after it dropped a name. A completed turn shows it.
+fn worker_ready(agent: &Value) -> bool {
+    ready(agent)
+        || (agent["name"].is_null() && inactive(agent) && !agent["completion_seq"].is_null())
 }
 
 fn inactive(agent: &Value) -> bool {
@@ -717,9 +790,8 @@ impl Host for Herdr {
         Error::outcome((|| {
             let binding = Binding::read(row)?;
             let agent = binding
-                .target()
-                .agent(&binding.name)?
-                .filter(|agent| binding.matches(agent))
+                .find(&binding.target())?
+                .filter(|agent| binding.is(agent))
                 .ok_or_else(|| {
                     Error::Refused("the expected herdr agent is not in its pane".into())
                 })?;
@@ -728,22 +800,20 @@ impl Host for Herdr {
     }
 
     fn ready_for_input(&self, row: &Value) -> bool {
-        matches!(self.agent_state(row), Outcome::Done(agent) if ready(&agent))
+        matches!(self.agent_state(row), Outcome::Done(agent) if worker_ready(&agent))
     }
 
     fn prompt(&self, row: &Value, line: &str) -> Outcome<()> {
         Error::outcome((|| {
             let binding = Binding::read(row)?;
             let target = binding.target();
-            if !target
-                .agent(&binding.name)?
-                .is_some_and(|agent| binding.matches(&agent) && ready(&agent))
-            {
-                return Err(Error::Refused(
-                    "the expected herdr agent is not ready for input".into(),
-                ));
-            }
-            target.invoke(&["agent", "prompt", &binding.name, line])?;
+            let agent = binding
+                .find(&target)?
+                .filter(|agent| binding.is(agent) && worker_ready(agent))
+                .ok_or_else(|| {
+                    Error::Refused("the expected herdr agent is not ready for input".into())
+                })?;
+            target.invoke(&["agent", "prompt", binding.address(&agent), line])?;
             Ok(())
         })())
     }

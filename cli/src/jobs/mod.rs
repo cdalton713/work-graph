@@ -50,6 +50,10 @@ enum Job {
         work_file: Option<PathBuf>,
         #[arg(long)]
         mail: Option<String>,
+        /// Give the worker this job although its machine did not confirm that an earlier job is
+        /// closed. The worker can still do that job.
+        #[arg(long)]
+        unconfirmed: bool,
     },
     Started {
         dir: PathBuf,
@@ -68,10 +72,6 @@ enum Job {
         worktree: Option<PathBuf>,
         #[arg(long, conflicts_with = "dispatch")]
         mail: Option<String>,
-        /// Close a job although its delivery to another machine is not confirmed. Its worker can
-        /// still do the job.
-        #[arg(long, requires = "failed")]
-        unconfirmed: bool,
     },
     Verify {
         dir: PathBuf,
@@ -168,6 +168,7 @@ fn execute(job: Job) -> Result<u8, String> {
             takeover,
             work_file,
             mail,
+            unconfirmed,
             ..
         } => launch::claim(
             &ctx,
@@ -179,6 +180,7 @@ fn execute(job: Job) -> Result<u8, String> {
             launch::ClaimInput {
                 work: work_file.as_deref(),
                 mail: mail.as_deref(),
+                unconfirmed: *unconfirmed,
             },
         ),
         Job::Started { key, fields, .. } => lifecycle::started(&ctx, key, fields),
@@ -188,7 +190,6 @@ fn execute(job: Job) -> Result<u8, String> {
             failed,
             worktree,
             mail,
-            unconfirmed,
             ..
         } => lifecycle::done(
             &ctx,
@@ -197,7 +198,6 @@ fn execute(job: Job) -> Result<u8, String> {
             failed.as_deref(),
             worktree.as_deref(),
             mail.as_deref(),
-            *unconfirmed,
         ),
         Job::Verify { key, .. } => verify::run(&ctx, key, Path::new(".")),
         Job::Base { phase, .. } => base::run(dir, &install, &plan, phase.as_deref()),

@@ -51,6 +51,7 @@
     "--model",
     "--send",
     "--takeover",
+    "--unconfirmed",
     "--work-file",
     "-h"
   ],
@@ -88,7 +89,6 @@
     "--failed",
     "--help",
     "--mail",
-    "--unconfirmed",
     "--worktree",
     "-h"
   ],

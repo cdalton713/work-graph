@@ -648,7 +648,13 @@ fn queue_follow_up(
     ctx.change_reserved(key, "claim", &saved, |row| row["mail_job"] = json!(id))
 }
 
-pub(crate) fn send_follow_up(dir: &Path, key: &str, subject: &str, body: &Path) -> Result<()> {
+pub(crate) fn send_follow_up(
+    dir: &Path,
+    key: &str,
+    subject: &str,
+    body: &Path,
+    unconfirmed: bool,
+) -> Result<()> {
     let install = crate::linear::Installation::load()?;
     let plan = install.config.load_plan(dir).map_err(|e| e.to_string())?;
     let ctx = Context::new(dir, &install, &plan);
@@ -679,7 +685,7 @@ pub(crate) fn send_follow_up(dir: &Path, key: &str, subject: &str, body: &Path) 
     use std::io::Write;
     writeln!(spec, "# {subject}\n\n{body}").map_err(|e| e.to_string())?;
     if !pending {
-        remote::check_delivery(&ctx, key, row, false)?;
+        remote::check_new_work(&ctx, key, row, unconfirmed)?;
         ctx.change(key, "claim", |r| {
             r["step"] = json!("mail-send");
             r["state"] = json!("starting");

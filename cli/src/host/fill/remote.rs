@@ -512,7 +512,7 @@ pub(in crate::host) fn exchange(
 
 enum Item {
     Closed(BTreeSet<String>),
-    Mail { id: String, job: bool },
+    Mail(String),
 }
 
 impl Item {
@@ -522,15 +522,18 @@ impl Item {
         let _lock = coordinator.lock()?;
         match self {
             Self::Closed(jobs) => {
-                confirmation(replies, &route.path, prepare::CLOSED)?;
+                let reply = confirmation(replies, &route.path, prepare::CLOSED)?;
+                for job in reply["read"].as_array().into_iter().flatten() {
+                    eprintln!(
+                        "warn mail: {}: the worker had read job {} before it was closed, and can still do it",
+                        route.path,
+                        job.as_str().unwrap_or("-")
+                    );
+                }
                 coordinator.record_closed(&route.dispatch, jobs)
             }
-            Self::Mail { id, job } => {
-                let confirmed = confirmation(replies, &route.path, id);
-                if *job && replies.contains_key(&(route.path.clone(), id.clone())) {
-                    coordinator.import_answered(id)?;
-                }
-                confirmed?;
+            Self::Mail(id) => {
+                confirmation(replies, &route.path, id)?;
                 coordinator.mark_sent(id)
             }
         }
@@ -540,18 +543,12 @@ impl Item {
 /// The import lines for one worker: first which of its jobs are closed, then its mail. Read the
 /// row and the outbox again for each call. An answered job needs no delivery.
 ///
-/// A job goes out only under the job lock, and with a mark until the machine answers. `wg done`
-/// and the next job wait for that answer. So no job can close while its import is open.
+/// A job can close while its import runs. Then the next call closes it on the machine, and
+/// `check_new_work` keeps other work from the worker until the machine confirms that.
 fn outgoing(route: &Route) -> Result<Vec<(Value, Item)>> {
     let coordinator = Mailbox::at(&route.effort);
     let _lock = coordinator.lock()?;
     let (queued, problems) = coordinator.queued(COORDINATOR, &route.dispatch)?;
-    // Another command can hold this lock for a long time. The job then waits for the next pass.
-    let job_lock = if queued.iter().any(|message| message.kind.is_job()) {
-        crate::jobs::launch::try_lock_dir(&route.effort)?
-    } else {
-        None
-    };
     for problem in problems {
         eprintln!("warn mail: {problem}");
     }
@@ -569,23 +566,16 @@ fn outgoing(route: &Route) -> Result<Vec<(Value, Item)>> {
         items.push((line, Item::Closed(closing)));
     }
     for message in messages {
-        let job = message.kind.is_job();
-        if job {
-            if job_lock.is_none() {
-                continue;
-            }
-            coordinator.import_starts(&message.id)?;
-        }
         let line = json!({"worktree":route.path,"message":message});
-        let id = message.id;
-        items.push((line, Item::Mail { id, job }));
+        items.push((line, Item::Mail(message.id)));
     }
     Ok(items)
 }
 
-/// Refuse to close or replace a job while its worker on another machine may or may not have it:
-/// the worker could still do the job, and its replacement would repeat the work.
-pub(crate) fn check_delivery(
+/// Whether a worker on another machine can get other work. Refuse while an earlier job is not
+/// confirmed as read or closed there: without contact to its machine, the worker could do that
+/// job and its replacement.
+pub(crate) fn check_new_work(
     ctx: &Context<'_>,
     key: &str,
     row: &Value,
@@ -594,22 +584,23 @@ pub(crate) fn check_delivery(
     let Some(machine) = label(row) else {
         return Ok(());
     };
-    let Some(job) = Mailbox::at(ctx.dir).unconfirmed(row)? else {
+    let unread = Mailbox::at(ctx.dir).unread_jobs(row)?;
+    let Some(job) = unread.first() else {
         return Ok(());
     };
     if unconfirmed {
         eprintln!(
-            "warn {key}: the delivery of job {job} is not confirmed: the worker on {machine} can still do it"
+            "warn {key}: {machine} has not confirmed that job {job} is closed: its worker can still do it"
         );
         return Ok(());
     }
     Err(format!(
-        "{key}: job {job}: delivery is not confirmed; try again after the next contact with {machine}. If that machine does not come back: wg done <plan-dir> {key} --failed <reason> --unconfirmed"
+        "{key}: {machine} has not confirmed that job {job} is closed; try again after the next contact. If the machine does not come back, add --unconfirmed to wg claim or wg mail send: the worker can then still do the closed job"
     ))
 }
 
-/// The error of each imported message, by its path and ID.
-type Imported = BTreeMap<(String, String), Option<String>>;
+/// The reply for each import line, by its path and ID.
+type Imported = BTreeMap<(String, String), Value>;
 
 fn import(machine: &HerdrMachine, lines: &str) -> std::result::Result<Imported, Failure> {
     let output = call(
@@ -627,17 +618,19 @@ fn import(machine: &HerdrMachine, lines: &str) -> std::result::Result<Imported, 
                     line["worktree"].as_str()?.to_owned(),
                     line["id"].as_str()?.to_owned(),
                 ),
-                line["error"].as_str().map(str::to_owned),
+                line,
             ))
         })
         .collect())
 }
 
 /// A message is delivered only when the machine names its path and its ID.
-fn confirmation(replies: &Imported, path: &str, id: &str) -> Result<()> {
+fn confirmation<'a>(replies: &'a Imported, path: &str, id: &str) -> Result<&'a Value> {
     match replies.get(&(path.to_owned(), id.to_owned())) {
-        Some(None) => Ok(()),
-        Some(Some(error)) => Err(error.clone()),
+        Some(reply) => match reply["error"].as_str() {
+            Some(error) => Err(error.into()),
+            None => Ok(reply),
+        },
         None => Err(format!("the import of mail {id} is not confirmed")),
     }
 }
@@ -647,6 +640,7 @@ pub(super) fn deliver(machine: &HerdrMachine, path: &str, message: &Message) -> 
     let line = json!({"worktree":path,"message":message}).to_string();
     let replies = import(machine, &line).map_err(|error| error.to_string())?;
     confirmation(&replies, path, &message.id)
+        .map(|_| ())
         .map_err(|error| format!("machine {}: {error}", machine.label))
 }
 

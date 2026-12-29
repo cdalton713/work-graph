@@ -33,13 +33,13 @@ fn a_closed_job_never_reaches_or_wakes_a_remote_worker() {
 }
 
 #[test]
-fn a_job_with_an_unconfirmed_import_cannot_be_closed_or_replaced() {
-    herdr_remote("uncertain_import");
+fn a_remote_worker_gets_no_new_work_before_its_machine_confirms_the_close() {
+    herdr_remote("closed_offline");
 }
 
 #[test]
-fn a_remote_job_waits_while_another_command_of_the_effort_runs() {
-    herdr_remote("busy_effort");
+fn a_close_says_that_the_remote_worker_had_read_the_job() {
+    herdr_remote("read_before_close");
 }
 
 #[test]

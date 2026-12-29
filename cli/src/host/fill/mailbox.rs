@@ -313,6 +313,11 @@ pub(crate) fn stable_id(parts: &[&str]) -> String {
     format!("{digest:x}")[..12].to_owned()
 }
 
+/// The mail that a worker sends when it reads a job.
+pub(crate) fn accepted_id(worker: &str, job: &str) -> String {
+    stable_id(&["accepted", worker, job])
+}
+
 fn valid_id(id: &str) -> bool {
     let id = id.strip_prefix("r-").unwrap_or(id);
     let id = id.strip_prefix("wg-").unwrap_or(id);
@@ -411,16 +416,19 @@ impl Mailbox {
         Ok(Some(self.spec_file(job)?).filter(|path| path.is_file()))
     }
 
-    /// The closed jobs of a worker on another machine that it can still find unread there.
-    pub(super) fn closing(&self, row: &Value) -> Result<BTreeSet<String>> {
+    /// The jobs of a worker on another machine that have no read receipt here: the worker can
+    /// find them unread, or read them before the machine answers again. The row names a job that
+    /// a start saved there directly.
+    pub(super) fn unread_jobs(&self, row: &Value) -> Result<BTreeSet<String>> {
         let mut jobs: BTreeSet<_> = self
             .outgoing()?
             .into_iter()
             .filter(|message| message.to == row["dispatch"] && message.kind.is_job())
             .map(|message| message.id)
-            .chain(row["mail_settled"].as_str().map(str::to_owned))
-            .filter(|job| !job_state(row, job).is_open())
             .collect();
+        for field in ["mail_job", "mail_settled"] {
+            jobs.extend(row[field].as_str().map(str::to_owned));
+        }
         let mut unread = BTreeSet::new();
         while let Some(job) = jobs.pop_first() {
             if !self.has_received(&format!("r-{job}"))? {
@@ -428,6 +436,13 @@ impl Mailbox {
             }
         }
         Ok(unread)
+    }
+
+    /// The unread jobs that are closed here. The machine must close them too.
+    pub(super) fn closing(&self, row: &Value) -> Result<BTreeSet<String>> {
+        let mut jobs = self.unread_jobs(row)?;
+        jobs.retain(|job| !job_state(row, job).is_open());
+        Ok(jobs)
     }
 
     /// The machine of the worker confirmed that these jobs are closed there.
@@ -440,15 +455,19 @@ impl Mailbox {
             if self.has("out", job)? {
                 self.mark_sent(job)?;
             }
-            self.import_answered(job)?;
         }
         Ok(())
     }
 
     /// Close the named jobs of a worker on this machine, and no other job. The read receipt is
-    /// the mark, so a job that arrives later stays closed too.
-    pub(super) fn close_jobs(&self, worker: &str, jobs: &BTreeSet<String>) -> Result<()> {
+    /// the mark, so a job that arrives later stays closed too. Return the jobs that the worker
+    /// had already read.
+    pub(super) fn close_jobs(&self, worker: &str, jobs: &BTreeSet<String>) -> Result<Vec<String>> {
+        let mut read = Vec::new();
         for job in jobs {
+            if self.sent_or_queued(&accepted_id(worker, job))? {
+                read.push(job.clone());
+            }
             self.receipt(&Message::new(
                 job.clone(),
                 Kind::FollowUp,
@@ -457,31 +476,7 @@ impl Mailbox {
                 Value::Null,
             ))?;
         }
-        Ok(())
-    }
-
-    /// The import of this job starts now, and its answer can get lost.
-    pub(super) fn import_starts(&self, job: &str) -> Result<()> {
-        save(&self.file("unconfirmed", job)?, &Value::Null)
-    }
-
-    /// The machine of the worker answered: it has the job, or it refused it.
-    pub(super) fn import_answered(&self, job: &str) -> Result<()> {
-        match fs::remove_file(self.file("unconfirmed", job)?) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.to_string()),
-            _ => Ok(()),
-        }
-    }
-
-    /// The open job of a row that its worker on another machine may or may not have. The job
-    /// lock of the effort keeps this answer true, because each import of a job starts under it.
-    pub(super) fn unconfirmed<'a>(&self, row: &'a Value) -> Result<Option<&'a str>> {
-        match current_job(row) {
-            Some(job) if job.state.is_open() && self.has("unconfirmed", job.id)? => {
-                Ok(Some(job.id))
-            }
-            _ => Ok(None),
-        }
+        Ok(read)
     }
 
     /// Move a delivered message out of the outbox. A repeated call has no effect.

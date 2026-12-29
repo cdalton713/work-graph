@@ -114,28 +114,14 @@ pub(super) fn job_lock(ctx: &Context) -> Result<std::rc::Rc<fs::File>, String> {
 }
 
 pub(crate) fn lock_dir(dir: &Path) -> Result<fs::File, String> {
-    let dir = open_specs(dir)?;
-    dir.lock().map_err(|e| e.to_string())?;
-    Ok(dir)
-}
-
-/// The same lock, or None while another command has it.
-pub(crate) fn try_lock_dir(dir: &Path) -> Result<Option<fs::File>, String> {
-    let dir = open_specs(dir)?;
-    match dir.try_lock() {
-        Ok(()) => Ok(Some(dir)),
-        Err(fs::TryLockError::WouldBlock) => Ok(None),
-        Err(fs::TryLockError::Error(error)) => Err(error.to_string()),
-    }
-}
-
-fn open_specs(dir: &Path) -> Result<fs::File, String> {
     // PlanLock protects each keymap write. Serialize launches on the distinct spec directory.
     let specs = crate::state::files_for_write(dir)
         .map_err(|e| e.to_string())?
         .join("specs");
     fs::create_dir_all(&specs).map_err(|e| e.to_string())?;
-    fs::File::open(specs).map_err(|e| e.to_string())
+    let dir = fs::File::open(specs).map_err(|e| e.to_string())?;
+    dir.lock().map_err(|e| e.to_string())?;
+    Ok(dir)
 }
 fn print_started(k: &str, row: &Value, job: &str) {
     if job == "dispatch" {
@@ -548,6 +534,7 @@ pub(super) fn dispatch(
         placement(ctx, node, machine)
     };
     if !mine {
+        remote::check_new_work(ctx, k, row, false)?;
         let status = snap.statuses.get(k).map(String::as_str);
         if row["state"].is_string()
             || row["branch"].is_string()
@@ -1050,6 +1037,7 @@ impl Drop for ClaimReservation<'_> {
 pub(super) struct ClaimInput<'a> {
     pub work: Option<&'a Path>,
     pub mail: Option<&'a str>,
+    pub unconfirmed: bool,
 }
 
 /// Finish the start and the receipt of the job of a hosted claim.
@@ -1127,7 +1115,7 @@ pub(super) fn claim(
         return Err(format!("{k}: wg claim is for a task"));
     }
     if !matches!(row["state"].as_str(), Some("starting" | "running")) {
-        remote::check_delivery(ctx, k, row, false)?;
+        remote::check_new_work(ctx, k, row, input.unconfirmed)?;
     }
     let settings = agent.settings(ctx, row)?;
     if !takeover {

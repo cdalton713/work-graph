@@ -497,8 +497,10 @@ pub(crate) fn import() -> Result<()> {
         let input: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
         let id = input["message"]["id"].as_str().unwrap_or(CLOSED);
         let mut reply = json!({"worktree":input["worktree"],"id":id});
-        if let Err(error) = save(&input) {
-            reply["error"] = json!(error);
+        match save(&input) {
+            Ok(read) if id == CLOSED => reply["read"] = json!(read),
+            Ok(_) => (),
+            Err(error) => reply["error"] = json!(error),
         }
         row(reply)?;
     }
@@ -508,7 +510,8 @@ pub(crate) fn import() -> Result<()> {
 /// The field of a line that closes jobs, and its confirmation name. It has no message ID.
 pub(super) const CLOSED: &str = "closed";
 
-fn save(input: &Value) -> Result<()> {
+/// Return the jobs of a close line that the worker had already read.
+fn save(input: &Value) -> Result<Vec<String>> {
     let path = Path::new(input["worktree"].as_str().ok_or("missing worktree")?);
     if input["message"].is_null() {
         let jobs: BTreeSet<String> =
@@ -534,7 +537,7 @@ fn save(input: &Value) -> Result<()> {
     }
     // A closed job has its read receipt before it arrives.
     if mailbox.has_received(&message.id)? || message.kind.is_job() && mailbox.was_read(&message)? {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // A job names its files before the message can be read.
     if let Some(files) = message
@@ -546,7 +549,8 @@ fn save(input: &Value) -> Result<()> {
         files.plan.save(path)?;
         mailbox::write_job_text(path, &files.spec, &message.id)?;
     }
-    mailbox.receive(&message)
+    mailbox.receive(&message)?;
+    Ok(Vec::new())
 }
 
 /// What `wg done` needs from this checkout, for a worker whose coordinator is on another machine.

@@ -465,7 +465,6 @@ pub(super) fn done(
     failed: Option<&str>,
     worktree: Option<&Path>,
     mail: Option<&str>,
-    unconfirmed: bool,
 ) -> Result<u8, String> {
     // A delayed completion must not clear the label of a newer dispatch.
     let _job_lock = if ctx.node(k).is_ok() {
@@ -494,10 +493,6 @@ pub(super) fn done(
         && (failed.is_none() || mailbox::unsettled_completion(ctx.dir, row)?.is_some())
     {
         return Err(format!("{k}: job {}: {}", job.id, job.state.refusal()));
-    }
-    // A result shows that the worker has the job. Without one, its delivery must be certain.
-    if effect.is_none() {
-        crate::host::remote::check_delivery(ctx, k, row, unconfirmed)?;
     }
     if let Some(effect) = &effect {
         crate::host::remote::save_receipt(ctx, k, &effect.message)?;

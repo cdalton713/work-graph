@@ -61,6 +61,10 @@ enum Mail {
         subject: String,
         #[arg(long)]
         body_file: PathBuf,
+        /// Send although the machine of the worker did not confirm that an earlier job is
+        /// closed. The worker can still do that job.
+        #[arg(long)]
+        unconfirmed: bool,
     },
     /// Print the mail protocol number.
     Version,
@@ -135,12 +139,13 @@ fn execute(verb: Mail) -> Result<(), String> {
             key,
             subject,
             body_file,
+            unconfirmed,
         } => {
             let dir = canonical(&dir)?;
             require_host()?;
             let _lock = crate::jobs::launch::lock_dir(&dir)?;
             coordinator_keymap(&dir)?;
-            crate::host::send_follow_up(&dir, &key, &subject, &body_file)
+            crate::host::send_follow_up(&dir, &key, &subject, &body_file, unconfirmed)
         }
         Mail::Version => {
             println!("{}", mailbox::PROTOCOL_VERSION);
@@ -231,7 +236,7 @@ fn read_worker_mail(dir: &Path, inbox: &Mailbox, worker: &mut Worker) -> Result<
                 )
                 .map_err(|e| e.to_string())?;
                 out.flush().map_err(|e| e.to_string())?;
-                let id = mailbox::stable_id(&["accepted", &worker.dispatch, &job.job]);
+                let id = mailbox::accepted_id(&worker.dispatch, &job.job);
                 let mut accepted = Message::new(
                     id,
                     Kind::Accepted,

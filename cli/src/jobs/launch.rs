@@ -147,7 +147,7 @@ fn pending(k: &str, row: &Value, step: &str) -> Result<(), String> {
 }
 fn apply_worker_settings(ctx: &Context, row: &Value) {
     // The other machine applies its own settings when it prepares the worktree.
-    if remote::label(row).is_some() {
+    if remote::of_job(row).is_some() {
         return;
     }
     let Some(agent) = row["agent"].as_str() else {
@@ -522,7 +522,7 @@ pub(super) fn dispatch(
         return Err(format!("{k}: run wg dispatch first"));
     }
     let machine = if mine {
-        let placed = remote::label(row);
+        let placed = remote::of_job(row);
         if machine.is_some() && machine != placed {
             return Err(format!(
                 "{k}: this dispatch started on {}",
@@ -534,7 +534,7 @@ pub(super) fn dispatch(
         placement(ctx, node, machine)
     };
     if !mine {
-        remote::check_new_work(ctx, k, row, false)?;
+        remote::check_new_work(ctx, k, crate::host::selected_row(&stored, k), false)?;
         let status = snap.statuses.get(k).map(String::as_str);
         if row["state"].is_string()
             || row["branch"].is_string()
@@ -723,8 +723,10 @@ pub(super) fn dispatch(
                     && (km["collab"].is_object()
                         && km["nodes"][b]["branch"] == n.lower
                         && !km["run"]["nodes"][b]["branch"].is_string()
-                        || remote::label(&km["run"]["nodes"][b]).is_some()
-                            && km["run"]["nodes"][b]["branch"] == n.lower)
+                        || {
+                            let (host, row) = crate::host::selected_row(&stored, b);
+                            remote::placed(host, row).is_some()
+                        } && km["run"]["nodes"][b]["branch"] == n.lower)
                 {
                     worktree::fetch_shared_parent(ctx.dir, &n.lower)?;
                 }
@@ -826,7 +828,7 @@ fn spec(
         .map(|s| format!("run `{s}`, then "))
         .unwrap_or_default();
     // On another machine the plan directory is a copy that comes with each job.
-    let (plan_dir, worker_spec) = match (remote::label(row), row["path"].as_str()) {
+    let (plan_dir, worker_spec) = match (remote::of_job(row), row["path"].as_str()) {
         (Some(_), Some(path)) => {
             let copy = crate::host::mailbox::PlanCopy::dir(Path::new(path));
             let spec = copy.join(".wg/specs").join(format!("{k}.md"));
@@ -868,7 +870,7 @@ fn spec(
         })?
         .replace("{submit}", section(kind)?),
     ));
-    if remote::label(row).is_some() {
+    if remote::of_job(row).is_some() {
         // This worker cannot change the run rows of the coordinator.
         task = task.replace(
             &render("comment what you need, run `{wg} move {plan_dir} {key} \"Needs <human>\"`, and send an `escalation`"),
@@ -961,7 +963,7 @@ fn old_parent_tip(
     let mut branch = field(row, "branch")?;
     let parent = field(row, "parent")?;
     let pushed;
-    if remote::label(row).is_some() {
+    if remote::of_job(row).is_some() {
         // The branch is in a clone on another machine, so use its pushed commits.
         pushed = verify::fetch(dir, branch)?;
         branch = &pushed;
@@ -1079,7 +1081,8 @@ pub(super) fn claim(
     }
     let _lock = job_lock(ctx)?;
     let stored = ctx.admitted_keymap()?;
-    let (host, row) = crate::host::selected_row(&stored, k);
+    let selected = crate::host::selected_row(&stored, k);
+    let (host, row) = selected;
     if row.is_object() && host != for_caller().name() {
         return Err(format!("{k}: claim this worker from {host}"));
     }
@@ -1115,7 +1118,7 @@ pub(super) fn claim(
         return Err(format!("{k}: wg claim is for a task"));
     }
     if !matches!(row["state"].as_str(), Some("starting" | "running")) {
-        remote::check_new_work(ctx, k, row, input.unconfirmed)?;
+        remote::check_new_work(ctx, k, selected, input.unconfirmed)?;
     }
     let settings = agent.settings(ctx, row)?;
     if !takeover {

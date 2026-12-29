@@ -71,6 +71,14 @@ pub(crate) fn label(row: &Value) -> Option<&str> {
     placed(row["host"].as_str()?, row)
 }
 
+/// The machine of the row that a job command changes. An Orca command changes only Orca rows, and
+/// such a row can have `host` and `machine` fields of its own meaning.
+pub(crate) fn of_job(row: &Value) -> Option<&str> {
+    (crate::host::for_caller().name() == "herdr")
+        .then(|| label(row))
+        .flatten()
+}
+
 pub(super) fn of(ctx: &Context<'_>, row: &Value) -> Result<Option<HerdrMachine>> {
     label(row)
         .map(|label| ctx.install.config.herdr_machine(label))
@@ -574,14 +582,16 @@ fn outgoing(route: &Route) -> Result<Vec<(Value, Item)>> {
 
 /// Whether a worker on another machine can get other work. Refuse while an earlier job is not
 /// confirmed as read or closed there: without contact to its machine, the worker could do that
-/// job and its replacement.
+/// job and its replacement. The row comes from `host::selected_row`, so a field of an Orca row
+/// cannot start this check.
 pub(crate) fn check_new_work(
     ctx: &Context<'_>,
     key: &str,
-    row: &Value,
+    (host, row): (&str, &Value),
     unconfirmed: bool,
 ) -> Result<()> {
-    let Some(machine) = label(row) else {
+    let Some(machine) = placed(host, row).filter(|_| crate::host::for_caller().name() == host)
+    else {
         return Ok(());
     };
     let unread = Mailbox::at(ctx.dir).unread_jobs(row)?;

@@ -685,7 +685,8 @@ pub(crate) fn send_follow_up(
     use std::io::Write;
     writeln!(spec, "# {subject}\n\n{body}").map_err(|e| e.to_string())?;
     if !pending {
-        remote::check_new_work(&ctx, key, row, unconfirmed)?;
+        let stored = crate::state::load_keymap(dir).map_err(|e| e.to_string())?;
+        remote::check_new_work(&ctx, key, host::selected_row(&stored, key), unconfirmed)?;
         ctx.change(key, "claim", |r| {
             r["step"] = json!("mail-send");
             r["state"] = json!("starting");

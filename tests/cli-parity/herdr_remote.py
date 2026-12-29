@@ -885,6 +885,17 @@ def closed_offline(box):
     first = box.row()["mail_job"]
     box.set("state=failed")
     blocked(first)
+
+    # Only a command from herdr for a herdr row can meet this refusal. The same row in the Orca
+    # store, or a command from Orca, gets the answer for a node that has a row.
+    km = read(box.keymap)
+    orca_row = read(box.keymap)
+    orca_row["run"]["nodes"]["a"] = dict(orca_row["run"].pop("hosted")["herdr"]["nodes"]["a"], host="herdr")
+    for state, env in ((km, {"HERDR_ENV": ""}), (orca_row, {})):
+        write(box.keymap, state)
+        with patch.dict(box.fixture.env, env):
+            box.wg("dispatch", core, "a", code=1, contains="node already claimed")
+    write(box.keymap, km)
     box.set("state=running")
     box.link(down=True)
     box.wg(*done_failed)

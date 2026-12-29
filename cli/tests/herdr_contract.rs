@@ -73,6 +73,11 @@ fn a_remote_worktree_needs_the_base_that_origin_has_now() {
 }
 
 #[test]
+fn two_versions_of_wg_prepare_no_remote_worker_together() {
+    herdr_remote("other_version");
+}
+
+#[test]
 fn a_retry_finds_one_slow_remote_preparation_through_a_link() {
     herdr_remote("one_preparation");
 }

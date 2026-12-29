@@ -148,7 +148,7 @@ fn execute(verb: Mail) -> Result<(), String> {
             crate::host::send_follow_up(&dir, &key, &subject, &body_file, unconfirmed)
         }
         Mail::Version => {
-            println!("{}", mailbox::PROTOCOL_VERSION);
+            println!("{}", mailbox::MACHINE_VERSION);
             Ok(())
         }
         Mail::Export { worktrees } => host::prepare::export(&worktrees),

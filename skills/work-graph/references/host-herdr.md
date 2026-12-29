@@ -24,14 +24,14 @@ A herdr worker can run on another machine. The coordinator stays here. The other
 
 Prepare the machine once:
 
-1. Install the same `wg` release, `st`, `git`, `gh`, and the agent CLI there. Sign in to `gh` and the agent CLI in a terminal of that machine: the worker uses them in its own herdr session.
+1. Install the same `wg` release there, and update both computers together: with different versions, `wg` can refuse to start a worker there. Mail of a worker that runs goes on. Also install `st`, `git`, `gh`, and the agent CLI. Sign in to `gh` and the agent CLI in a terminal of that machine: the worker uses them in its own herdr session.
 2. Put the tools in the `PATH` of a non-interactive SSH shell, because `wg` uses that shell. `wg` is in `~/.local/bin`: for zsh, add `export PATH="$PATH:$HOME/.local/bin"` to `~/.zshenv` (`~/.zshrc` and `~/.zprofile` have no effect there). `ssh <alias> 'wg mail version && st --version && git --version'` must succeed without a password.
 3. Clone the repository there. Its `origin` must be the same repository as here. The path can be different. An address with SSH and one with HTTPS are the same repository.
 4. Give `git` access to `origin` in an SSH session: `ssh <alias> 'git -C <clone> ls-remote origin HEAD'` must succeed. A login in the macOS keychain does not work there, and `gh auth login` uses the keychain. These ways work: an SSH key without a passphrase, or a read-only deploy key that only this clone uses. Both need an SSH address: with an HTTPS address, git does not use the key. Run `git remote set-url origin <SSH address>` in the clone first. For a deploy key, then run `git config core.sshCommand 'ssh -i <key> -o IdentitiesOnly=yes'`, and set the address for the push of the worker with `git remote set-url --push origin <HTTPS address>`: its herdr session can use the keychain.
 5. If a phase has a base that is not the stax trunk, import and freeze that base in this clone too ([setup.md](setup.md) "Stax trunk and targets"). Without it, `wg base` of the worker fails.
 6. Give that machine a `wg` config with the same workspace. Its own `worker_settings` apply to its workers. A plan without `effort.test` also needs `test_runner` there. `agent_args` come from the config of the coordinator.
 7. Add the machine to herdr, and start its herdr session. `herdr machine list` shows its label. Start that session in a normal terminal, not in a terminal of Orca: with another `CLAUDE_CONFIG_DIR` than an SSH session, the agent does not find the folder trust that `wg` sets, and it asks for it.
-8. Add the machine to the config here, with the herdr label: `"herdr_machines": {"<label>": {"ssh": "<alias>", "repo": "<absolute path of the clone>"}}`. Then run `wg doctor`. It checks that the alias and herdr reach the same machine, that both computers have the same mail protocol, and that `git` there can read `origin`.
+8. Add the machine to the config here, with the herdr label: `"herdr_machines": {"<label>": {"ssh": "<alias>", "repo": "<absolute path of the clone>"}}`. Then run `wg doctor`. It checks that the alias and herdr reach the same machine, that `wg` on both computers can work together, and that `git` there can read `origin`.
 
 Keep the sender running (`wg agents --install` in herdr). Only the sender and the commands below exchange mail with the other machine.
 

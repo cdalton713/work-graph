@@ -3,7 +3,7 @@
 //! The mail lock and the job lock of the coordinator are never held during an SSH call. Every
 //! message has an ID, so a call whose reply was lost can run again without a second effect.
 use super::{
-    mailbox::{self, COORDINATOR, JobFiles, Kind, Mailbox, Message, PROTOCOL_VERSION, PlanCopy},
+    mailbox::{self, COORDINATOR, JobFiles, Kind, MACHINE_VERSION, Mailbox, Message, PlanCopy},
     nudge::RETRY_SECONDS,
     prepare::{self, Envelope, Receipt, Reply, WorkerJob},
 };
@@ -176,7 +176,7 @@ fn call(
     }
 }
 
-/// Check that the machine answers and speaks the same mail protocol.
+/// Check that the machine answers, and that its wg prepares a worker as this one expects.
 pub(in crate::host) fn check_version(
     machine: &HerdrMachine,
     doctor: bool,
@@ -191,16 +191,15 @@ pub(in crate::host) fn check_version(
         false,
     )?;
     let version = String::from_utf8_lossy(&output.stdout);
-    if version.trim() == PROTOCOL_VERSION.to_string() {
-        return Ok(());
-    }
-    Err(Failure::new(
-        "wg mail version",
-        format!(
-            "the machine has mail protocol {:?}, this computer has {PROTOCOL_VERSION}: install the same wg on both",
-            version.trim()
-        ),
-    ))
+    let error = match version.trim().parse::<u32>() {
+        Ok(version) if version == u32::from(MACHINE_VERSION) => return Ok(()),
+        Ok(version) if version < u32::from(MACHINE_VERSION) => {
+            "its wg is older than the wg here: update wg on that machine"
+        }
+        Ok(_) => "its wg is newer than the wg here: update wg on this computer",
+        Err(_) => "it gave no version number: install the same wg there",
+    };
+    Err(Failure::new("wg mail version", error))
 }
 
 /// Check that git there can read `origin` of the clone in an SSH session, as `wg dispatch` does.
@@ -331,7 +330,7 @@ pub(super) fn prepare(
         poll: false,
         wait: PREPARE_WAIT,
         local_base: !lower.starts_with("origin/"),
-        protocol: PROTOCOL_VERSION,
+        protocol: MACHINE_VERSION,
         repo: machine.repo.clone(),
         path: field(row, "path")?.into(),
         branch: field(row, "branch")?.into(),
@@ -357,13 +356,25 @@ pub(super) fn prepare(
         let text = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
         let command = "wg host prepare-worker";
         let output = ctx.unlocked(key, row, || {
-            call(machine, command, command, Some(&text), LIMIT, true)
-                .map_err(|failure| format!("machine {}: {failure}", machine.label))
+            call(machine, command, command, Some(&text), LIMIT, true).map_err(|failure| {
+                // Another version of wg can put text of git in its error.
+                let failure = if failure.unreachable {
+                    failure
+                } else {
+                    check_version(machine, false).err().unwrap_or_else(|| {
+                        Failure::new(command, "it stopped with no reply: run wg doctor")
+                    })
+                };
+                format!("machine {}: {failure}", machine.label)
+            })
         })??;
         match serde_json::from_slice(&output.stdout)
             .map_err(|e| format!("machine {}: invalid receipt: {e}", machine.label))?
         {
             Reply::Ready(receipt) => break receipt,
+            Reply::Failed(error) => {
+                return Err(format!("machine {}: {command}: {error}", machine.label));
+            }
             Reply::Running if Instant::now() < deadline => envelope.poll = true,
             Reply::Running => {
                 return Err(format!(

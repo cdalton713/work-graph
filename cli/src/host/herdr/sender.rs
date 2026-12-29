@@ -948,7 +948,7 @@ fn diagnose(machine: &crate::state::HerdrMachine) -> (String, String) {
     match remote::check_version(machine, true).and_then(|()| remote::check_origin(machine)) {
         Ok(()) => (
             "ok".into(),
-            format!("{name}: {host}, the same mail protocol, git can read origin"),
+            format!("{name}: {host}, the same wg protocol, git can read origin"),
         ),
         Err(failure) if failure.unreachable => {
             ("warn".into(), format!("{name}: not reachable: {failure}"))

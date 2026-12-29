@@ -130,6 +130,9 @@ fn start_remote(
     let step = saved.and(request.row["step"].as_str());
     let mut row = request.row.clone();
     if !matches!(step, Some("workspace" | "agent")) {
+        // An update can come after the admission. Nothing stops or starts with another version.
+        ctx.unlocked(key, &row, || remote::check_version(machine, false))?
+            .map_err(|failure| format!("machine {}: {failure}", machine.label))?;
         Mailbox::at(&canonical(ctx.dir)?).save_spec(&dispatch, request.spec)?;
         row = reserve_start(host, ctx, key, command, &row, &dispatch, "prepare")?;
         let setup = matches!(request.kind, StartKind::Dispatch);

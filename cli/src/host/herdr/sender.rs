@@ -199,6 +199,12 @@ fn pass(
         if publishing(effort.dir, km, &sessions, session_count) != Some(true) {
             continue;
         }
+        save_identities(&effort, |row| match remote::placed(NAME, row) {
+            Some(_) => None,
+            None => sessions
+                .get(text(&row["binding"]["herdr_session"]))
+                .map(|session| session.rows.as_slice()),
+        });
         // Run local mail and each due duty before any WebSocket exchanges.
         if let Err(error) = watch_local_mail(dir, km, now) {
             eprintln!("warn mail: {key}: {error}");
@@ -264,6 +270,18 @@ fn pass(
     for (label, result) in remote.run(machines, Duration::from_secs(20), move |label, routes| {
         visit(&config, label, routes)
     }) {
+        if let Ok(contact) = &result
+            && let Some(agents) = contact.agents.as_array()
+        {
+            for effort in remote_plans
+                .iter()
+                .filter_map(|dir| Effort::read_local(&install, dir).ok())
+            {
+                save_identities(&effort, |row| {
+                    (remote::placed(NAME, row) == Some(&label)).then_some(agents)
+                });
+            }
+        }
         record_contact(state, &label, result);
     }
     // The question of a remote worker wakes its coordinator in the pass that brings it.
@@ -273,6 +291,25 @@ fn pass(
         }
     }
     Ok(())
+}
+
+/// A worker of an older release has no identity in its run row. Save it while it is clear, so that
+/// another agent in its pane later is not taken for the worker.
+fn save_identities<'a>(effort: &Effort<'_>, agents: impl Fn(&Value) -> Option<&'a [Value]>) {
+    for (host, key, row) in crate::host::rows(&effort.km) {
+        if host == NAME
+            && row["state"] == "running"
+            && row["binding"]["identity"].is_null()
+            && let Some(agents) = agents(row)
+            && let Ok(WorkerState::Running(Some(identity))) = worker_in(row, agents)
+            && let Err(error) = crate::host::Context::new(effort.dir, effort.install, &effort.plan)
+                .change_reserved(key, "agents", row, |row| {
+                    row["binding"]["identity"] = identity;
+                })
+        {
+            eprintln!("warn agents: {}: {error}", effort.dir.display());
+        }
+    }
 }
 
 /// The workers of a plan on other machines that have open work or waiting mail.
@@ -387,22 +424,15 @@ fn wake_coordinator(
     nudge::nudge(
         super::ENTRY.host,
         dir,
-        nudge::Target::Coordinator,
-        &binding,
+        nudge::Target::Coordinator(&binding),
         now,
     )?;
     Ok(())
 }
 
-/// What the sender last saw of a worker on another machine. `wg next` makes no SSH call.
-pub(crate) enum RemoteWorker {
-    Running,
-    Exited,
-    /// The last contact failed or is old. The text gives the stage, the reason, and the age.
-    Unknown(String),
-}
-
-pub(crate) fn remote_worker(row: &Value) -> Option<RemoteWorker> {
+/// What the sender last saw of a worker on another machine. `wg next` makes no SSH call. When the
+/// last contact failed or is old, the reason gives the stage and the age.
+pub(crate) fn remote_worker(row: &Value) -> Option<WorkerState> {
     let label = remote::label(row)?;
     let state = state_path().and_then(|path| read_state(&path));
     let entry = state.map_or(Value::Null, |mut state| state["machines"][label].take());
@@ -425,24 +455,25 @@ pub(crate) fn remote_worker(row: &Value) -> Option<RemoteWorker> {
         &entry["worktrees"][text(&row["path"])]
     };
     Some(if let Some(error) = failure["error"].as_str() {
-        RemoteWorker::Unknown(format!(
+        WorkerState::Unknown(format!(
             "machine {label}: {} failed ({}); {seen}",
             text(&failure["stage"]),
             activity::shortened(error, 200)
         ))
     } else if age.is_none_or(|age| age > 120) || contact < time(&row["started_at"]) {
-        RemoteWorker::Unknown(format!("machine {label}: {seen}"))
-    } else if let (Some(agents), Ok(binding)) =
-        (entry["workers"].as_array(), Binding::read(&row["binding"]))
+        WorkerState::Unknown(format!("machine {label}: {seen}"))
+    } else if let Some(agents) = entry["workers"].as_array()
+        && let Ok(worker) = worker_in(row, agents)
     {
-        if agents.iter().any(|agent| binding.is(agent)) {
-            RemoteWorker::Running
-        } else {
-            RemoteWorker::Exited
+        match worker {
+            WorkerState::Unknown(reason) => {
+                WorkerState::Unknown(format!("machine {label}: {reason}"))
+            }
+            known => known,
         }
     } else {
         // The sender of an older release saved less.
-        RemoteWorker::Unknown(format!("machine {label}: its agents are not known; {seen}"))
+        WorkerState::Unknown(format!("machine {label}: its agents are not known; {seen}"))
     })
 }
 

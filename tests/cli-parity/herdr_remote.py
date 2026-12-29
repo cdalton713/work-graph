@@ -1,6 +1,7 @@
 """Run a herdr worker on another machine: a second home and clone behind a stand-in for ssh."""
 
 from contextlib import ExitStack
+from datetime import datetime, timezone
 import fcntl
 from functools import partial
 import hashlib
@@ -972,6 +973,66 @@ def replaced_worker(box, place):
     box.wg("next", core, "--no-publish", contains="wait worker")
 
 
+def older_worker(box, place):
+    """A worker that an older release started has no saved identity. Its pane, agent kind and worktree
+    show whether it goes on. When they are not clear, it gets no wake and no other worker starts."""
+    core = box.fixture.core
+    dispatch = ("dispatch", core, "a", "--run")
+
+    def forget():
+        km = read(box.keymap)
+        km["run"]["hosted"]["herdr"]["nodes"]["a"]["binding"].pop("identity", None)
+        write(box.keymap, km)
+
+    def step(text):
+        steps = box.wg("next", core, "--no-publish")
+        assert "worker exited" not in steps and "wait worker" in steps and text in steps, steps
+
+    box.coordinator()
+    box.dispatch()
+    row = box.row()
+    identity, job = row["binding"]["identity"], row["mail_job"]
+    own = box.change_worker(place, name=None, agent_status="working", interactive_ready=None, completion_seq=None).copy()
+    forget()
+    if place == "remote":
+        file = box.fixture.home / ".local/state/work-graph/agents-herdr.json"
+        write(file, {"machines": {LABEL: {
+            "contact": datetime.now(timezone.utc).isoformat(), "agents": [[row["dispatch"], own["pane_id"]]]}}})
+        step("its agents are not known")
+    box.pass_()
+    assert box.row()["binding"]["identity"] == identity, box.row()
+    step("dispatch=")
+    # The direct check has the same result, and it saves the identity too.
+    forget()
+    box.dispatch()
+    assert box.row()["binding"]["identity"] == identity and box.row()["mail_job"] == job, box.row()
+    # The worker had a turn, and its job is not read.
+    due = box.fixture.core / f".wg/mail/nudged_at-{row['dispatch']}.json" if place == "remote" else (
+        Path(row["path"]) / ".wg/mail/nudged_at.json")
+    box.change_worker(place, agent_status="done", completion_seq=1)
+    for other in ({"agent": "claude"}, {"cwd": str(box.home)}, {"name": "other"}, {"agent": None}):
+        forget()
+        box.change_worker(place, **other)
+        write(due, 0)
+        box.pass_()
+        step("possibly not the worker")
+        box.wg(*dispatch, code=2, contains="possibly not the worker")
+        assert (box.prompts(place), box.starts(place)) == (0, 1), other
+        assert "identity" not in box.row()["binding"] and box.row()["mail_job"] == job, box.row()
+        box.change_worker(place, **own | {"agent_status": "done", "completion_seq": 1})
+    box.pass_()
+    assert box.prompts(place) == 1 and box.herdr_calls(place, "agent", "prompt")[-1][3] == own["pane_id"]
+    # Without an agent in the pane, the job starts again.
+    forget()
+    state = read(box.root / "herdr.json")
+    state[place]["agents"].pop()
+    write(box.root / "herdr.json", state)
+    box.pass_()
+    box.wg("next", core, "--no-publish", contains="the herdr worker exited: run wg dispatch")
+    box.dispatch()
+    assert box.starts(place) == 2
+
+
 def lost_first_prompt(box, place):
     """A dispatch after a lost reply sends the first prompt when the agent had none, and only then."""
     box.coordinator()
@@ -1522,7 +1583,7 @@ PARTS = {part.__name__: (part,) for part in (
     lost_start_reply, unreadable_outbox, cancelled_jobs, closed_offline, read_before_close, closed_unread, late_import, dropped_name, stop_claude,
     close_without_coordinator,
     restart_spec, base_checks, one_preparation, reserved_row, overlapping_dispatch, missing_worktree)} | {"sequence": SEQUENCE}
-for part in (replaced_worker, lost_first_prompt, stop_nameless):
+for part in (replaced_worker, older_worker, lost_first_prompt, stop_nameless):
     PARTS[part.__name__] = (partial(part, place="remote"),)
     PARTS[f"{part.__name__}_here"] = (Machines.localize, partial(part, place="local"))
 

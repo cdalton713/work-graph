@@ -23,7 +23,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// herdr reaches another machine through SSH, and a new connection can take more than 5 seconds.
 const REMOTE_READ_TIMEOUT: Duration = Duration::from_secs(20);
 mod sender;
-pub(crate) use sender::{RemoteWorker, diagnostics, remote_worker, run_sender, sender_health};
+pub(crate) use sender::{diagnostics, remote_worker, run_sender, sender_health};
 pub(super) const ENTRY: HostEntry = HostEntry {
     name: NAME,
     detect: || env::var_os("HERDR_ENV").is_some_and(|flag| flag == "1"),
@@ -328,12 +328,54 @@ impl Binding {
     }
 }
 
-pub(crate) fn worker_live(row: &Value) -> std::result::Result<bool, String> {
-    let result = (|| {
-        let binding = Binding::read(&row["binding"])?;
-        let agents = binding.target().agent_list()?;
-        Ok(agents.iter().any(|agent| binding.is(agent)))
-    })();
+pub(crate) enum WorkerState {
+    /// The worker goes on. A row of an older release gets this identity.
+    Running(Option<Value>),
+    Exited,
+    /// The text gives the reason. No other worker may start.
+    Unknown(String),
+}
+
+/// Decide from a list of agents whether the worker of a run row goes on. The direct check, the
+/// saved list of another machine, and the wakes all use this.
+fn worker_in(row: &Value, agents: &[Value]) -> Result<WorkerState> {
+    let binding = Binding::read(&row["binding"])?;
+    if binding.identity.is_some() {
+        return Ok(if agents.iter().any(|agent| binding.is(agent)) {
+            WorkerState::Running(None)
+        } else {
+            WorkerState::Exited
+        });
+    }
+    // An older release saved no identity, but the row gives the agent kind and the worktree.
+    let in_pane = |agent: &Value| agent["pane_id"].as_str() == binding.pane.as_deref();
+    let found: Vec<_> = agents
+        .iter()
+        .filter(|agent| in_pane(agent) || agent["name"] == binding.name)
+        .collect();
+    if found.is_empty() {
+        return Ok(WorkerState::Exited);
+    }
+    let path = Path::new(row["path"].as_str().unwrap_or_default());
+    if let [agent] = found[..]
+        && in_pane(agent)
+        && (agent["name"].is_null() || agent["name"] == binding.name)
+        && agent["agent"] == row["agent"]
+        && cwd_matches(&binding.target(), &agent["cwd"], path)
+        && let Ok(identity) = Identity::deserialize(agent)
+    {
+        return Ok(WorkerState::Running(Some(json!(identity))));
+    }
+    Ok(WorkerState::Unknown(format!(
+        "herdr pane {} has an agent that is possibly not the worker: look at it, and close it if it is not",
+        found[0]["pane_id"].as_str().unwrap_or_default()
+    )))
+}
+
+pub(crate) fn worker_state(row: &Value) -> std::result::Result<WorkerState, String> {
+    let result = Binding::read(&row["binding"])
+        .and_then(|binding| binding.target().agent_list())
+        .and_then(|agents| worker_in(row, &agents));
     Error::outcome(result)
         .into_result()
         .map_err(|error| error.to_string())
@@ -724,6 +766,17 @@ impl Host for Herdr {
                 "pane": agent["pane_id"], "workspace": agent["workspace_id"],
             })))
         })())
+    }
+
+    fn wake_binding(&self, row: &Value) -> Option<Value> {
+        let mut binding = row["binding"].clone();
+        if binding["identity"].is_null() {
+            match worker_state(row) {
+                Ok(WorkerState::Running(Some(identity))) => binding["identity"] = identity,
+                _ => return None,
+            }
+        }
+        Some(binding)
     }
 
     fn trust_worker(&self, kind: &str, path: &Path) -> std::result::Result<(), String> {

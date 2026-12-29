@@ -49,6 +49,12 @@ fn another_agent_in_the_pane_of_a_worker_is_not_the_worker() {
 }
 
 #[test]
+fn a_worker_of_an_older_release_stays_the_only_worker() {
+    herdr_remote("older_worker");
+    herdr_remote("older_worker_here");
+}
+
+#[test]
 fn a_dispatch_after_a_lost_reply_sends_the_first_prompt_one_time() {
     herdr_remote("lost_first_prompt");
     herdr_remote("lost_first_prompt_here");

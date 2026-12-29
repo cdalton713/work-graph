@@ -3,7 +3,7 @@ use super::{
     nudge, remote,
 };
 use crate::{
-    host::{self, Context, FollowUp, Host, StartKind, StartRequest},
+    host::{self, Context, FollowUp, Host, StartKind, StartRequest, WorkerState},
     jobs::lifecycle::field,
 };
 use chrono::Utc;
@@ -483,10 +483,19 @@ fn restart_if_dead(
     }
     let restarted = if retry {
         host::herdr_worker_restarted(row, current()?, false)?
-    } else if host::herdr_worker_live(row)? {
-        return Ok(false);
     } else {
-        None
+        match host::herdr_worker_state(row)? {
+            WorkerState::Running(identity) => {
+                if let Some(identity) = identity {
+                    ctx.change_reserved(key, command, row, |row| {
+                        row["binding"]["identity"] = identity;
+                    })?;
+                }
+                return Ok(false);
+            }
+            WorkerState::Unknown(reason) => return Err(format!("{key}: {reason}")),
+            WorkerState::Exited => None,
+        }
     };
     let dir = Path::new(field(row, "path")?);
     let dir = match &machine {
@@ -724,7 +733,6 @@ pub(crate) fn watch_mail(host: &dyn Host, effort: &Path, km: &Value) -> Result<(
                 host,
                 &effort,
                 nudge::Target::Worker(Path::new(path), row),
-                &row["binding"],
                 now,
             )?;
         }
@@ -749,8 +757,7 @@ pub(crate) fn wake_coordinator_for_mail(worker: &Worker) {
             nudge::nudge(
                 host,
                 effort,
-                nudge::Target::Coordinator,
-                &binding,
+                nudge::Target::Coordinator(&binding),
                 Utc::now().timestamp(),
             )?;
         }

@@ -54,6 +54,14 @@ impl<'a> Context<'a> {
     /// Whether the run row still has the reservation that this command read or wrote. The job
     /// lock does not hold `wg run set`, and `unlocked` gives the lock to other commands.
     fn check_reserved(&self, k: &str, reserved: &Value, now: &Value) -> Result<(), String> {
+        // The sender can add the identity of a worker that an older release started.
+        let identified = || {
+            let mut binding = reserved["binding"].clone();
+            binding["identity"].is_null() && {
+                binding["identity"] = now["binding"]["identity"].clone();
+                binding == now["binding"]
+            }
+        };
         let same = [
             "machine",
             "state",
@@ -73,7 +81,7 @@ impl<'a> Context<'a> {
             "mail_claim",
         ]
         .iter()
-        .all(|field| reserved[*field] == now[*field]);
+        .all(|field| reserved[*field] == now[*field] || *field == "binding" && identified());
         if same {
             return Ok(());
         }

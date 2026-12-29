@@ -10,12 +10,12 @@ mod commands;
 pub(crate) use commands::Commands;
 mod herdr;
 pub(crate) use herdr::{
-    RemoteWorker, diagnostics as sender_diagnostics, remote_worker, run_sender, sender_health,
+    WorkerState, diagnostics as sender_diagnostics, remote_worker, run_sender, sender_health,
 };
 pub(crate) use herdr::{herdr_live_health_paths, herdr_recoverable_launch_ms};
 pub(crate) use herdr::{
-    worker_first_prompt as herdr_worker_first_prompt, worker_live as herdr_worker_live,
-    worker_restarted as herdr_worker_restarted,
+    worker_first_prompt as herdr_worker_first_prompt, worker_restarted as herdr_worker_restarted,
+    worker_state as herdr_worker_state,
 };
 
 pub(crate) enum SenderHealth {
@@ -297,6 +297,10 @@ pub trait Host {
     }
     fn mail_coordinator(&self, _dir: &Path) -> Outcome<Option<Value>> {
         Outcome::Done(None)
+    }
+    /// The binding for a prompt to the worker of a run row, or none while the worker is not clear.
+    fn wake_binding(&self, row: &Value) -> Option<Value> {
+        Some(row["binding"].clone())
     }
     fn trust_worker(&self, _kind: &str, _path: &Path) -> Result<(), String> {
         Ok(())

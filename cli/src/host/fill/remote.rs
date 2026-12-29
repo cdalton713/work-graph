@@ -357,16 +357,15 @@ pub(in crate::host) struct Route {
     pub effort: PathBuf,
     pub path: String,
     pub dispatch: String,
-    pub binding: Value,
 }
 
 impl Route {
     pub(in crate::host) fn new(effort: &Path, row: &Value) -> Option<Self> {
+        row["binding"].as_object()?;
         Some(Self {
             effort: effort.into(),
             path: row["path"].as_str()?.into(),
             dispatch: row["dispatch"].as_str()?.into(),
-            binding: row["binding"].is_object().then(|| row["binding"].clone())?,
         })
     }
 
@@ -664,7 +663,7 @@ pub(super) fn deliver(machine: &HerdrMachine, path: &str, message: &Message) -> 
 /// Wake a worker with unread mail. The mail lock is free while the machine answers.
 pub(in crate::host) fn nudge(host: &dyn Host, route: &Route, now: i64) -> Result<()> {
     let coordinator = Mailbox::at(&route.effort);
-    {
+    let row = {
         let _lock = coordinator.lock()?;
         if coordinator
             .remote_nudged_at(&route.dispatch)?
@@ -677,11 +676,15 @@ pub(in crate::host) fn nudge(host: &dyn Host, route: &Route, now: i64) -> Result
         if !coordinator.unread_by(&row)? || !coordinator.closing(&row)?.is_empty() {
             return Ok(());
         }
-    }
-    if !host.ready_for_input(&route.binding) {
+        row
+    };
+    let Some(binding) = host
+        .wake_binding(&row)
+        .filter(|binding| host.ready_for_input(binding))
+    else {
         return Ok(());
-    }
-    match host.prompt(&route.binding, super::nudge::WORKER_LINE) {
+    };
+    match host.prompt(&binding, super::nudge::WORKER_LINE) {
         Outcome::Done(()) | Outcome::Unconfirmed(_, _) => {
             let _lock = coordinator.lock()?;
             coordinator.record_remote_nudge(&route.dispatch, now)

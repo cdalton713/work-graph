@@ -209,7 +209,6 @@ databaseSuites((open) => {
     try {
       const { cookie } = await t.owner("usage");
       const legacy = await t.owner("legacy");
-      await t.sql.query("UPDATE tenants SET send_usage_data = false WHERE id = $1", [legacy.accountId]);
       const personal = "lin_api_" + "x".repeat(30);
       t.identities.set(personal, { org: "personal", teams: ["WG"] });
       expect((await t.request(root + "/workspaces", cookie, "POST", { key: personal })).status).toBe(201);
@@ -378,8 +377,7 @@ databaseSuites((open) => {
     });
     try {
       const claim = vi.spyOn(t.tenants.accounts, "claimFirstConnection");
-      const { cookie, accountId } = await t.owner("coordinator");
-      await t.sql.query("UPDATE tenants SET send_usage_data = false WHERE id = $1", [accountId]);
+      const { cookie } = await t.owner("coordinator");
       const response = await t.request(root + "/tokens", cookie, "POST", { name: "Coordinator" });
       expect(response.status).toBe(201);
       const { token } = await response.json();

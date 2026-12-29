@@ -984,6 +984,10 @@ When browser reporting is enabled, the page also sends this test event once per 
 The container applies database migrations at start. On a function host, the first request waits for them.
 If the database schema is newer than the server, run a server version that supports that schema.
 
+Schema 16 removes the unused column `tenants.send_usage_data`. A release that knows only schema 15 cannot start on it.
+Deploy the release that accepts schema 15 and 16 first. Deploy a release that makes schema 16 only when no older instance
+can start. To roll back, go to the release that accepts both, and keep schema 16.
+
 To change the encryption key, put the new key in `WG_DATA_KEY` and move the previous key to `WG_DATA_KEY_OLD`.
 Restart all instances with the same keys. The server uses the new key for credential writes. Earlier keys are
 still necessary for credentials that have yet to be written again, and for backups that contain those credentials.

@@ -165,6 +165,8 @@ const migrations = [
     )`,
     "CREATE UNIQUE INDEX view_grants_live_session ON view_grants (session_id) WHERE revoked_at IS NULL",
   ],
+  // The account switch for usage data is gone. Usage data is a setting of the operator.
+  ["ALTER TABLE tenants DROP COLUMN IF EXISTS send_usage_data"],
 ];
 
 /** The schema version that this release makes. */

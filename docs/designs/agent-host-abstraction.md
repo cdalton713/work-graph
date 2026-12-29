@@ -588,8 +588,9 @@ Considered.
     `herdr_machines.<label> = { ssh = "<ssh host alias>", repo = "<path of the clone on that machine>" }`. Paths on
     the two machines can differ; the worker file holds the worker's own path. `wg doctor` checks that
     `herdr machine status <label> --json` and `ssh <alias> hostname` name the same machine.
-*   **Version.** `wg mail version` prints the mail protocol number. Before the first remote dispatch of an effort,
-    `ssh <alias> wg mail version` must print the same number; else the dispatch refuses.
+*   **Version.** `wg mail version` prints the number of the work between two machines. Before `wg` prepares a
+    worker, `ssh <alias> wg mail version` must print the same number; else the dispatch refuses. The bodies of the
+    mail have their own number, so mail of a worker that runs during an update continues.
 *   **SSH commands.** `wg` runs only these on a remote machine: `wg mail version`, `wg mail export` (read),
     `wg mail ack`, `wg mail import`, `wg host prepare-worker`, `wg host trust` (these four change state), and
     `hostname` (doctor). Every SSH call has `ConnectTimeout=10` and a 30 s overall limit. `wg next` makes no SSH

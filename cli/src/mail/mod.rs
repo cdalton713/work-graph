@@ -350,20 +350,21 @@ pub(crate) fn begin(
     if saved.as_ref().is_some_and(|entry| entry.effect != effect) {
         return Err(format!("mail {id} is already bound to another effect"));
     }
-    // A claim must not use up the result of the current job: only wg done can settle it.
-    if effect == Effect::Claim
-        && message.kind == Kind::WorkerDone
-        && saved.is_none()
-        && match message.completion(row) {
-            JobState::Pending => true,
-            // The claim itself refuses a running job, and then it releases the mail.
-            JobState::Adopted => row["state"] != "running",
-            JobState::Superseded | JobState::Settled => false,
+    // Only wg done can settle the result of the current job. Refuse before the mail is bound: a
+    // claim that stops later would keep the result, and a restart would repeat the work.
+    if effect == Effect::Claim && message.kind == Kind::WorkerDone && saved.is_none() {
+        let step = match message.completion(row) {
+            JobState::Pending => {
+                Some("repeat the claim without this --mail, then run wg done for it")
+            }
+            JobState::Adopted => Some("run wg done for it before you claim the next job"),
+            JobState::Superseded | JobState::Settled => None,
+        };
+        if let Some(step) = step {
+            return Err(format!(
+                "mail {id} is the result of the current job of {key}: {step}"
+            ));
         }
-    {
-        return Err(format!(
-            "mail {id} is the result of the current job of {key}: repeat the claim without this --mail if its start is not recorded, then run wg done for it"
-        ));
     }
     let mut done = saved
         .as_ref()

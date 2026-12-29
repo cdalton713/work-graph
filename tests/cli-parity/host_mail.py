@@ -249,7 +249,7 @@ def test_mail(tmp, binary, settings):
         assert row()["state"] == "failed"
         assert read(handled)[failure["id"]]["state"] == "done"
 
-        # A claim refused for a live job leaves the worker_done free for wg done.
+        # A claim never takes the result of the current job: it stays free for wg done.
         run("claim", fixture.core, "a", "review", "--send", "--agent", "claude", "--work-file", response)
         run("next", fixture.core, "--no-publish")
         run("mail", "read", worker=True)
@@ -267,7 +267,7 @@ def test_mail(tmp, binary, settings):
         state = read(handled)
         del state[result["id"]]
         write(handled, state)
-        run(*refused, code=1, contains="a job is live")
+        run(*refused, code=2, contains="is the result of the current job")
         assert result["id"] not in read(handled)
         run("done", fixture.core, "a", "--failed", "Review incomplete.", "--mail", result["id"])
         assert read(handled)[result["id"]] == {"effect": "done", "state": "done"}

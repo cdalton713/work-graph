@@ -1,10 +1,13 @@
 """Exercise worker sends and recovery through wg and the recorded herdr wire shapes."""
 
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -125,6 +128,28 @@ def check(root, binary, settings, part):
             interrupt(step="claim", mail_job=old_job)
             service.comments[:] = [item for item in service.comments if marker not in item["body"]]
             return marker
+
+        def interrupt_at_linear(*args):
+            """Kill a command at its first Linear request, or let it exit before that request."""
+            reached, release = Event(), Event()
+
+            def hold(handler):
+                reached.set()
+                release.wait(20)
+                handler.close_connection = True
+
+            with patch.object(Handler, "do_POST", hold):
+                process = subprocess.Popen([fixture.launcher, *args], env=fixture.env, cwd=fixture.core,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                           start_new_session=True)
+                try:
+                    while process.poll() is None and not reached.wait(0.05):
+                        pass
+                finally:
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(20)
+                    release.set()
 
         def interrupted_restart():
             """Stop a restart after its agent starts and before the new pane is saved."""
@@ -418,8 +443,12 @@ def check(root, binary, settings, part):
             run(*claim)
             adopted(pending, starts)
             before = effects()
-            assert "a job is live" in run(*claim, "--mail", done, code=1)
+            # A claim that stops in its first Linear read must not hold the adopted result either.
+            interrupt_at_linear(*claim, "--mail", done)
             assert effects() == before
+            assert "is the result of the current job" in run(*claim, "--mail", done, code=2)
+            assert effects() == before
+            assert "wg done" in run(*dispatch, code=2)
             run(*settle, "--mail", done)
             assert calls("agent", "start") == starts
 
